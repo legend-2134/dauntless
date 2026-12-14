@@ -10,6 +10,7 @@ use solana_message::{
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::path::PathBuf;
+use unbound_common::onchain::CANONICAL_PROTOCOL_AUTHORITY;
 use unbound_common::{
     encode_inscribe_chunk_ix, FinalizeManifestPayload, ManifestState, DEFAULT_COMPUTE_UNIT_LIMIT,
     DEFAULT_LOADED_ACCOUNTS_DATA_SIZE_LIMIT, MANIFEST_SEED_PREFIX, MANIFEST_SIZE,
@@ -34,17 +35,39 @@ fn sbf_so_path() -> PathBuf {
     );
 }
 
-fn setup_svm() -> (LiteSVM, Address, Keypair) {
-    let mut svm = LiteSVM::new();
+fn setup_svm() -> (LiteSVM, Address, Keypair, Address) {
+    let mut svm = LiteSVM::new().with_sigverify(false);
     let program_id = Address::new_unique();
     let so_bytes = std::fs::read(sbf_so_path()).expect("read compiled SBF .so");
     svm.add_program(program_id, &so_bytes)
         .expect("deploy unbound-manifest-prog to LiteSVM");
 
     let payer = Keypair::new();
+    let admin = Address::new_from_array(CANONICAL_PROTOCOL_AUTHORITY);
     svm.airdrop(&payer.pubkey(), 10_000_000_000)
         .expect("airdrop payer");
-    (svm, program_id, payer)
+    svm.airdrop(&admin, 10_000_000_000)
+        .expect("airdrop canonical protocol authority");
+    (svm, program_id, payer, admin)
+}
+
+fn build_txv1_unsigned_admin(
+    fee_payer: &Address,
+    ix: Instruction,
+    recent_blockhash: solana_hash::Hash,
+    cu_limit: u32,
+    loaded_data_limit: u32,
+) -> VersionedTransaction {
+    let config = TransactionConfig::empty()
+        .with_compute_unit_limit(cu_limit)
+        .with_loaded_accounts_data_size_limit(loaded_data_limit);
+    let msg = V1Message::try_compile_with_config(fee_payer, &[ix], recent_blockhash, config)
+        .expect("compile v1 message");
+    let num_sigs = msg.header.num_required_signatures as usize;
+    VersionedTransaction {
+        signatures: vec![Default::default(); num_sigs],
+        message: VersionedMessage::V1(msg),
+    }
 }
 
 fn build_txv1(
@@ -80,7 +103,7 @@ fn build_txv1(
 
 #[test]
 fn inscribe_chunk_txv1_under_400_cu_cap_and_sub_150_cu_actual() {
-    let (mut svm, program_id, payer) = setup_svm();
+    let (mut svm, program_id, payer, _admin) = setup_svm();
 
     let payload = vec![0xABu8; MAX_CHUNK_PAYLOAD];
     let ix_data = encode_inscribe_chunk_ix(1, 0, &payload).unwrap();
@@ -124,7 +147,7 @@ fn inscribe_chunk_txv1_under_400_cu_cap_and_sub_150_cu_actual() {
 
 #[test]
 fn finalize_manifest_pda_freezes_permanently_and_rejects_remutation() {
-    let (mut svm, program_id, payer) = setup_svm();
+    let (mut svm, program_id, payer, admin) = setup_svm();
 
     let model_id: u16 = 42;
     let (pda, bump) = Address::find_program_address(
@@ -161,7 +184,8 @@ fn finalize_manifest_pda_freezes_permanently_and_rejects_remutation() {
         cloak_key,
     };
 
-    let ix = Instruction {
+    // Unauthorized random signer attempting to squat/finalize ManifestPDA MUST fail!
+    let unauth_ix = Instruction {
         program_id,
         accounts: vec![
             AccountMeta::new_readonly(payer.pubkey(), true),
@@ -169,11 +193,25 @@ fn finalize_manifest_pda_freezes_permanently_and_rejects_remutation() {
         ],
         data: finalize.encode().to_vec(),
     };
+    let (tx_unauth, _) = build_txv1(&payer, unauth_ix, svm.latest_blockhash(), 10_000, 65_536);
+    assert!(
+        svm.send_transaction(tx_unauth).is_err(),
+        "unauthorized signer MUST NOT be able to finalize or squat a ManifestPDA slot"
+    );
 
-    let (tx, _) = build_txv1(&payer, ix.clone(), svm.latest_blockhash(), 10_000, 65_536);
+    let ix = Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(admin, true),
+            AccountMeta::new(pda, false),
+        ],
+        data: finalize.encode().to_vec(),
+    };
+
+    let tx = build_txv1_unsigned_admin(&admin, ix.clone(), svm.latest_blockhash(), 10_000, 65_536);
     let meta = svm
         .send_transaction(tx)
-        .expect("0x01 FinalizeManifest must succeed");
+        .expect("0x01 FinalizeManifest by authorized protocol authority must succeed");
     println!(
         "[M1] 0x01 FinalizeManifest compute_units_consumed = {}",
         meta.compute_units_consumed
@@ -198,12 +236,12 @@ fn finalize_manifest_pda_freezes_permanently_and_rejects_remutation() {
     let ix2 = Instruction {
         program_id,
         accounts: vec![
-            AccountMeta::new_readonly(payer.pubkey(), true),
+            AccountMeta::new_readonly(admin, true),
             AccountMeta::new(pda, false),
         ],
         data: mutated.encode().to_vec(),
     };
-    let (tx2, _) = build_txv1(&payer, ix2, svm.latest_blockhash(), 10_000, 65_536);
+    let tx2 = build_txv1_unsigned_admin(&admin, ix2, svm.latest_blockhash(), 10_000, 65_536);
     let err = svm
         .send_transaction(tx2)
         .expect_err("re-finalizing frozen PDA must be rejected");
@@ -217,7 +255,7 @@ fn finalize_manifest_pda_freezes_permanently_and_rejects_remutation() {
 
 #[test]
 fn rejects_wrong_owner_and_malformed_or_oversized_calldata() {
-    let (mut svm, program_id, payer) = setup_svm();
+    let (mut svm, program_id, payer, admin) = setup_svm();
 
     // 1. Wrong owner on FinalizeManifest
     let model_id: u16 = 9;
@@ -251,12 +289,12 @@ fn rejects_wrong_owner_and_malformed_or_oversized_calldata() {
     let wrong_owner_ix = Instruction {
         program_id,
         accounts: vec![
-            AccountMeta::new_readonly(payer.pubkey(), true),
+            AccountMeta::new_readonly(admin, true),
             AccountMeta::new(pda, false),
         ],
         data: finalize.encode().to_vec(),
     };
-    let (tx_wo, _) = build_txv1(&payer, wrong_owner_ix, svm.latest_blockhash(), 10_000, 65_536);
+    let tx_wo = build_txv1_unsigned_admin(&admin, wrong_owner_ix, svm.latest_blockhash(), 10_000, 65_536);
     assert!(
         svm.send_transaction(tx_wo).is_err(),
         "wrong owner must be rejected"
@@ -339,7 +377,7 @@ fn rejects_wrong_owner_and_malformed_or_oversized_calldata() {
 
 #[test]
 fn finalize_manifest_auto_creates_fresh_pda_via_cpi_for_live_devnet() {
-    let (mut svm, program_id, payer) = setup_svm();
+    let (mut svm, program_id, _payer, admin) = setup_svm();
     let model_id: u16 = 77;
     let (pda, bump) = Address::find_program_address(
         &[MANIFEST_SEED_PREFIX, &model_id.to_le_bytes()],
@@ -362,13 +400,13 @@ fn finalize_manifest_auto_creates_fresh_pda_via_cpi_for_live_devnet() {
     let ix = Instruction {
         program_id,
         accounts: vec![
-            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new(admin, true),
             AccountMeta::new(pda, false),
             AccountMeta::new_readonly(system_prog, false),
         ],
         data: finalize.encode().to_vec(),
     };
-    let (tx, _) = build_txv1(&payer, ix, svm.latest_blockhash(), 20_000, 65_536);
+    let tx = build_txv1_unsigned_admin(&admin, ix, svm.latest_blockhash(), 20_000, 65_536);
     let meta = svm
         .send_transaction(tx)
         .expect("fresh PDA auto-creation via CPI must succeed");

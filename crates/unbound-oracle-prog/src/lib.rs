@@ -9,15 +9,18 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::CreateAccount;
 use unbound_common::onchain::{
-    EnclaveRecordState, OracleFulfillMessage, PromptRequestHeader, ENCLAVE_DISCRIMINATOR,
+    EnclaveRecordState, OracleFulfillMessage, PromptRequestHeader, CANONICAL_BURN_VAULT,
+    CANONICAL_MANIFEST_PROGRAM_ID, CANONICAL_PROTOCOL_AUTHORITY, ENCLAVE_DISCRIMINATOR,
     ENCLAVE_RECORD_SIZE, ENCLAVE_SEED_PREFIX, IX_ORACLE_CANCEL_EXPIRED,
     IX_ORACLE_FULFILL_INFERENCE, IX_ORACLE_REGISTER_ENCLAVE, IX_ORACLE_REQUEST_INFERENCE,
-    ORACLE_AUTH_SEED_PREFIX, ORACLE_DEFAULT_TIMEOUT_SLOTS, ORACLE_FULFILL_MSG_LEN,
-    ORACLE_MAX_PROMPT_BYTES, ORACLE_MIN_FEE_LAMPORTS, REQUEST_DISCRIMINATOR, REQUEST_HEADER_SIZE,
-    REQUEST_SEED_PREFIX,
+    IX_ORACLE_REVOKE_ENCLAVE, ORACLE_AUTH_SEED_PREFIX, ORACLE_DEFAULT_TIMEOUT_SLOTS,
+    ORACLE_FULFILL_MSG_LEN, ORACLE_MAX_PROMPT_BYTES, ORACLE_MIN_FEE_LAMPORTS,
+    REQUEST_DISCRIMINATOR, REQUEST_HEADER_SIZE, REQUEST_SEED_PREFIX,
 };
 
+pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array([0u8; 32]);
 pub const MANIFEST_DISCRIMINATOR: [u8; 8] = [0x84, 0xa1, 0xf1, 0x18, 0x07, 0x0d, 0xd3, 0x3e];
+pub const MANIFEST_SEED_PREFIX: &[u8] = &[0xc5, 0xda, 0x46, 0xcc, 0x43, 0x0e, 0xcb, 0x0d];
 pub const MANIFEST_MIN_LEN: usize = 144;
 
 /// Native Solana Ed25519 signature verification precompile (`Ed25519SigVerify111111111111111111111111111`).
@@ -58,6 +61,7 @@ pub fn process_instruction(
         IX_ORACLE_REQUEST_INFERENCE => process_request_inference(program_id, accounts, data),
         IX_ORACLE_FULFILL_INFERENCE => process_fulfill_inference(program_id, accounts, data),
         IX_ORACLE_CANCEL_EXPIRED => process_cancel_expired(program_id, accounts),
+        IX_ORACLE_REVOKE_ENCLAVE => process_revoke_enclave(program_id, accounts),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -102,7 +106,7 @@ fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, ProgramError> {
 
 /// `0x00 RegisterEnclave`:
 /// Data (59B): `[0x00, bump(1B), hw_type(1B), ttl_slots(8B LE), manifest_program_id(32B), enclave_measurement(16B)]`
-/// Accounts: `[payout_authority(WS), signing_key(S), enclave_pda(W), manifest_pda(R), system_program(R)]`
+/// Accounts: `[registrar(S), payout_authority(WS), signing_key(S), enclave_pda(W), manifest_pda(R), system_program(R)]`
 #[inline(never)]
 fn process_register_enclave(
     program_id: &Address,
@@ -112,17 +116,27 @@ fn process_register_enclave(
     if data.len() != 59 {
         return Err(ProgramError::InvalidInstructionData);
     }
-    if accounts.len() < 5 {
+    if accounts.len() < 6 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
 
-    let (first_three, rest) = accounts.split_at_mut(3);
-    let (auth_and_key, enclave_slice) = first_three.split_at_mut(2);
-    let payout_authority = &auth_and_key[0];
-    let signing_key = &auth_and_key[1];
+    let (first_four, rest) = accounts.split_at_mut(4);
+    let (signers_three, enclave_slice) = first_four.split_at_mut(3);
+    let registrar = &signers_three[0];
+    let payout_authority = &signers_three[1];
+    let signing_key = &signers_three[2];
     let enclave_acc = &mut enclave_slice[0];
     let manifest_acc = &rest[0];
+    let sys_prog = &rest[1];
+    if sys_prog.address() != &SYSTEM_PROGRAM_ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
 
+    if !registrar.is_signer()
+        || registrar.address().as_array() != &CANONICAL_PROTOCOL_AUTHORITY
+    {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
     if !payout_authority.is_signer() || !signing_key.is_signer() || !enclave_acc.is_writable() {
         return Err(ProgramError::MissingRequiredSignature);
     }
@@ -141,9 +155,13 @@ fn process_register_enclave(
 
     let mut manifest_prog_bytes = [0u8; 32];
     manifest_prog_bytes.copy_from_slice(&data[11..43]);
-    let manifest_prog = Address::new_from_array(manifest_prog_bytes);
+    if manifest_prog_bytes != CANONICAL_MANIFEST_PROGRAM_ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let manifest_prog = Address::new_from_array(CANONICAL_MANIFEST_PROGRAM_ID);
 
-    // Verify ManifestPDA is owned by manifest_prog and permanently frozen (frozen == 1)
+    // Verify ManifestPDA is owned by canonical unbound-manifest-prog, matches canonical PDA seeds,
+    // and is permanently frozen (frozen == 1).
     if !manifest_acc.owned_by(&manifest_prog) || manifest_acc.data_len() < MANIFEST_MIN_LEN {
         return Err(ProgramError::IllegalOwner);
     }
@@ -152,6 +170,16 @@ fn process_register_enclave(
         let m_data = manifest_acc.try_borrow()?;
         if m_data[0..8] != MANIFEST_DISCRIMINATOR || m_data[10] != 1 {
             return Err(ProgramError::InvalidAccountData);
+        }
+        let m_model_id = [m_data[8], m_data[9]];
+        let m_bump = [m_data[11]];
+        let expected_manifest_pda = Address::create_program_address(
+            &[MANIFEST_SEED_PREFIX, &m_model_id, &m_bump],
+            &manifest_prog,
+        )
+        .map_err(|_| ProgramError::InvalidSeeds)?;
+        if manifest_acc.address() != &expected_manifest_pda {
+            return Err(ProgramError::InvalidSeeds);
         }
         gguf_sha256.copy_from_slice(&m_data[72..104]);
     }
@@ -210,7 +238,7 @@ fn process_register_enclave(
 /// Data (78 + prompt_len):
 ///   `[0x01, nonce(8B), fee_lamports(8B), timeout_slots(8B), seed(8B), max_tokens(2B), bump(1B),
 ///     callback_program_id(32B), callback_discriminator(8B), prompt_len(2B), prompt_bytes...]`
-/// Accounts: `[requester(WS), refund_to(R), request_pda(W), system_program(R)]`
+/// Accounts: `[requester(WS), refund_to(R), request_pda(W), system_program(R), target_enclave_pda(R)]`
 #[inline(never)]
 fn process_request_inference(
     program_id: &Address,
@@ -220,18 +248,48 @@ fn process_request_inference(
     if data.len() < 79 {
         return Err(ProgramError::InvalidInstructionData);
     }
-    if accounts.len() < 4 {
+    if accounts.len() < 5 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
 
-    let (first_three, _) = accounts.split_at_mut(3);
+    let (first_three, rest) = accounts.split_at_mut(3);
     let (req_and_refund, pda_slice) = first_three.split_at_mut(2);
     let requester = &req_and_refund[0];
     let refund_to = &req_and_refund[1];
     let request_acc = &mut pda_slice[0];
+    let sys_prog = &rest[0];
+    let target_enclave_acc = &rest[1];
+    if sys_prog.address() != &SYSTEM_PROGRAM_ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
 
     if !requester.is_signer() || !request_acc.is_writable() {
         return Err(ProgramError::MissingRequiredSignature);
+    }
+
+    // Validate target_enclave_pda is a live, active, registrar-authorized EnclaveRecordPDA
+    let clock = Clock::get()?;
+    {
+        if !target_enclave_acc.owned_by(program_id)
+            || target_enclave_acc.data_len() != ENCLAVE_RECORD_SIZE
+        {
+            return Err(ProgramError::IllegalOwner);
+        }
+        let e_data = target_enclave_acc.try_borrow()?;
+        let enclave = EnclaveRecordState::from_bytes(&e_data)
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        if !enclave.is_active() || clock.slot > enclave.expires_at_slot() {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let e_bump = [enclave.bump];
+        let expected_enclave = Address::create_program_address(
+            &[ENCLAVE_SEED_PREFIX, &enclave.signing_key, &e_bump],
+            program_id,
+        )
+        .map_err(|_| ProgramError::InvalidSeeds)?;
+        if target_enclave_acc.address() != &expected_enclave {
+            return Err(ProgramError::InvalidSeeds);
+        }
     }
 
     let nonce_bytes = [
@@ -299,7 +357,6 @@ fn process_request_inference(
     .invoke_signed(&[signer])?;
 
     let prompt_sha256 = svm_sha256(prompt_bytes);
-    let clock = Clock::get()?;
     let expires_at_slot = clock.slot.saturating_add(timeout_slots);
 
     let mut dst = request_acc.try_borrow_mut()?;
@@ -318,6 +375,7 @@ fn process_request_inference(
     dst[180] = bump;
     dst[181] = 0; // fulfilled = 0
     dst[182..184].fill(0);
+    dst[184..216].copy_from_slice(target_enclave_acc.address().as_ref());
     dst[REQUEST_HEADER_SIZE..account_space].copy_from_slice(prompt_bytes);
 
     Ok(())
@@ -533,7 +591,7 @@ fn process_fulfill_inference(
     }
     let output_bytes = &data[36..];
 
-    // 1. Validate EnclaveRecordPDA
+    // 1. Validate EnclaveRecordPDA (ownership, canonical PDA seeds, active, non-expired)
     let (enclave_signing_key, enclave_payout, manifest_pda) = {
         let enclave_acc = &accounts[0];
         if !enclave_acc.owned_by(program_id) || enclave_acc.data_len() != ENCLAVE_RECORD_SIZE {
@@ -549,10 +607,19 @@ fn process_fulfill_inference(
         if clock.slot > enclave.expires_at_slot() {
             return Err(ProgramError::InvalidAccountData);
         }
+        let e_bump = [enclave.bump];
+        let expected_enclave = Address::create_program_address(
+            &[ENCLAVE_SEED_PREFIX, &enclave.signing_key, &e_bump],
+            program_id,
+        )
+        .map_err(|_| ProgramError::InvalidSeeds)?;
+        if enclave_acc.address() != &expected_enclave {
+            return Err(ProgramError::InvalidSeeds);
+        }
         (enclave.signing_key, enclave.payout_authority, enclave.manifest_pda)
     };
 
-    // 2. Validate PromptRequestPDA
+    // 2. Validate PromptRequestPDA & enforce target_enclave_pda binding
     let (
         req_refund_to,
         callback_program_bytes,
@@ -561,6 +628,7 @@ fn process_fulfill_inference(
         nonce,
         fee_lamports,
         seed,
+        target_enclave_pda,
     ) = {
         let req_acc = &accounts[1];
         if !req_acc.owned_by(program_id) || req_acc.data_len() < REQUEST_HEADER_SIZE {
@@ -580,14 +648,39 @@ fn process_fulfill_inference(
             hdr.nonce(),
             hdr.fee_lamports(),
             hdr.seed(),
+            hdr.target_enclave_pda,
         )
     };
 
+    // Enforce request-to-enclave binding: only the bound authorized EnclaveRecordPDA may fulfill!
+    if accounts[0].address().as_array() != &target_enclave_pda {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    // Enforce canonical burn_vault, payout_authority, refund_to writability & account distinctness
+    if !accounts[1].is_writable()
+        || !accounts[2].is_writable()
+        || !accounts[3].is_writable()
+        || !accounts[4].is_writable()
+    {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    if accounts[2].address().as_array() != &CANONICAL_BURN_VAULT {
+        return Err(ProgramError::InvalidArgument);
+    }
     if accounts[3].address().as_array() != &enclave_payout {
         return Err(ProgramError::InvalidArgument);
     }
     if accounts[4].address().as_array() != &req_refund_to {
         return Err(ProgramError::InvalidArgument);
+    }
+    if accounts[1].address() == accounts[2].address()
+        || accounts[1].address() == accounts[3].address()
+        || accounts[1].address() == accounts[4].address()
+        || accounts[2].address() == accounts[3].address()
+        || accounts[2].address() == accounts[4].address()
+    {
+        return Err(ProgramError::InvalidAccountData);
     }
 
     // 3. Compute output_sha256 on-chain and verify preceding native Ed25519 precompile!
@@ -625,14 +718,20 @@ fn process_fulfill_inference(
         )?;
     }
 
-    // 5. Route fee_lamports 50/50 (BurnVaultPDA / payout_authority), zero PDA, refund 100% rent!
+    // 5. Route fee_lamports 50/50 (canonical BurnVault / payout_authority), zero PDA, refund 100% rent!
     let total_lamports = accounts[1].lamports();
     if total_lamports < fee_lamports {
         return Err(ProgramError::InsufficientFunds);
     }
-    let burn_share = fee_lamports / 2;
-    let operator_share = fee_lamports - burn_share;
-    let rent_refund = total_lamports - fee_lamports;
+    let burn_share = fee_lamports
+        .checked_div(2)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    let operator_share = fee_lamports
+        .checked_sub(burn_share)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    let rent_refund = total_lamports
+        .checked_sub(fee_lamports)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
 
     // Zero all request PDA bytes to prevent replay/revival
     {
@@ -674,6 +773,9 @@ fn process_cancel_expired(program_id: &Address, accounts: &mut [AccountView]) ->
     let req_acc = &mut req_slice[0];
     let refund_acc = &mut rest[0];
 
+    if !req_acc.is_writable() || !refund_acc.is_writable() || req_acc.address() == refund_acc.address() {
+        return Err(ProgramError::InvalidAccountData);
+    }
     if !req_acc.owned_by(program_id) || req_acc.data_len() < REQUEST_HEADER_SIZE {
         return Err(ProgramError::IllegalOwner);
     }
@@ -707,5 +809,35 @@ fn process_cancel_expired(program_id: &Address, accounts: &mut [AccountView]) ->
             .checked_add(total)
             .ok_or(ProgramError::ArithmeticOverflow)?,
     );
+    Ok(())
+}
+
+/// `0x04 RevokeEnclave`:
+/// Immediately deactivates an `EnclaveRecordPDA` (`active = 0`) by the authorized protocol registrar.
+/// Accounts: `[registrar(S), enclave_pda(W)]`
+#[inline(never)]
+fn process_revoke_enclave(program_id: &Address, accounts: &mut [AccountView]) -> ProgramResult {
+    if accounts.len() < 2 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let (reg_slice, rest) = accounts.split_at_mut(1);
+    let registrar = &reg_slice[0];
+    let enclave_acc = &mut rest[0];
+    if !registrar.is_signer()
+        || registrar.address().as_array() != &CANONICAL_PROTOCOL_AUTHORITY
+    {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !enclave_acc.is_writable()
+        || !enclave_acc.owned_by(program_id)
+        || enclave_acc.data_len() != ENCLAVE_RECORD_SIZE
+    {
+        return Err(ProgramError::IllegalOwner);
+    }
+    let mut dst = enclave_acc.try_borrow_mut()?;
+    if dst[0..8] != ENCLAVE_DISCRIMINATOR {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    dst[161] = 0; // active = 0
     Ok(())
 }

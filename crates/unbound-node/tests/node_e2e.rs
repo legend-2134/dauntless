@@ -507,6 +507,7 @@ async fn m8_4_oracle_worker_polls_and_fulfills_txv1_with_ed25519_precompile() {
     req_raw[178..180].copy_from_slice(&(prompt.len() as u16).to_le_bytes());
     req_raw[180] = 254;
     req_raw[181] = 0; // unfulfilled
+    req_raw[184..216].copy_from_slice(enclave_pda.as_ref()); // target_enclave_pda
     req_raw[REQUEST_HEADER_SIZE..].copy_from_slice(prompt);
 
     struct OracleRpcMock {

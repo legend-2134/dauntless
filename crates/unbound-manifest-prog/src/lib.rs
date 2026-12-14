@@ -11,6 +11,12 @@ use pinocchio::{
 
 pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array([0u8; 32]);
 
+/// Authorized protocol authority required to finalize new `ManifestPDA` slots (`95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5`).
+pub const CANONICAL_PROTOCOL_AUTHORITY: [u8; 32] = [
+    119, 238, 86, 240, 245, 255, 44, 1, 69, 44, 4, 205, 190, 130, 11, 131, 119, 214, 172, 150, 174,
+    185, 167, 2, 40, 170, 13, 247, 151, 185, 202, 110,
+];
+
 pub const MANIFEST_DISCRIMINATOR: [u8; 8] = [0x84, 0xa1, 0xf1, 0x18, 0x07, 0x0d, 0xd3, 0x3e];
 pub const MANIFEST_SEED_PREFIX: &[u8] = &[0xc5, 0xda, 0x46, 0xcc, 0x43, 0x0e, 0xcb, 0x0d];
 pub const MANIFEST_SIZE: usize = 144;
@@ -100,6 +106,9 @@ fn process_finalize_manifest(ctx: &mut InstructionContext, data: &[u8]) -> Progr
         MaybeAccount::Duplicated(_) => return Err(ProgramError::InvalidAccountData),
     };
     if !authority.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if authority.address().as_array() != &CANONICAL_PROTOCOL_AUTHORITY {
         return Err(ProgramError::MissingRequiredSignature);
     }
 

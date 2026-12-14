@@ -7,6 +7,27 @@
 //! - Zero heap allocations
 //! - Every layer kernel is `#[inline(never)]` with local stack < 1,024 bytes (sBPFv3 4KB frame limit)
 
+/// Canonical Solana Mainnet protocol authority / registrar / treasury (`95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5`).
+pub const CANONICAL_PROTOCOL_AUTHORITY: [u8; 32] = [
+    119, 238, 86, 240, 245, 255, 44, 1, 69, 44, 4, 205, 190, 130, 11, 131, 119, 214, 172, 150, 174,
+    185, 167, 2, 40, 170, 13, 247, 151, 185, 202, 110,
+];
+
+/// Canonical Solana Mainnet `unbound-manifest-prog` program ID (`AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe`).
+pub const CANONICAL_MANIFEST_PROGRAM_ID: [u8; 32] = [
+    147, 24, 181, 149, 191, 39, 142, 150, 202, 19, 99, 15, 44, 183, 56, 252, 25, 239, 39, 252, 55,
+    248, 63, 16, 190, 210, 204, 44, 231, 74, 69, 15,
+];
+
+/// Canonical Solana burn vault incinerator (`1nc1nerator11111111111111111111111111111111`).
+pub const CANONICAL_BURN_VAULT: [u8; 32] = [
+    0, 51, 144, 114, 141, 52, 17, 96, 121, 189, 201, 17, 191, 255, 0, 219, 212, 77, 46, 205, 204,
+    247, 156, 166, 225, 0, 56, 225, 0, 0, 0, 0,
+];
+
+/// Canonical Solana Mainnet protocol treasury receiving the 50% Reflex toll split (`95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5`).
+pub const CANONICAL_TREASURY: [u8; 32] = CANONICAL_PROTOCOL_AUTHORITY;
+
 /// Reflex Weights PDA constants (`256 -> 512 -> 256 -> 8` = 264,192 ternary weights).
 /// All discriminators and PDA seeds are opaque SHA-256 byte arrays (zero ASCII in `.rodata`).
 pub const REFLEX_DISCRIMINATOR: [u8; 8] = [0x4a, 0x80, 0x4b, 0x6b, 0x24, 0xa8, 0xab, 0xec];
@@ -67,7 +88,7 @@ pub const ENCLAVE_RECORD_SIZE: usize = 168;
 
 pub const REQUEST_DISCRIMINATOR: [u8; 8] = [0xab, 0xec, 0x41, 0xe8, 0x4b, 0x8c, 0xfc, 0xc4];
 pub const REQUEST_SEED_PREFIX: &[u8] = &[0x70, 0x53, 0x9c, 0x20, 0x33, 0x4c, 0x6a, 0x36];
-pub const REQUEST_HEADER_SIZE: usize = 184;
+pub const REQUEST_HEADER_SIZE: usize = 216;
 pub const ORACLE_AUTH_SEED_PREFIX: &[u8] = &[0xb3, 0x13, 0x52, 0xc8, 0x9b, 0xdb, 0x57, 0xe5];
 
 pub const ORACLE_MAX_PROMPT_BYTES: usize = 2048;
@@ -83,6 +104,7 @@ pub const IX_ORACLE_REGISTER_ENCLAVE: u8 = 0x00;
 pub const IX_ORACLE_REQUEST_INFERENCE: u8 = 0x01;
 pub const IX_ORACLE_FULFILL_INFERENCE: u8 = 0x02;
 pub const IX_ORACLE_CANCEL_EXPIRED: u8 = 0x03;
+pub const IX_ORACLE_REVOKE_ENCLAVE: u8 = 0x04;
 
 pub const HW_TYPE_DETERMINISTIC_OPTIMISTIC: u8 = 0;
 pub const HW_TYPE_AMD_SEV_SNP: u8 = 1;
@@ -217,7 +239,7 @@ impl EnclaveRecordState {
     }
 }
 
-/// 184-byte packed header of `PromptRequestPDA` (followed by `prompt_len` UTF-8 bytes).
+/// 216-byte packed header of `PromptRequestPDA` (followed by `prompt_len` UTF-8 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptRequestHeader {
@@ -236,6 +258,8 @@ pub struct PromptRequestHeader {
     pub bump: u8,
     pub fulfilled: u8,
     pub reserved: [u8; 2],
+    /// Authorized `EnclaveRecordPDA` bound at `RequestInference` time; only this enclave may fulfill.
+    pub target_enclave_pda: [u8; 32],
 }
 
 impl PromptRequestHeader {

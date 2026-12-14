@@ -4,7 +4,12 @@ use rand::RngCore;
 use solana_account::Account;
 use solana_address::Address;
 use solana_hash::Hash;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
+use solana_message::{
+    v1::{Message as V1Message, TransactionConfig},
+    VersionedMessage,
+};
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
@@ -17,11 +22,12 @@ use unbound_blaster::{
     compile_chunk_txv1, derive_ephemeral_wallets, derive_manifest_pda, fund_ephemeral_wallets,
     run_blast, send_finalize_manifest, sweep_ephemeral_wallets, BlasterConfig, CompletedBitmap,
 };
+use unbound_common::onchain::CANONICAL_PROTOCOL_AUTHORITY;
 use unbound_common::{
     decode_inscribe_chunk_ix, pack_gguf_to_archive, split_and_cloak_chunks,
-    uncloak_chunks_in_place, unpack_archive_to_gguf, ManifestState, MerkleTree, ARCHIVE_MAGIC,
-    GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, MANIFEST_SIZE,
-    MAX_CHUNK_PAYLOAD, TXV1_PREFIX_BYTE,
+    uncloak_chunks_in_place, unpack_archive_to_gguf, FinalizeManifestPayload, ManifestState,
+    MerkleTree, ARCHIVE_MAGIC, GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
+    MANIFEST_SIZE, MAX_CHUNK_PAYLOAD, TXV1_PREFIX_BYTE,
 };
 
 fn sbf_so_path() -> PathBuf {
@@ -196,16 +202,18 @@ impl TxTransport for LiteSvmTransport {
 
 #[tokio::test]
 async fn m3_e2e_64_chunks_16_wallets_drop_restart_finalize_and_sweep() {
-    let mut svm = LiteSVM::new();
+    let mut svm = LiteSVM::new().with_sigverify(false);
     let program_id = Address::new_unique();
     let so_bytes = std::fs::read(sbf_so_path()).expect("compiled SBF .so");
     svm.add_program(program_id, &so_bytes).unwrap();
 
     let master = Keypair::new();
+    let protocol_authority = Address::new_from_array(CANONICAL_PROTOCOL_AUTHORITY);
     svm.airdrop(&master.pubkey(), 50_000_000_000).unwrap();
+    svm.airdrop(&protocol_authority, 10_000_000_000).unwrap();
 
     let model_id: u16 = 7;
-    let (pda, _bump) = derive_manifest_pda(&program_id, model_id);
+    let (pda, bump) = derive_manifest_pda(&program_id, model_id);
     let rent = svm.minimum_balance_for_rent_exemption(MANIFEST_SIZE);
     svm.set_account(
         pda,
@@ -308,23 +316,59 @@ async fn m3_e2e_64_chunks_16_wallets_drop_restart_finalize_and_sweep() {
         report.end_slot
     );
 
-    // 5. Finalize & permanently freeze ManifestPDA (revealing ChaCha20 cloak_key on-chain!)
-    let (final_pda, _fin_sig) = send_finalize_manifest(
-        transport.as_ref(),
-        &master,
-        &program_id,
+    // 5a. SECURITY REJECTION (Flaw #4): Unauthorized signer MUST be rejected on FinalizeManifest!
+    assert!(
+        send_finalize_manifest(
+            transport.as_ref(),
+            &master,
+            &program_id,
+            model_id,
+            report.total_chunks,
+            archive.len() as u64,
+            report.start_slot,
+            report.end_slot,
+            merkle_root,
+            gguf_sha256,
+            cloak_key,
+        )
+        .await
+        .is_err(),
+        "unauthorized signer MUST be rejected on FinalizeManifest"
+    );
+
+    // 5b. Finalize & permanently freeze ManifestPDA as CANONICAL_PROTOCOL_AUTHORITY (revealing cloak_key)
+    let finalize_payload = FinalizeManifestPayload {
         model_id,
-        report.total_chunks,
-        archive.len() as u64,
-        report.start_slot,
-        report.end_slot,
+        bump,
+        total_chunks: report.total_chunks,
+        archive_bytes: archive.len() as u64,
+        start_slot: report.start_slot,
+        end_slot: report.end_slot,
         merkle_root,
         gguf_sha256,
         cloak_key,
-    )
-    .await
-    .unwrap();
-    assert_eq!(final_pda, pda);
+    };
+    let fin_ix = Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(protocol_authority, true),
+            AccountMeta::new(pda, false),
+            AccountMeta::new_readonly(Address::new_from_array([0u8; 32]), false),
+        ],
+        data: finalize_payload.encode().to_vec(),
+    };
+    let bh_fin = transport.get_latest_blockhash().await.unwrap();
+    let fin_cfg = TransactionConfig::empty()
+        .with_compute_unit_limit(25_000)
+        .with_loaded_accounts_data_size_limit(65_536);
+    let fin_msg = V1Message::try_compile_with_config(&protocol_authority, &[fin_ix], bh_fin, fin_cfg)
+        .unwrap();
+    let fin_tx = VersionedTransaction {
+        signatures: vec![Signature::default()],
+        message: VersionedMessage::V1(fin_msg),
+    };
+    let fin_wire = wincode::serialize(&fin_tx).unwrap();
+    transport.send_txv1_wire(&fin_wire).await.unwrap();
 
     // Verify on-chain ManifestPDA state
     {

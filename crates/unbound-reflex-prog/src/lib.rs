@@ -8,13 +8,16 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{CreateAccount, Transfer};
 use unbound_common::onchain::{
-    encode_reflex_logits, eval_reflex_bitnet, ReflexWeightsHeader, IX_REFLEX_FREEZE,
-    IX_REFLEX_INFER_SYNC, IX_REFLEX_INIT, IX_REFLEX_WRITE_CHUNK, REFLEX_DISCRIMINATOR,
-    REFLEX_HEADER_SIZE, REFLEX_IN_DIM, REFLEX_PDA_SIZE, REFLEX_SEED_PREFIX,
+    encode_reflex_logits, eval_reflex_bitnet, ReflexWeightsHeader, CANONICAL_BURN_VAULT,
+    CANONICAL_MANIFEST_PROGRAM_ID, CANONICAL_PROTOCOL_AUTHORITY, CANONICAL_TREASURY,
+    IX_REFLEX_FREEZE, IX_REFLEX_INFER_SYNC, IX_REFLEX_INIT, IX_REFLEX_WRITE_CHUNK,
+    REFLEX_DISCRIMINATOR, REFLEX_HEADER_SIZE, REFLEX_IN_DIM, REFLEX_PDA_SIZE, REFLEX_SEED_PREFIX,
     REFLEX_WEIGHTS_BLOB_SIZE,
 };
 
+pub const SYSTEM_PROGRAM_ID: Address = Address::new_from_array([0u8; 32]);
 pub const MANIFEST_DISCRIMINATOR: [u8; 8] = [0x84, 0xa1, 0xf1, 0x18, 0x07, 0x0d, 0xd3, 0x3e];
+pub const MANIFEST_SEED_PREFIX: &[u8] = &[0xc5, 0xda, 0x46, 0xcc, 0x43, 0x0e, 0xcb, 0x0d];
 pub const MANIFEST_MIN_LEN: usize = 144;
 pub const INITIAL_CREATE_SPACE: usize = 10_240; // Solana SVM MAX_PERMITTED_DATA_INCREASE per ix
 pub const MAX_REFLEX_CHUNK_BYTES: usize = 3_880; // Fits comfortably inside 4,096B txv1
@@ -67,14 +70,21 @@ fn process_init(program_id: &Address, accounts: &mut [AccountView], data: &[u8])
     if !authority.is_signer() || !reflex_acc.is_writable() {
         return Err(ProgramError::MissingRequiredSignature);
     }
+    if authority.address().as_array() != &CANONICAL_PROTOCOL_AUTHORITY {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
 
     let model_id_bytes = [data[1], data[2]];
     let bump = data[3];
     let mut manifest_prog_bytes = [0u8; 32];
     manifest_prog_bytes.copy_from_slice(&data[36..68]);
-    let manifest_prog = Address::new_from_array(manifest_prog_bytes);
+    if manifest_prog_bytes != CANONICAL_MANIFEST_PROGRAM_ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let manifest_prog = Address::new_from_array(CANONICAL_MANIFEST_PROGRAM_ID);
 
-    // Verify parent ManifestPDA is owned by unbound-manifest-prog and permanently frozen (frozen == 1)
+    // Verify parent ManifestPDA is owned by canonical unbound-manifest-prog, matches canonical PDA seeds
+    // for this exact model_id, and is permanently frozen (frozen == 1).
     if !manifest_acc.owned_by(&manifest_prog) || manifest_acc.data_len() < MANIFEST_MIN_LEN {
         return Err(ProgramError::IllegalOwner);
     }
@@ -82,6 +92,18 @@ fn process_init(program_id: &Address, accounts: &mut [AccountView], data: &[u8])
         let m_data = manifest_acc.try_borrow()?;
         if m_data[0..8] != MANIFEST_DISCRIMINATOR || m_data[10] != 1 {
             return Err(ProgramError::InvalidAccountData);
+        }
+        if m_data[8..10] != model_id_bytes {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let m_bump = [m_data[11]];
+        let expected_manifest_pda = Address::create_program_address(
+            &[MANIFEST_SEED_PREFIX, &model_id_bytes, &m_bump],
+            &manifest_prog,
+        )
+        .map_err(|_| ProgramError::InvalidSeeds)?;
+        if manifest_acc.address() != &expected_manifest_pda {
+            return Err(ProgramError::InvalidSeeds);
         }
     }
 
@@ -101,6 +123,9 @@ fn process_init(program_id: &Address, accounts: &mut [AccountView], data: &[u8])
     if reflex_acc.data_len() == 0 {
         if !has_sys_prog {
             return Err(ProgramError::NotEnoughAccountKeys);
+        }
+        if rest[1].address() != &SYSTEM_PROGRAM_ID {
+            return Err(ProgramError::IncorrectProgramId);
         }
         let full_rent = Rent::get()?.try_minimum_balance(REFLEX_PDA_SIZE)?;
         let needed = full_rent.saturating_sub(reflex_acc.lamports());
@@ -275,20 +300,41 @@ fn process_infer_sync(program_id: &Address, accounts: &[AccountView], data: &[u8
         (hdr.toll_lamports(), hdr.authority)
     };
 
-    // Optional 50/50 BurnVault + Treasury micro-toll
+    // Enforced 50/50 canonical BurnVault + canonical Treasury micro-toll
     if toll_lamports > 0 {
-        if accounts.len() < 4 {
+        if accounts.len() < 2 {
             return Err(ProgramError::NotEnoughAccountKeys);
         }
         let caller = &accounts[1];
+        if !caller.is_signer() {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
         if caller.address().as_array() != &authority_bytes {
-            if !caller.is_signer() {
-                return Err(ProgramError::MissingRequiredSignature);
+            if accounts.len() < 5 {
+                return Err(ProgramError::NotEnoughAccountKeys);
             }
             let burn_vault = &accounts[2];
             let treasury = &accounts[3];
-            let burn_share = toll_lamports / 2;
-            let treasury_share = toll_lamports - burn_share;
+            let sys_prog = &accounts[4];
+            if !burn_vault.is_writable()
+                || burn_vault.address().as_array() != &CANONICAL_BURN_VAULT
+            {
+                return Err(ProgramError::InvalidArgument);
+            }
+            if !treasury.is_writable()
+                || treasury.address().as_array() != &CANONICAL_TREASURY
+            {
+                return Err(ProgramError::InvalidArgument);
+            }
+            if sys_prog.address() != &SYSTEM_PROGRAM_ID {
+                return Err(ProgramError::IncorrectProgramId);
+            }
+            let burn_share = toll_lamports
+                .checked_div(2)
+                .ok_or(ProgramError::ArithmeticOverflow)?;
+            let treasury_share = toll_lamports
+                .checked_sub(burn_share)
+                .ok_or(ProgramError::ArithmeticOverflow)?;
             if burn_share > 0 {
                 Transfer {
                     from: caller,

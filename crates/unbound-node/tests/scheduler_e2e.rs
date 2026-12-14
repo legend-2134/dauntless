@@ -269,6 +269,7 @@ async fn m9_oracle_worker_thinking_budget_guard_and_think_separation() {
         raw[178..180].copy_from_slice(&(prompt.len() as u16).to_le_bytes());
         raw[180] = 254;
         raw[181] = 0;
+        raw[184..216].copy_from_slice(enclave_pda.as_ref());
         raw[REQUEST_HEADER_SIZE..].copy_from_slice(prompt);
         (pda, raw)
     };

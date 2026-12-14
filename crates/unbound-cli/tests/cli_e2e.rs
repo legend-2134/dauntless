@@ -5,8 +5,14 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use solana_account::Account;
 use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
+use solana_message::{
+    v1::{Message as V1Message, TransactionConfig},
+    VersionedMessage,
+};
 use solana_signer::Signer;
+use solana_transaction::versioned::VersionedTransaction;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -21,6 +27,7 @@ use unbound_cli::car::{stream_chunks_from_car, write_car_v1_tx_slice};
 use unbound_cli::deaddrop::{decrypt_dead_drop_from_txv1_wire, encrypt_to_dead_drop_txv1};
 use unbound_cli::reconstruct::reconstruct_and_verify_gguf;
 use unbound_cli::rpc_pull::{fetch_manifest_pda, pull_chunks_from_rpc};
+use unbound_common::onchain::CANONICAL_PROTOCOL_AUTHORITY;
 use unbound_common::{
     pack_gguf_to_archive, split_and_cloak_chunks, x25519_public_from_secret,
     FinalizeManifestPayload, ManifestState, MerkleTree, GGML_TYPE_BF16, GGML_TYPE_F32,
@@ -172,13 +179,15 @@ async fn mock_rpc_handler(State(st): State<Arc<MockRpcState>>, Json(req): Json<V
 #[tokio::test]
 async fn m4_e2e_pull_via_rpc_v1_and_car_stream_plus_deaddrop() {
     // 1. Inscribe 64+ chunk synthetic GGUF on LiteSVM using real compiled SBPF v3 program
-    let mut svm = LiteSVM::new();
+    let mut svm = LiteSVM::new().with_sigverify(false);
     let program_id = Address::new_unique();
     let so_bytes = std::fs::read(sbf_so_path()).unwrap();
     svm.add_program(program_id, &so_bytes).unwrap();
 
     let master = Keypair::new();
+    let protocol_authority = Address::new_from_array(CANONICAL_PROTOCOL_AUTHORITY);
     svm.airdrop(&master.pubkey(), 20_000_000_000).unwrap();
+    svm.airdrop(&protocol_authority, 10_000_000_000).unwrap();
     let wallets = derive_ephemeral_wallets(&master, 16);
     for w in &wallets {
         svm.airdrop(&w.pubkey(), 5_000_000).unwrap();
@@ -236,9 +245,34 @@ async fn m4_e2e_pull_via_rpc_v1_and_car_stream_plus_deaddrop() {
         gguf_sha256,
         cloak_key,
     };
-    let fin_tx =
+    // Unauthorized signer must be rejected on FinalizeManifest (Flaw #4)
+    let rogue_fin_tx =
         compile_finalize_txv1(&master, &program_id, &pda, &finalize_payload, bh, None).unwrap();
-    svm.send_transaction(fin_tx.tx).unwrap();
+    assert!(
+        svm.send_transaction(rogue_fin_tx.tx).is_err(),
+        "unauthorized signer MUST be rejected on FinalizeManifest"
+    );
+
+    // Authorized CANONICAL_PROTOCOL_AUTHORITY finalizes ManifestPDA cleanly
+    let fin_ix = Instruction {
+        program_id,
+        accounts: vec![
+            AccountMeta::new(protocol_authority, true),
+            AccountMeta::new(pda, false),
+            AccountMeta::new_readonly(Address::new_from_array([0u8; 32]), false),
+        ],
+        data: finalize_payload.encode().to_vec(),
+    };
+    let fin_cfg = TransactionConfig::empty()
+        .with_compute_unit_limit(25_000)
+        .with_loaded_accounts_data_size_limit(65_536);
+    let fin_msg =
+        V1Message::try_compile_with_config(&protocol_authority, &[fin_ix], bh, fin_cfg).unwrap();
+    let fin_tx = VersionedTransaction {
+        signatures: vec![Default::default()],
+        message: VersionedMessage::V1(fin_msg),
+    };
+    svm.send_transaction(fin_tx).unwrap();
     let manifest_account_bytes = svm.get_account(&pda).unwrap().data;
 
     // 2. Start mock Solana JSON-RPC server enforcing integer maxSupportedTransactionVersion: 1

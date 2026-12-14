@@ -18,11 +18,12 @@ use std::str::FromStr;
 use std::time::Duration;
 use unbound_blaster::{load_keypair_file, RpcTransport, TxTransport};
 use unbound_common::onchain::{
-    decode_reflex_logits, eval_reflex_bitnet, OracleFulfillMessage, ENCLAVE_SEED_PREFIX,
-    HW_TYPE_DETERMINISTIC_OPTIMISTIC, IX_ORACLE_FULFILL_INFERENCE, IX_ORACLE_REGISTER_ENCLAVE,
-    IX_ORACLE_REQUEST_INFERENCE, IX_REFLEX_FREEZE, IX_REFLEX_INFER_SYNC, IX_REFLEX_INIT,
-    IX_REFLEX_WRITE_CHUNK, ORACLE_AUTH_SEED_PREFIX, REFLEX_INFER_DEFAULT_CU_LIMIT, REFLEX_IN_DIM,
-    REFLEX_SEED_PREFIX, REFLEX_WEIGHTS_BLOB_SIZE, REQUEST_SEED_PREFIX,
+    decode_reflex_logits, eval_reflex_bitnet, OracleFulfillMessage, CANONICAL_BURN_VAULT,
+    ENCLAVE_SEED_PREFIX, HW_TYPE_DETERMINISTIC_OPTIMISTIC, IX_ORACLE_FULFILL_INFERENCE,
+    IX_ORACLE_REGISTER_ENCLAVE, IX_ORACLE_REQUEST_INFERENCE, IX_REFLEX_FREEZE,
+    IX_REFLEX_INFER_SYNC, IX_REFLEX_INIT, IX_REFLEX_WRITE_CHUNK, ORACLE_AUTH_SEED_PREFIX,
+    REFLEX_INFER_DEFAULT_CU_LIMIT, REFLEX_IN_DIM, REFLEX_SEED_PREFIX, REFLEX_WEIGHTS_BLOB_SIZE,
+    REQUEST_SEED_PREFIX,
 };
 use unbound_common::{sha256_bytes, TXV1_MAX_SIZE, TXV1_PREFIX_BYTE};
 
@@ -379,15 +380,15 @@ async fn main() -> Result<()> {
     // =========================================================================
     let enclave_kp = Keypair::new();
     let refund_to = Keypair::new();
-    let burn_vault = Keypair::new();
+    let burn_vault = Address::new_from_array(CANONICAL_BURN_VAULT);
 
-    // Seed burn_vault and refund_to with 1,000,000 lamports so they stay rent-exempt
+    // Seed refund_to (and canonical burn_vault on fresh localnet) with 1,000,000 lamports
     let bh = transport.get_latest_blockhash().await?;
     let seed_wire = compile_txv1(
         &payer,
         &[&payer],
         &[
-            system_transfer_ix(&payer.pubkey(), &burn_vault.pubkey(), 1_000_000),
+            system_transfer_ix(&payer.pubkey(), &burn_vault, 1_000_000),
             system_transfer_ix(&payer.pubkey(), &refund_to.pubkey(), 1_000_000),
         ],
         bh,
@@ -396,7 +397,7 @@ async fn main() -> Result<()> {
     )?;
     send_and_confirm(&client, &args.rpc, &transport, &seed_wire, "SeedOracleAccounts").await?;
 
-    // 2a. RegisterEnclave
+    // 2a. RegisterEnclave (requires authorized registrar == CANONICAL_PROTOCOL_AUTHORITY)
     let (enclave_pda, enclave_bump) = Address::find_program_address(
         &[ENCLAVE_SEED_PREFIX, enclave_kp.pubkey().as_ref()],
         &oracle_prog,
@@ -412,7 +413,8 @@ async fn main() -> Result<()> {
     let reg_ix = Instruction {
         program_id: oracle_prog,
         accounts: vec![
-            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(payer.pubkey(), true), // authorized registrar
+            AccountMeta::new(payer.pubkey(), true),          // payout_authority
             AccountMeta::new_readonly(enclave_kp.pubkey(), true),
             AccountMeta::new(enclave_pda, false),
             AccountMeta::new_readonly(manifest_pda, false),
@@ -464,6 +466,7 @@ async fn main() -> Result<()> {
             AccountMeta::new_readonly(refund_to.pubkey(), false),
             AccountMeta::new(req_pda, false),
             AccountMeta::new_readonly(system_prog, false),
+            AccountMeta::new_readonly(enclave_pda, false),
         ],
         data: req_data,
     };
@@ -475,7 +478,7 @@ async fn main() -> Result<()> {
     let expected_rent_refund = req_escrow_total
         .checked_sub(fee_lamports)
         .ok_or_else(|| anyhow!("req_pda balance {} < fee {}", req_escrow_total, fee_lamports))?;
-    let burn_before = get_balance(&client, &args.rpc, &burn_vault.pubkey()).await?;
+    let burn_before = get_balance(&client, &args.rpc, &burn_vault).await?;
     let refund_before = get_balance(&client, &args.rpc, &refund_to.pubkey()).await?;
 
     // 2c. 2-Instruction txv1: Ed25519SigVerify + FulfillInference (1,600B output)
@@ -516,7 +519,7 @@ async fn main() -> Result<()> {
         accounts: vec![
             AccountMeta::new_readonly(enclave_pda, false),
             AccountMeta::new(req_pda, false),
-            AccountMeta::new(burn_vault.pubkey(), false),
+            AccountMeta::new(burn_vault, false),
             AccountMeta::new(payer.pubkey(), false),
             AccountMeta::new(refund_to.pubkey(), false),
             AccountMeta::new_readonly(sysvar_ixs, false),
@@ -547,14 +550,33 @@ async fn main() -> Result<()> {
         .as_u64()
         .unwrap_or(0);
 
-    let burn_after = get_balance(&client, &args.rpc, &burn_vault.pubkey()).await?;
+    // Note: CANONICAL_BURN_VAULT (`1nc1nerator11111111111111111111111111111111`) is Solana's native
+    // incinerator, which destroys credited lamports at slot end. Verify exact credit from tx meta!
+    let parsed_tx: VersionedTransaction = wincode::deserialize(&wire_fulfill)?;
+    let burn_idx = match &parsed_tx.message {
+        VersionedMessage::V1(m) => m
+            .account_keys
+            .iter()
+            .position(|k| *k == burn_vault)
+            .ok_or_else(|| anyhow!("burn_vault missing from fulfill tx keys"))?,
+        _ => bail!("expected txv1 message"),
+    };
+    let pre_burn = fulfill_tx["meta"]["preBalances"][burn_idx]
+        .as_u64()
+        .ok_or_else(|| anyhow!("missing preBalances[{burn_idx}]"))?;
+    let post_burn = fulfill_tx["meta"]["postBalances"][burn_idx]
+        .as_u64()
+        .ok_or_else(|| anyhow!("missing postBalances[{burn_idx}]"))?;
+    let burn_credit = post_burn.saturating_sub(pre_burn);
+    let _ = burn_before;
+
     let refund_after = get_balance(&client, &args.rpc, &refund_to.pubkey()).await?;
     let req_after = get_balance(&client, &args.rpc, &req_pda).await?;
 
-    if burn_after - burn_before != fee_lamports / 2 {
+    if burn_credit != fee_lamports / 2 {
         bail!(
             "BurnVault split mismatch: got {}, expected {}",
-            burn_after - burn_before,
+            burn_credit,
             fee_lamports / 2
         );
     }
@@ -587,7 +609,7 @@ async fn main() -> Result<()> {
                 "fulfill_sig": fulfill_sig,
                 "fulfill_wire_bytes": wire_fulfill.len(),
                 "fulfill_cus": fulfill_cus,
-                "burn_vault_credit": burn_after - burn_before,
+                "burn_vault_credit": burn_credit,
                 "rent_refunded": refund_after - refund_before,
                 "request_pda_closed": true
             }

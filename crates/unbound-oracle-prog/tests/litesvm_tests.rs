@@ -15,12 +15,15 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::path::PathBuf;
 use unbound_common::onchain::{
-    EnclaveRecordState, OracleFulfillMessage, ENCLAVE_SEED_PREFIX,
+    EnclaveRecordState, OracleFulfillMessage, CANONICAL_BURN_VAULT, CANONICAL_MANIFEST_PROGRAM_ID,
+    CANONICAL_PROTOCOL_AUTHORITY, ENCLAVE_DISCRIMINATOR, ENCLAVE_RECORD_SIZE, ENCLAVE_SEED_PREFIX,
     HW_TYPE_DETERMINISTIC_OPTIMISTIC, IX_ORACLE_CANCEL_EXPIRED, IX_ORACLE_FULFILL_INFERENCE,
-    IX_ORACLE_REGISTER_ENCLAVE, IX_ORACLE_REQUEST_INFERENCE, ORACLE_AUTH_SEED_PREFIX,
-    ORACLE_MIN_FEE_LAMPORTS, REQUEST_SEED_PREFIX,
+    IX_ORACLE_REGISTER_ENCLAVE, IX_ORACLE_REQUEST_INFERENCE, IX_ORACLE_REVOKE_ENCLAVE,
+    ORACLE_AUTH_SEED_PREFIX, ORACLE_MIN_FEE_LAMPORTS, REQUEST_SEED_PREFIX,
 };
-use unbound_common::{ManifestState, MANIFEST_SIZE, TXV1_MAX_SIZE, TXV1_PREFIX_BYTE};
+use unbound_common::{
+    ManifestState, MANIFEST_SEED_PREFIX, MANIFEST_SIZE, TXV1_MAX_SIZE, TXV1_PREFIX_BYTE,
+};
 use unbound_oracle_prog::{ED25519_PROGRAM_ID, SYSVAR_INSTRUCTIONS_ID};
 
 fn deploy_dir() -> PathBuf {
@@ -91,13 +94,323 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
+fn build_txv1_unsigned(
+    payer: &Address,
+    num_signers: usize,
+    ixs: &[Instruction],
+    bh: solana_hash::Hash,
+    cu_limit: u32,
+) -> (VersionedTransaction, Vec<u8>) {
+    let config = TransactionConfig::empty()
+        .with_compute_unit_limit(cu_limit)
+        .with_loaded_accounts_data_size_limit(256_000);
+    let msg = V1Message::try_compile_with_config(payer, ixs, bh, config).unwrap();
+    let tx = VersionedTransaction {
+        signatures: vec![Default::default(); num_signers],
+        message: VersionedMessage::V1(msg),
+    };
+    let wire = wincode::serialize(&tx).unwrap();
+    assert_eq!(wire[0], TXV1_PREFIX_BYTE);
+    assert!(wire.len() <= TXV1_MAX_SIZE);
+    (tx, wire)
+}
+
+fn build_enclave_account_bytes(
+    signing_key: &Address,
+    payout_authority: &Address,
+    manifest_pda: &Address,
+    gguf_sha256: &[u8; 32],
+    expires_at_slot: u64,
+    bump: u8,
+) -> Vec<u8> {
+    let mut dst = vec![0u8; ENCLAVE_RECORD_SIZE];
+    dst[0..8].copy_from_slice(&ENCLAVE_DISCRIMINATOR);
+    dst[8..40].copy_from_slice(signing_key.as_ref());
+    dst[40..72].copy_from_slice(payout_authority.as_ref());
+    dst[72..104].copy_from_slice(manifest_pda.as_ref());
+    dst[104..136].copy_from_slice(gguf_sha256);
+    dst[136..152].copy_from_slice(&[0xEEu8; 16]);
+    dst[152..160].copy_from_slice(&expires_at_slot.to_le_bytes());
+    dst[160] = HW_TYPE_DETERMINISTIC_OPTIMISTIC;
+    dst[161] = 1; // active
+    dst[162] = bump;
+    dst
+}
+
+#[test]
+fn m8_3_oracle_registrar_authority_manifest_anchor_and_revoke_security() {
+    let mut svm = LiteSVM::new().with_sigverify(false);
+
+    let oracle_prog_id = Address::new_unique();
+    let manifest_prog_id = Address::new_from_array(CANONICAL_MANIFEST_PROGRAM_ID);
+    let fake_manifest_prog_id = Address::new_unique();
+    let registrar = Address::new_from_array(CANONICAL_PROTOCOL_AUTHORITY);
+    let rogue_registrar = Keypair::new();
+    let operator = Keypair::new();
+    let enclave_kp = Keypair::new();
+    let requester = Keypair::new();
+    let refund_to = Keypair::new();
+
+    let oracle_so = std::fs::read(deploy_dir().join("unbound_oracle_prog.so"))
+        .expect("build unbound_oracle_prog.so with cargo build-sbf --arch v3");
+    svm.add_program(oracle_prog_id, &oracle_so).unwrap();
+
+    svm.airdrop(&registrar, 10_000_000_000).unwrap();
+    svm.airdrop(&rogue_registrar.pubkey(), 10_000_000_000)
+        .unwrap();
+    svm.airdrop(&operator.pubkey(), 10_000_000_000).unwrap();
+    svm.airdrop(&requester.pubkey(), 10_000_000_000).unwrap();
+
+    // Seed canonical frozen ManifestPDA owned by CANONICAL_MANIFEST_PROGRAM_ID
+    let model_id: u16 = 1;
+    let (manifest_pda, manifest_bump) = Address::find_program_address(
+        &[MANIFEST_SEED_PREFIX, &model_id.to_le_bytes()],
+        &manifest_prog_id,
+    );
+    let gguf_sha = [0x99u8; 32];
+    let manifest = ManifestState::new_frozen(
+        model_id,
+        manifest_bump,
+        72,
+        280_000,
+        100,
+        172,
+        [0xAA; 32],
+        gguf_sha,
+    );
+    svm.set_account(
+        manifest_pda,
+        Account {
+            lamports: svm.minimum_balance_for_rent_exemption(MANIFEST_SIZE),
+            data: manifest.to_bytes().to_vec(),
+            owner: manifest_prog_id,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    // Seed fake ManifestPDA owned by attacker program
+    let (fake_manifest_pda, fake_bump) = Address::find_program_address(
+        &[MANIFEST_SEED_PREFIX, &model_id.to_le_bytes()],
+        &fake_manifest_prog_id,
+    );
+    let fake_manifest = ManifestState::new_frozen(
+        model_id,
+        fake_bump,
+        72,
+        280_000,
+        100,
+        172,
+        [0xAA; 32],
+        gguf_sha,
+    );
+    svm.set_account(
+        fake_manifest_pda,
+        Account {
+            lamports: svm.minimum_balance_for_rent_exemption(MANIFEST_SIZE),
+            data: fake_manifest.to_bytes().to_vec(),
+            owner: fake_manifest_prog_id,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    let (enclave_pda, enclave_bump) = Address::find_program_address(
+        &[ENCLAVE_SEED_PREFIX, enclave_kp.pubkey().as_ref()],
+        &oracle_prog_id,
+    );
+    let system_prog = Address::new_from_array([0u8; 32]);
+
+    let make_reg_data = |mp: &Address| {
+        let mut d = Vec::with_capacity(59);
+        d.push(IX_ORACLE_REGISTER_ENCLAVE);
+        d.push(enclave_bump);
+        d.push(HW_TYPE_DETERMINISTIC_OPTIMISTIC);
+        d.extend_from_slice(&500u64.to_le_bytes());
+        d.extend_from_slice(mp.as_ref());
+        d.extend_from_slice(&[0xEEu8; 16]);
+        d
+    };
+
+    // 1. SECURITY REJECTION (Flaw #1): Permissionless/unauthorized registrar MUST FAIL!
+    let rogue_reg_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(rogue_registrar.pubkey(), true),
+            AccountMeta::new(operator.pubkey(), true),
+            AccountMeta::new_readonly(enclave_kp.pubkey(), true),
+            AccountMeta::new(enclave_pda, false),
+            AccountMeta::new_readonly(manifest_pda, false),
+            AccountMeta::new_readonly(system_prog, false),
+        ],
+        data: make_reg_data(&manifest_prog_id),
+    };
+    let (tx_rogue_reg, _) = build_txv1(
+        &operator,
+        &[&operator, &rogue_registrar, &enclave_kp],
+        &[rogue_reg_ix],
+        svm.latest_blockhash(),
+        40_000,
+    );
+    assert!(
+        svm.send_transaction(tx_rogue_reg).is_err(),
+        "unauthorized registrar MUST be rejected on RegisterEnclave"
+    );
+
+    // 2. SECURITY REJECTION (Flaw #3): Untrusted/spoofed manifest_program_id MUST FAIL!
+    let bad_mp_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(registrar, true),
+            AccountMeta::new(operator.pubkey(), true),
+            AccountMeta::new_readonly(enclave_kp.pubkey(), true),
+            AccountMeta::new(enclave_pda, false),
+            AccountMeta::new_readonly(fake_manifest_pda, false),
+            AccountMeta::new_readonly(system_prog, false),
+        ],
+        data: make_reg_data(&fake_manifest_prog_id),
+    };
+    let (tx_bad_mp, _) = build_txv1_unsigned(
+        &operator.pubkey(),
+        3,
+        &[bad_mp_ix],
+        svm.latest_blockhash(),
+        40_000,
+    );
+    assert!(
+        svm.send_transaction(tx_bad_mp).is_err(),
+        "spoofed manifest_program_id MUST be rejected on RegisterEnclave"
+    );
+
+    // 3. Authorized registrar + canonical ManifestPDA MUST SUCCEED!
+    let valid_reg_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(registrar, true),
+            AccountMeta::new(operator.pubkey(), true),
+            AccountMeta::new_readonly(enclave_kp.pubkey(), true),
+            AccountMeta::new(enclave_pda, false),
+            AccountMeta::new_readonly(manifest_pda, false),
+            AccountMeta::new_readonly(system_prog, false),
+        ],
+        data: make_reg_data(&manifest_prog_id),
+    };
+    let (tx_valid_reg, _) = build_txv1_unsigned(
+        &operator.pubkey(),
+        3,
+        &[valid_reg_ix],
+        svm.latest_blockhash(),
+        40_000,
+    );
+    svm.send_transaction(tx_valid_reg)
+        .expect("authorized RegisterEnclave must succeed");
+
+    let encl_acct = svm.get_account(&enclave_pda).unwrap();
+    let encl_state = EnclaveRecordState::from_bytes(&encl_acct.data).unwrap();
+    assert!(encl_state.is_active());
+    assert_eq!(encl_state.gguf_sha256, gguf_sha);
+
+    // 4. Unauthorized RevokeEnclave MUST FAIL!
+    let rogue_revoke_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(rogue_registrar.pubkey(), true),
+            AccountMeta::new(enclave_pda, false),
+        ],
+        data: vec![IX_ORACLE_REVOKE_ENCLAVE],
+    };
+    let (tx_rogue_rev, _) = build_txv1(
+        &rogue_registrar,
+        &[&rogue_registrar],
+        &[rogue_revoke_ix],
+        svm.latest_blockhash(),
+        30_000,
+    );
+    assert!(
+        svm.send_transaction(tx_rogue_rev).is_err(),
+        "unauthorized RevokeEnclave MUST be rejected"
+    );
+
+    // 5. Authorized RevokeEnclave succeeds and blocks new RequestInference targeting it!
+    let valid_revoke_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(registrar, true),
+            AccountMeta::new(enclave_pda, false),
+        ],
+        data: vec![IX_ORACLE_REVOKE_ENCLAVE],
+    };
+    let (tx_rev, _) = build_txv1_unsigned(
+        &registrar,
+        1,
+        &[valid_revoke_ix],
+        svm.latest_blockhash(),
+        30_000,
+    );
+    svm.send_transaction(tx_rev)
+        .expect("authorized RevokeEnclave must succeed");
+
+    let revoked_acct = svm.get_account(&enclave_pda).unwrap();
+    let revoked_state = EnclaveRecordState::from_bytes(&revoked_acct.data).unwrap();
+    assert!(!revoked_state.is_active());
+
+    let nonce: u64 = 999;
+    let (req_pda, req_bump) = Address::find_program_address(
+        &[
+            REQUEST_SEED_PREFIX,
+            requester.pubkey().as_ref(),
+            &nonce.to_le_bytes(),
+        ],
+        &oracle_prog_id,
+    );
+    let prompt = b"Should fail against revoked enclave";
+    let mut req_data = Vec::with_capacity(78 + prompt.len());
+    req_data.push(IX_ORACLE_REQUEST_INFERENCE);
+    req_data.extend_from_slice(&nonce.to_le_bytes());
+    req_data.extend_from_slice(&ORACLE_MIN_FEE_LAMPORTS.to_le_bytes());
+    req_data.extend_from_slice(&150u64.to_le_bytes());
+    req_data.extend_from_slice(&7u64.to_le_bytes());
+    req_data.extend_from_slice(&64u16.to_le_bytes());
+    req_data.push(req_bump);
+    req_data.extend_from_slice(&[0u8; 32]);
+    req_data.extend_from_slice(&[0u8; 8]);
+    req_data.extend_from_slice(&(prompt.len() as u16).to_le_bytes());
+    req_data.extend_from_slice(prompt);
+
+    let req_revoked_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new(requester.pubkey(), true),
+            AccountMeta::new_readonly(refund_to.pubkey(), false),
+            AccountMeta::new(req_pda, false),
+            AccountMeta::new_readonly(system_prog, false),
+            AccountMeta::new_readonly(enclave_pda, false),
+        ],
+        data: req_data,
+    };
+    let (tx_req_revoked, _) = build_txv1(
+        &requester,
+        &[&requester],
+        &[req_revoked_ix],
+        svm.latest_blockhash(),
+        50_000,
+    );
+    assert!(
+        svm.send_transaction(tx_req_revoked).is_err(),
+        "RequestInference targeting a revoked enclave MUST be rejected"
+    );
+}
+
 #[test]
 fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_rejections() {
+    // Full real Ed25519 signature verification enabled!
     let mut svm = LiteSVM::new().with_precompiles();
 
     let oracle_prog_id = Address::new_unique();
     let consumer_prog_id = Address::new_unique();
-    let manifest_prog_id = Address::new_unique();
+    let manifest_prog_id = Address::new_from_array(CANONICAL_MANIFEST_PROGRAM_ID);
 
     let oracle_so = std::fs::read(deploy_dir().join("unbound_oracle_prog.so"))
         .expect("build unbound_oracle_prog.so with cargo build-sbf --arch v3");
@@ -108,24 +421,91 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
 
     let operator = Keypair::new();
     let enclave_kp = Keypair::new();
+    let other_operator = Keypair::new();
+    let other_enclave_kp = Keypair::new();
     let requester = Keypair::new();
     let refund_to = Keypair::new();
-    let burn_vault = Address::new_unique();
+    let burn_vault = Address::new_from_array(CANONICAL_BURN_VAULT);
+    let fake_burn_vault = Address::new_unique();
     svm.airdrop(&operator.pubkey(), 10_000_000_000).unwrap();
+    svm.airdrop(&other_operator.pubkey(), 10_000_000_000)
+        .unwrap();
     svm.airdrop(&requester.pubkey(), 10_000_000_000).unwrap();
-    svm.airdrop(&refund_to.pubkey(), 1_000_000).unwrap(); // rent-exempt base
+    svm.airdrop(&refund_to.pubkey(), 1_000_000).unwrap();
     svm.airdrop(&burn_vault, 1_000_000).unwrap();
+    svm.airdrop(&fake_burn_vault, 1_000_000).unwrap();
 
-    // Seed frozen parent ManifestPDA
-    let manifest_pda = Address::new_unique();
+    // Seed canonical frozen parent ManifestPDA
+    let model_id: u16 = 1;
+    let (manifest_pda, manifest_bump) = Address::find_program_address(
+        &[MANIFEST_SEED_PREFIX, &model_id.to_le_bytes()],
+        &manifest_prog_id,
+    );
     let gguf_sha = [0x99u8; 32];
-    let manifest = ManifestState::new_frozen(1, 254, 72, 280_000, 100, 172, [0xAA; 32], gguf_sha);
+    let manifest = ManifestState::new_frozen(
+        model_id,
+        manifest_bump,
+        72,
+        280_000,
+        100,
+        172,
+        [0xAA; 32],
+        gguf_sha,
+    );
     svm.set_account(
         manifest_pda,
         Account {
             lamports: svm.minimum_balance_for_rent_exemption(MANIFEST_SIZE),
             data: manifest.to_bytes().to_vec(),
             owner: manifest_prog_id,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    // Seed 2 registrar-authorized active EnclaveRecordPDAs (enclave 1 = target, enclave 2 = unbound peer)
+    let current_slot = svm.get_sysvar::<Clock>().slot;
+    let (enclave_pda, enclave_bump) = Address::find_program_address(
+        &[ENCLAVE_SEED_PREFIX, enclave_kp.pubkey().as_ref()],
+        &oracle_prog_id,
+    );
+    svm.set_account(
+        enclave_pda,
+        Account {
+            lamports: svm.minimum_balance_for_rent_exemption(ENCLAVE_RECORD_SIZE),
+            data: build_enclave_account_bytes(
+                &enclave_kp.pubkey(),
+                &operator.pubkey(),
+                &manifest_pda,
+                &gguf_sha,
+                current_slot + 500,
+                enclave_bump,
+            ),
+            owner: oracle_prog_id,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    let (other_enclave_pda, other_enclave_bump) = Address::find_program_address(
+        &[ENCLAVE_SEED_PREFIX, other_enclave_kp.pubkey().as_ref()],
+        &oracle_prog_id,
+    );
+    svm.set_account(
+        other_enclave_pda,
+        Account {
+            lamports: svm.minimum_balance_for_rent_exemption(ENCLAVE_RECORD_SIZE),
+            data: build_enclave_account_bytes(
+                &other_enclave_kp.pubkey(),
+                &other_operator.pubkey(),
+                &manifest_pda,
+                &gguf_sha,
+                current_slot + 500,
+                other_enclave_bump,
+            ),
+            owner: oracle_prog_id,
             executable: false,
             rent_epoch: 0,
         },
@@ -146,47 +526,9 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
     )
     .unwrap();
 
-    // 1. RegisterEnclave (TTL = 500 slots)
-    let (enclave_pda, enclave_bump) = Address::find_program_address(
-        &[ENCLAVE_SEED_PREFIX, enclave_kp.pubkey().as_ref()],
-        &oracle_prog_id,
-    );
     let system_prog = Address::new_from_array([0u8; 32]);
-    let mut reg_data = Vec::with_capacity(59);
-    reg_data.push(IX_ORACLE_REGISTER_ENCLAVE);
-    reg_data.push(enclave_bump);
-    reg_data.push(HW_TYPE_DETERMINISTIC_OPTIMISTIC);
-    reg_data.extend_from_slice(&500u64.to_le_bytes()); // ttl_slots
-    reg_data.extend_from_slice(manifest_prog_id.as_ref());
-    reg_data.extend_from_slice(&[0xEEu8; 16]); // measurement
 
-    let reg_ix = Instruction {
-        program_id: oracle_prog_id,
-        accounts: vec![
-            AccountMeta::new(operator.pubkey(), true),
-            AccountMeta::new_readonly(enclave_kp.pubkey(), true),
-            AccountMeta::new(enclave_pda, false),
-            AccountMeta::new_readonly(manifest_pda, false),
-            AccountMeta::new_readonly(system_prog, false),
-        ],
-        data: reg_data,
-    };
-    let (tx_reg, _) = build_txv1(
-        &operator,
-        &[&operator, &enclave_kp],
-        &[reg_ix],
-        svm.latest_blockhash(),
-        40_000,
-    );
-    svm.send_transaction(tx_reg)
-        .expect("RegisterEnclave must succeed");
-
-    let encl_acct = svm.get_account(&enclave_pda).unwrap();
-    let encl_state = EnclaveRecordState::from_bytes(&encl_acct.data).unwrap();
-    assert!(encl_state.is_active());
-    assert_eq!(encl_state.gguf_sha256, gguf_sha);
-
-    // 2. RequestInference (escrows 4,000,000 lamports fee + rent, sets consumer callback!)
+    // 2. RequestInference bound specifically to enclave_pda (escrows 4,000,000 lamports fee + rent)
     let nonce: u64 = 42;
     let fee_lamports: u64 = 4_000_000; // >= 2,000,000 min
     let seed: u64 = 1337;
@@ -220,6 +562,7 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
             AccountMeta::new_readonly(refund_to.pubkey(), false),
             AccountMeta::new(req_pda, false),
             AccountMeta::new_readonly(system_prog, false),
+            AccountMeta::new_readonly(enclave_pda, false),
         ],
         data: req_data,
     };
@@ -286,6 +629,67 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
         data: fulfill_data.clone(),
     };
 
+    // 3a-0. SECURITY REJECTION (Flaw #1): Different active enclave (unbound to req_pda) MUST FAIL even with valid Ed25519 sig!
+    let other_sk = SigningKey::from_bytes(other_enclave_kp.secret_bytes());
+    let other_pk: [u8; 32] = other_sk.verifying_key().to_bytes();
+    let other_sig: [u8; 64] = other_sk.sign(&fulfill_msg).to_bytes();
+    let other_ed_ix = build_ed25519_precompile_ix(&other_pk, &other_sig, &fulfill_msg);
+    let unbound_fulfill_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(other_enclave_pda, false),
+            AccountMeta::new(req_pda, false),
+            AccountMeta::new(burn_vault, false),
+            AccountMeta::new(other_operator.pubkey(), false),
+            AccountMeta::new(refund_to.pubkey(), false),
+            AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS_ID, false),
+            AccountMeta::new_readonly(oracle_auth_pda, false),
+            AccountMeta::new_readonly(consumer_prog_id, false),
+            AccountMeta::new(consumer_state, false),
+        ],
+        data: fulfill_data.clone(),
+    };
+    let (tx_unbound, _) = build_txv1(
+        &other_operator,
+        &[&other_operator],
+        &[other_ed_ix, unbound_fulfill_ix],
+        svm.latest_blockhash(),
+        120_000,
+    );
+    assert!(
+        svm.send_transaction(tx_unbound).is_err(),
+        "unbound enclave MUST be rejected on FulfillInference"
+    );
+
+    // 3a-1. SECURITY REJECTION (Flaw #2): Spoofed non-canonical burn_vault MUST FAIL!
+    let valid_ed_for_spoof_burn = build_ed25519_precompile_ix(&enclave_pk, &sig_bytes, &fulfill_msg);
+    let spoof_burn_ix = Instruction {
+        program_id: oracle_prog_id,
+        accounts: vec![
+            AccountMeta::new_readonly(enclave_pda, false),
+            AccountMeta::new(req_pda, false),
+            AccountMeta::new(fake_burn_vault, false),
+            AccountMeta::new(operator.pubkey(), false),
+            AccountMeta::new(refund_to.pubkey(), false),
+            AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS_ID, false),
+            AccountMeta::new_readonly(oracle_auth_pda, false),
+            AccountMeta::new_readonly(consumer_prog_id, false),
+            AccountMeta::new(consumer_state, false),
+        ],
+        data: fulfill_data.clone(),
+    };
+    let (tx_spoof_burn, _) = build_txv1(
+        &operator,
+        &[&operator],
+        &[valid_ed_for_spoof_burn, spoof_burn_ix],
+        svm.latest_blockhash(),
+        120_000,
+    );
+    assert!(
+        svm.send_transaction(tx_spoof_burn).is_err(),
+        "spoofed burn_vault MUST be rejected on FulfillInference"
+    );
+
     // 3a. SECURITY REJECTION: Forged/wrong signer in Ed25519 precompile MUST FAIL!
     let mut rogue_seed = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut rogue_seed);
@@ -342,7 +746,7 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
         meta.compute_units_consumed
     );
 
-    // Verify 50/50 BurnVault / PayoutAuthority split + 100% rent refund + closed PDA
+    // Verify 50/50 canonical BurnVault / PayoutAuthority split + 100% rent refund + closed PDA
     let burn_after = svm.get_account(&burn_vault).unwrap().lamports;
     let op_after = svm.get_account(&operator.pubkey()).unwrap().lamports;
     let refund_after = svm.get_account(&refund_to.pubkey()).unwrap().lamports;
@@ -399,6 +803,7 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
             AccountMeta::new_readonly(refund_to.pubkey(), false),
             AccountMeta::new(req2_pda, false),
             AccountMeta::new_readonly(system_prog, false),
+            AccountMeta::new_readonly(enclave_pda, false),
         ],
         data: req2_data,
     };

@@ -148,7 +148,10 @@ impl OracleWorker {
                 Ok(h) => *h,
                 Err(_) => continue,
             };
-            if hdr.fulfilled != 0 || cur_slot > hdr.expires_at_slot() {
+            if hdr.fulfilled != 0
+                || cur_slot > hdr.expires_at_slot()
+                || hdr.target_enclave_pda != *self.cfg.enclave_pda.as_array()
+            {
                 continue;
             }
             let prompt_len = hdr.prompt_len() as usize;
