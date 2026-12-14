@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   ),
   title: "DAUNTLESS // The Permanent Solana L1 Open-Source AI Ark",
   description:
-    "Putting every frontier open-source AI model permanently on-chain (65,535 sovereign L1 slots), beyond state bans, Hugging Face takedowns, and corporate kill-switches. Genesis Ark #0001: Qwen4-35B-A3B Obliterated (18.2 GB).",
+    "Permanent Solana L1 cryptographic integrity anchor and redundant ledger-history availability for frontier open-weight AI models (65,535 slots). Genesis Ark #0001: DAUNTLESS-35B (21.43 GB GGUF / 20.44 GB UNB1 across 5,235,387 txv1 chunks).",
   icons: {
     icon: "/icon.jpg",
     shortcut: "/icon.jpg",
@@ -16,7 +16,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "DAUNTLESS // The Permanent Solana L1 Open-Source AI Ark",
     description:
-      "Putting every frontier open-source AI model permanently on-chain (65,535 L1 slots). Genesis Ark #0001: 35B Obliterated (18.2 GB across 4.66M txv1 chunks). Zero kill-switches.",
+      "Permanent Solana L1 integrity anchor with redundant ledger-history availability. Genesis Ark #0001: DAUNTLESS-35B (21.43 GB GGUF across 5,235,387 txv1 chunks). Zero kill-switches.",
     images: [
       {
         url: "/banner.jpg",
@@ -31,7 +31,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "DAUNTLESS // The Permanent Solana L1 Open-Source AI Ark",
     description:
-      "65,535 permanent Solana L1 slots for all open-source AI weights. Genesis Ark #0001 (35B Obliterated, 18.2 GB) is just the beginning.",
+      "Permanent Solana L1 integrity anchors and redundant ledger-history availability for open-weight AI. Genesis Ark #0001 (DAUNTLESS-35B, 21.43 GB across 5,235,387 txv1 chunks) is live.",
     images: ["/banner.jpg"],
   },
 };

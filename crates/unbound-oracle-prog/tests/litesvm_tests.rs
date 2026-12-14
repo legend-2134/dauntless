@@ -413,9 +413,9 @@ fn m8_3_oracle_register_request_fulfill_cpi_1500b_split_refund_and_security_reje
     let manifest_prog_id = Address::new_from_array(CANONICAL_MANIFEST_PROGRAM_ID);
 
     let oracle_so = std::fs::read(deploy_dir().join("unbound_oracle_prog.so"))
-        .expect("build unbound_oracle_prog.so with cargo build-sbf --arch v3");
+        .expect("missing target/deploy/unbound_oracle_prog.so; run ./scripts/build_all_sbf.sh first");
     let consumer_so = std::fs::read(deploy_dir().join("mock_oracle_consumer.so"))
-        .expect("build mock_oracle_consumer.so with cargo build-sbf --arch v3");
+        .expect("missing target/deploy/mock_oracle_consumer.so; run ./scripts/build_all_sbf.sh first");
     svm.add_program(oracle_prog_id, &oracle_so).unwrap();
     svm.add_program(consumer_prog_id, &consumer_so).unwrap();
 

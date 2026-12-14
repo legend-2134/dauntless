@@ -4,12 +4,31 @@
 > Every address, byte offset, hash, transaction signature, and command below runs directly against public Solana Mainnet with zero API keys and zero trust in dauntless.rip.
 
 Canonical URLs:
-- Visual Proof (interactive layman explainer): https://dauntless.rip/proof
+- Source Repository (open source, MIT): https://github.com/legend-2134/dauntless
+- Visual Proof (interactive explainer): https://dauntless.rip/proof
 - Docs (human): https://dauntless.rip/docs
 - Docs (agent / raw markdown): https://dauntless.rip/llms.txt
 - Browser Ed25519 Receipt Verifier: https://dauntless.rip/verify
 - Live Inference Health & Boot Attestation: https://api.dauntless.rip/v1/health
 - Live Terminal: https://dauntless.rip
+
+---
+
+## 0. Truth Model: Permanent Integrity Anchor, Redundant Availability
+
+DAUNTLESS separates permanent consensus account state from bulk weight calldata in Solana ledger history:
+
+- **Consensus Account State (Permanent, Rent-Exempt on Every Validator):**
+  - `ManifestPDA` (`56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66`, 144 bytes, `frozen = 1`) permanently anchors `total_chunks`, `archive_bytes`, `start_slot..end_slot`, `merkle_root`, `gguf_sha256`, and `cloak_key`.
+  - `ReflexWeightsPDA` (`22jF5mnsNKM5GL4kysxQ9ydq7fzPjRhCBRMSUmUGmGwG`, 67,776 bytes, 18 `txv1` chunks) stores the 264K-parameter ternary BitNet directly in rent-exempt Solana account state for native `sBPFv3` `InferSync` execution.
+  - `OracleEnclavePDA` (`E49FM3AvobXjFZDEvA5MZu6LcvV4BEk5s56EuojiGe8A`) stores the registrar-authorized enclave binding to `ManifestPDA` and `gguf_sha256`.
+- **Ledger History (Redundant Availability, Not Consensus Rent):**
+  - All `5,235,387 / 5,235,387` weight chunks (`20,438,950,664` bytes `UNB1` `zstd -22`, slots `481302900..481332862`) live in Solana ledger history (`txv1` calldata, `maxSupportedTransactionVersion: 1`).
+  - Validators prune old ledger history on a rolling window; long-term bulk availability relies on archival RPCs / Bigtable, Project Old Faithful `.car` archives, peer seeders, or torrents.
+  - Every reconstructed byte is cryptographically verified against the permanent consensus `merkle_root` and canonical GGUF `SHA-256` (`9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0`, `21,428,825,280` bytes), so no archive host or mirror needs to be trusted.
+- **Pull Reality:**
+  - Reading `ManifestPDA` (`getAccountInfo`) and verifying sample chunks or `InferSync` txs is keyless and instant on public Solana RPC.
+  - Full reconstruction across `5,235,387` chunks requires ~5,236 `getSignaturesForAddress` pages plus `5,235,387` `getTransaction` (`maxSupportedTransactionVersion: 1`) calls on an archive-capable RPC with sufficient rate limits (recommended to cross-check across multiple archive providers) OR offline streaming from Project Old Faithful `.car` archives (`dauntless pull --car <ARCHIVE.car>`).
 
 ---
 
@@ -21,15 +40,22 @@ All programs are deployed on Solana Mainnet as sBPFv3 (`Flags: 0x3`) binaries:
 - `$DAUNTLESS` Token Mint (CA): `EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa`
 - Frozen `ManifestPDA` (`model_id = 1`): `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66`
 - `FinalizeManifest` Freeze Tx: `4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3`
-- `ManifestProg` (sBPFv3, receives `0x00` chunk calldata + `0x01` finalize): `AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe`
-- `ReflexProg` (sBPFv3, 264K-param on-chain ternary BitNet): `BZnidpUZ3JdnjmoA7fHLPWGo4fmZW8qotjLRwzjpL2aM`
+- `ManifestProg` (sBPFv3, upgraded slot `481468388`, tx `MhKQsBtzRuDij7NCGoxo7VWvscHw5i1iKEBRyZ5XaGPFRy6VEfhfTjTuDJ7vBXNJcw7yubaenY6Pby3wRfLULKT`): `AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe`
+- `ReflexProg` (sBPFv3, upgraded slot `481468455`, tx `2KabTBywvHUTH1GrkHE6J3yo2bmb3DWvXMafDBL8F6Fuhk4EoftGmd9Nq81ZzrP9FeFT7o7DMc993udsEd5neXKi`): `BZnidpUZ3JdnjmoA7fHLPWGo4fmZW8qotjLRwzjpL2aM`
 - Frozen `ReflexWeightsPDA` (18 txv1 chunks stored in account state): `22jF5mnsNKM5GL4kysxQ9ydq7fzPjRhCBRMSUmUGmGwG`
 - Live On-Chain `InferSync` Proof Tx (`227,770 CUs`): `4z9XkGGGv8LsvbU13q9mJyQDmSbhvMuzKHPQpttr1P5Q31v3pNKQGo2TXbFNL5U8excGidq2NyyrYbxfdmfuxm27`
-- `OracleProg` (sBPFv3, async CPI oracle + Ed25519 introspection + 50/50 BurnVault split): `B5WisQjmtmjifp2LT1JSCzUFBn5X2LYobnwWrNPQ9xvj`
+- `OracleProg` (sBPFv3, upgraded slot `481468566`, tx `5LnQYqkypBTFspSNnkBznCLQuWKtW1bC9rvdUiUnDqG5Qcs8xhYqYZRRpNA9xHpYEHzDKrYDuCV35cMWvruer2xs`): `B5WisQjmtmjifp2LT1JSCzUFBn5X2LYobnwWrNPQ9xvj`
 - Live `OracleEnclavePDA`: `E49FM3AvobXjFZDEvA5MZu6LcvV4BEk5s56EuojiGe8A`
 - Live `FulfillInference` Proof Tx (`1,697 CUs`, `2,000,000` lamports to BurnVault): `yJjiQa3oX5cQBmauCgLyYxvzjPE9Z6PbBpSZeAm3rqtwcShRe92Jpo9euKRxgfcA27YqbUFoxBfyv2LoVjB4EXC`
-- Deployer / Inscription Funding Wallet (32 SOL funded, 4.666733 SOL swept back = 27.33 SOL net L1 spend): `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5`
+- Deployer / Protocol Authority (active upgrade authority on all 3 programs, NOT yet finalized with `--final`): `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5`
+- Canonical BurnVault (native Solana incinerator): `1nc1nerator11111111111111111111111111111111`
 - Isolated Inference Node Ed25519 Attestation Pubkey: `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d`
+
+### Security Invariants Enforced On-Chain (Slots 481468388..481468566)
+1. `OracleProg`: `RegisterEnclave` and `RevokeEnclave` require `CANONICAL_PROTOCOL_AUTHORITY`; `RequestInference` binds every `PromptRequestPDA` (216B header) to a validated active `target_enclave_pda`; `FulfillInference` rejects any other enclave.
+2. `OracleProg` & `ReflexProg`: 50/50 fee/toll splits enforce canonical `1nc1nerator11111111111111111111111111111111` and `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` with writability, signer, distinctness, and checked arithmetic.
+3. `ReflexProg` & `OracleProg`: `CANONICAL_MANIFEST_PROGRAM_ID` (`AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe`) is anchored at compile time with ownership and canonical PDA seed verification.
+4. `ManifestProg` & `ReflexProg`: `FinalizeManifest` and `InitReflexPda` require `CANONICAL_PROTOCOL_AUTHORITY` signer so unauthorized accounts cannot squat future `model_id` slots (`ARK #0002+`).
 
 ---
 
@@ -126,10 +152,10 @@ Expected verified fields:
 
 Every `/v1/chat` completion returns a 168-byte canonical `UNBOUND_RCPT_V1` Ed25519 receipt signed by `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d` binding `(manifest_pda, prompt_sha256, thinking_sha256, output_sha256, timestamp)`. Verify any receipt offline at https://dauntless.rip/verify.
 
-### Check 5: Full Trustless Weight Reconstruction From Solana Mainnet
-To independently reconstruct the runnable 21.43 GB GGUF from Solana L1 history (zero centralized storage):
+### Check 5: Full Trustless Weight Reconstruction From Archive RPC or `.car`
+To independently reconstruct the runnable 21.43 GB GGUF from Solana ledger history archives (with cryptographic verification against consensus state):
 1. Fetch `ManifestPDA` `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66` and read `(total_chunks=5235387, start_slot=481302900, end_slot=481332862, merkle_root, gguf_sha256, cloak_key)`.
-2. Scan `AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe` transactions across slots `481302900..481332862` via any Solana archival RPC (`dauntless pull --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 --rpc <ARCHIVE_RPC> --out dauntless.gguf`).
+2. Pull all `5,235,387` `0x00` chunk instructions across slots `481302900..481332862` from an archive-capable Solana RPC (Bigtable/archival node, ~5,236 `getSignaturesForAddress` pages + `5.24M` `getTransaction` calls) OR offline from a Project Old Faithful `.car` archive (`dauntless pull --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 --car <FILE.car> --out dauntless.gguf`).
 3. Verify the domain-separated SHA-256 Merkle root over all `5,235,387` cloaked chunks equals `22bace2389578ff96291d87964c37bc1795bbfe6d29401d77c6a36174cd684b8`.
 4. Decrypt each chunk in place with RFC 8439 ChaCha20 using `cloak_key` (`5f07db4deb7d78844565238e60df8545dc895fdbdc5a7814b0454aca1110a4d9`) and concatenate into `archive.unb1` (`20,438,950,664` bytes).
 5. Decompress the 1,279 `zstd -22` frames into `dauntless.gguf` (`21,428,825,280` bytes) and confirm:
@@ -143,7 +169,7 @@ To independently reconstruct the runnable 21.43 GB GGUF from Solana L1 history (
 - FinalizeManifest Tx: https://solscan.io/tx/4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3
 - ManifestProg (5.23M+ chunk txs): https://solscan.io/account/AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe
 - Sample Raw 3,904B Chunk Tx (`96 CU`): https://solscan.io/tx/Rnmn7C9uZT4qPsZY5aTVnWS5jpMKryJrKQjQbd2BbvRKQsRGKPZ3czkPG1PVrWseU3c2Mbx7BdSvk7TFrcyy9aN
-- Deployer Wallet (27.33 SOL net L1 fee spend): https://solscan.io/account/95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5
+- Deployer / Upgrade Authority Wallet: https://solscan.io/account/95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5
 - Frozen ReflexWeightsPDA: https://solscan.io/account/22jF5mnsNKM5GL4kysxQ9ydq7fzPjRhCBRMSUmUGmGwG
 - Live On-Chain BitNet InferSync Tx: https://solscan.io/tx/4z9XkGGGv8LsvbU13q9mJyQDmSbhvMuzKHPQpttr1P5Q31v3pNKQGo2TXbFNL5U8excGidq2NyyrYbxfdmfuxm27
 - Live OracleEnclavePDA: https://solscan.io/account/E49FM3AvobXjFZDEvA5MZu6LcvV4BEk5s56EuojiGe8A

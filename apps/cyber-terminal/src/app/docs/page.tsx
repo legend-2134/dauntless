@@ -141,6 +141,14 @@ export default function DocsPage() {
           >
             RAW /llms.txt
           </a>
+          <a
+            href="https://github.com/legend-2134/dauntless"
+            target="_blank"
+            rel="noreferrer"
+            className="text-[#7f8d9c] hover:text-[#00ff66]"
+          >
+            GITHUB
+          </a>
           <Link href="/verify" className="text-[#7f8d9c] hover:text-[#00ff66]">
             RECEIPT VERIFIER
           </Link>
@@ -176,6 +184,35 @@ export default function DocsPage() {
         </pre>
       </section>
 
+      {/* Truth Model */}
+      <section className="mb-10 rounded border border-emerald-500/30 bg-[#0b0f14] p-5">
+        <h2 className="mb-2 text-sm font-bold tracking-widest text-[#00ff66]">
+          0. ARCHITECTURE TRUTH MODEL: PERMANENT INTEGRITY ANCHOR, REDUNDANT AVAILABILITY
+        </h2>
+        <div className="space-y-2.5 leading-relaxed text-[#c6d3df]">
+          <p>
+            <strong className="text-white">Consensus Account State (Permanent):</strong>{" "}
+            <code className="text-cyan-300">ManifestPDA</code> (144 bytes, frozen),{" "}
+            <code className="text-cyan-300">ReflexWeightsPDA</code> (67,776 bytes, 18 txv1 chunks, 264K ternary BitNet), and{" "}
+            <code className="text-cyan-300">OracleEnclavePDA</code> live in rent-exempt Solana validator account state.
+          </p>
+          <p>
+            <strong className="text-white">Ledger History (Redundant Availability, Not Consensus Rent):</strong>{" "}
+            All <strong className="text-white">5,235,387</strong> weight chunks (20,438,950,664 bytes{" "}
+            <code className="text-white">UNB1</code> <code className="text-white">zstd -22</code>, slots{" "}
+            <code className="text-white">481302900..481332862</code>) live in Solana ledger history as{" "}
+            <code className="text-white">txv1</code> calldata. Validators prune old ledger history on a rolling window; long-term chunk availability comes from archival RPCs / Bigtable, Project Old Faithful{" "}
+            <code className="text-white">.car</code> archives, peer seeders, and torrents, while every byte is cryptographically anchored to the permanent on-chain Merkle root and canonical GGUF SHA-256.
+          </p>
+          <p>
+            <strong className="text-white">Pull Reality &amp; Upgrade Status:</strong>{" "}
+            Decoding <code className="text-white">ManifestPDA</code> is keyless and instant on public RPC. Full reconstruction across 5,235,387 chunks requires an archive-capable RPC (~5,236 signature pages + 5.24M tx fetches) or offline{" "}
+            <code className="text-white">.car</code> streaming. All 3 <code className="text-white">sBPFv3</code> programs were hardened and upgraded in slots{" "}
+            <code className="text-white">481468388..481468566</code>; deployer upgrade authority remains active (not yet burned with <code className="text-white">--final</code>).
+          </p>
+        </div>
+      </section>
+
       {/* Live Mainnet Addresses */}
       <section className="mb-10">
         <h1 className="mb-3 text-sm font-bold tracking-widest text-white">
@@ -184,7 +221,7 @@ export default function DocsPage() {
         <p className="mb-4 leading-relaxed text-[#94a3b8]">
           The entire 21.43 GB <code className="text-white">DAUNTLESS-35B</code>{" "}
           model (<code className="text-white">Qwen4-35B-A3B</code> TableFree x
-          OBLITERATUS, custom imatrix Q4_K_M) is permanently inscribed across{" "}
+          OBLITERATUS, custom imatrix Q4_K_M) is cryptographically anchored in consensus state and inscribed across{" "}
           <strong className="text-white">5,235,387</strong> ChaCha20-cloaked{" "}
           <code className="text-white">txv1</code> chunks in Solana Mainnet
           slots <code className="text-white">481302900..481332862</code>.
@@ -309,7 +346,8 @@ export default function DocsPage() {
             Pull all <code className="text-white">0x00</code> chunk instructions
             targeting <code className="text-white">AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe</code>{" "}
             across slots <code className="text-white">481302900..481332862</code>{" "}
-            from any archival Solana RPC.
+            from an archive-capable Solana RPC (Bigtable / archival node) or offline Project Old Faithful{" "}
+            <code className="text-white">.car</code> archive.
           </li>
           <li>
             Verify the domain-separated SHA-256 Merkle root over all 5,235,387
