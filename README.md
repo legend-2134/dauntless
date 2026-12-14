@@ -67,6 +67,22 @@ DAUNTLESS deliberately separates **permanent consensus account state** from **bu
 | **Merkle Root (cloaked chunks)** | `0ce7b6a2dc15d2500860b49389de3758ebceaed27f853277f9e8343bf5584774` |
 | **ChaCha20 `cloak_key` (revealed on-chain)** | `5516bbf3fa8c30afe0b869d0a6ecbe204981ca93d51f0e070d5c01083ba3f9df` |
 
+## Live Solana Mainnet Deployment (`ARK #0003` — Kimi K3.1 Pro 1.56 TB Solana-Anchored Torrent)
+
+Instead of burning thousands of SOL inscribing 1.56 TB of raw weight calldata on-chain, `ARK #0003` (`moonshotai/Kimi-K3.1-Pro`, 2.8T-parameter MoE / 104B active, pinned commit `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`, unmodified stock weights) inscribes the complete `938,519`-byte BitTorrent `.torrent` file (46,533 × 32 MiB piece hashes + all 112 files / 96 MXFP4 shards + BEP-19 Hugging Face webseed) directly in 241 cleartext `txv1` chunks and freezes its SHA-256 + Merkle root in consensus `ManifestPDA` (`model_id = 3`):
+
+| Resource | Address / Value |
+| --- | --- |
+| **Frozen `ManifestPDA` (`model_id = 3`)** | [`6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB`](https://solscan.io/account/6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB) |
+| **`0x01 FinalizeManifest` Freeze Tx** | [`3BTy1kyUc7krNKDq3fZK4aosRRAorrKWQcNztpcFu88Zi3Ea89cNrgdUkuFS4L6d99RamYtxQZESgUZcp4ecrNSo`](https://solscan.io/tx/3BTy1kyUc7krNKDq3fZK4aosRRAorrKWQcNztpcFu88Zi3Ea89cNrgdUkuFS4L6d99RamYtxQZESgUZcp4ecrNSo) |
+| **On-Chain `.torrent` Calldata (`txv1`, cleartext)** | `241` chunks (`938,519` bytes), slots `481523587..481523709` |
+| **On-Chain `.torrent` SHA-256 & Merkle Root** | SHA-256 `cb19805cfd6e29ec8322acb26890b56f4503e7b73fa9befa3511fb3d6dcf72f6`, Merkle `f610aaf134b5e28fb024088a0ff58c353e9a8a1b67e8491f4ad09a7e0a89a8ff` |
+| **BitTorrent v1 Infohash (SHA-1)** | `1d8d33053b6af171dae97a7fdcd72658366f62dd` |
+| **Canonical `info` Dict SHA-256** | `f2d6cec7b9b12d828728ea4eb264249fc0b777de1b583506f272d35b841781f7` |
+| **Model Footprint & Pieces** | `1,561,355,967,331` bytes (`1.5614 TB`), `112` files (`96` MXFP4 shards), `46,533 × 32 MiB` pieces |
+| **112-File SHA-256 Merkle Root** | `0089e3fc937bab9fa630155f4e7734d3308bf61e640845a0acf272089623e25e` |
+| **Direct `.torrent` & `SHA256SUMS`** | https://dauntless.rip/ark0003-kimi-k3.1-pro.torrent · https://dauntless.rip/ARK0003-SHA256SUMS.txt |
+
 ### On-Chain Security Hardening (Upgraded on Mainnet, Pre-Finalization)
 
 All three `sBPFv3` programs were audited and upgraded on Solana Mainnet (upgrade authority `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` remains active and has **not** been burned with `--final`):

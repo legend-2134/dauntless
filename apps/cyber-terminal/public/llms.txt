@@ -64,6 +64,28 @@ All programs are deployed on Solana Mainnet as sBPFv3 (`Flags: 0x3`) binaries:
 - Solscan Frozen ManifestPDA: https://solscan.io/account/pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk
 - Solscan FinalizeManifest Tx: https://solscan.io/tx/Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS
 
+## 1c. Canonical Solana Mainnet Addresses (ARK #0003 - Kimi K3.1 Pro 1.56 TB Solana-Anchored Torrent)
+
+Instead of burning thousands of SOL inscribing 1.56 TB of raw calldata, ARK #0003 inscribes the entire 938,519-byte BitTorrent `.torrent` file (46,533 x 32 MiB piece hashes + 112 files / 96 MXFP4 shards + BEP-19 Hugging Face webseed) directly in 241 cleartext `txv1` chunks on Solana Mainnet and freezes its SHA-256 + Merkle root in consensus `ManifestPDA` (`model_id = 3`). P2P + webseed handle bulk 1.56 TB distribution while Solana provides the permanent integrity anchor.
+
+- Model: `moonshotai/Kimi-K3.1-Pro` (2.8T-parameter MoE, 104B active, stock unmodified weights, pinned commit `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`)
+- Frozen `ManifestPDA` (`model_id = 3`): `6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB`
+- `FinalizeManifest` Freeze Tx: `3BTy1kyUc7krNKDq3fZK4aosRRAorrKWQcNztpcFu88Zi3Ea89cNrgdUkuFS4L6d99RamYtxQZESgUZcp4ecrNSo`
+- On-Chain `.torrent` Calldata: `241` cleartext `txv1` chunks (`cloak_key = 00..00`), slots `481523587..481523709`, `938,519` bytes
+- On-Chain `.torrent` Merkle Root: `f610aaf134b5e28fb024088a0ff58c353e9a8a1b67e8491f4ad09a7e0a89a8ff`
+- On-Chain `.torrent` SHA-256 (`gguf_sha256` field in ManifestPDA): `cb19805cfd6e29ec8322acb26890b56f4503e7b73fa9befa3511fb3d6dcf72f6`
+- BitTorrent v1 Infohash (SHA-1): `1d8d33053b6af171dae97a7fdcd72658366f62dd`
+- Canonical `info` Dict SHA-256: `f2d6cec7b9b12d828728ea4eb264249fc0b777de1b583506f272d35b841781f7`
+- Total Model Footprint: `1,561,355,967,331` bytes (`1.5614 TB` / `1.4200 TiB`) across `112` files (`96` MXFP4 `.safetensors` shards), `46,533 x 32 MiB` pieces
+- 112-File Domain-Separated SHA-256 Merkle Root: `0089e3fc937bab9fa630155f4e7734d3308bf61e640845a0acf272089623e25e`
+- `SHA256SUMS` Digest: `fe294f769af536f6861c32c5734588301134838e212c32eeff396706abb04a02`
+- BEP-19 WebSeed: `https://huggingface.co/moonshotai/Kimi-K3.1-Pro/resolve/`
+- Direct `.torrent` Download: https://dauntless.rip/ark0003-kimi-k3.1-pro.torrent
+- Per-Shard `SHA256SUMS`: https://dauntless.rip/ARK0003-SHA256SUMS.txt
+- Magnet URI: `magnet:?xt=urn:btih:1d8d33053b6af171dae97a7fdcd72658366f62dd&dn=Kimi-K3.1-Pro-ARK-0003&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce&tr=https%3A%2F%2Ftracker.tamersunion.org%3A443%2Fannounce&ws=https%3A%2F%2Fhuggingface.co%2Fmoonshotai%2FKimi-K3.1-Pro%2Fresolve%2F`
+- Solscan Frozen ManifestPDA: https://solscan.io/account/6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB
+- Solscan FinalizeManifest Tx: https://solscan.io/tx/3BTy1kyUc7krNKDq3fZK4aosRRAorrKWQcNztpcFu88Zi3Ea89cNrgdUkuFS4L6d99RamYtxQZESgUZcp4ecrNSo
+
 ### Security Invariants Enforced On-Chain (Slots 481468388..481468566)
 1. `OracleProg`: `RegisterEnclave` and `RevokeEnclave` require `CANONICAL_PROTOCOL_AUTHORITY`; `RequestInference` binds every `PromptRequestPDA` (216B header) to a validated active `target_enclave_pda`; `FulfillInference` rejects any other enclave.
 2. `OracleProg` & `ReflexProg`: 50/50 fee/toll splits enforce canonical `1nc1nerator11111111111111111111111111111111` and `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` with writability, signer, distinctness, and checked arithmetic.

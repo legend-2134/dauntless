@@ -33,6 +33,18 @@ const ADDRESSES = [
     note: "Exact Solana Mainnet tx freezing ARK #0002 (uncensored image model) via hardened ManifestProg",
   },
   {
+    label: "Frozen ManifestPDA (ARK #0003 - Kimi K3.1 Pro 1.56 TB Torrent)",
+    value: "6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB",
+    href: "https://solscan.io/account/6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB",
+    note: "144-byte immutable manifest (model_id = 3): anchors 241 on-chain .torrent chunks (938,519B, SHA-256 cb19805c...72f6) covering all 112 files / 96 MXFP4 shards (1.5614 TB, 46,533 x 32MiB pieces, BitTorrent infohash 1d8d33053b6af171dae97a7fdcd72658366f62dd)",
+  },
+  {
+    label: "FinalizeManifest Freeze Tx (ARK #0003)",
+    value: "3BTy1kyUc7krNKDq3fZK4aosRRAorrKWQcNztpcFu88Zi3Ea89cNrgdUkuFS4L6d99RamYtxQZESgUZcp4ecrNSo",
+    href: "https://solscan.io/tx/3BTy1kyUc7krNKDq3fZK4aosRRAorrKWQcNztpcFu88Zi3Ea89cNrgdUkuFS4L6d99RamYtxQZESgUZcp4ecrNSo",
+    note: "Exact Solana Mainnet tx freezing ARK #0003 (Kimi K3.1 Pro 2.8T MoE) torrent integrity anchor (slots 481523587..481523709)",
+  },
+  {
     label: "ManifestProg (sBPFv3)",
     value: "AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe",
     href: "https://solscan.io/account/AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe",
@@ -215,6 +227,23 @@ export default function DocsPage() {
             <code className="text-white">481302900..481332862</code>) live in Solana ledger history as{" "}
             <code className="text-white">txv1</code> calldata. Validators prune old ledger history on a rolling window; long-term chunk availability comes from archival RPCs / Bigtable, Project Old Faithful{" "}
             <code className="text-white">.car</code> archives, peer seeders, and torrents, while every byte is cryptographically anchored to the permanent on-chain Merkle root and canonical GGUF SHA-256.
+          </p>
+          <p>
+            <strong className="text-white">Multi-Terabyte Torrent Anchoring (ARK #0003 - Kimi K3.1 Pro 1.56 TB):</strong>{" "}
+            Instead of burning thousands of SOL inscribing 1.56 TB of raw chunks directly in calldata,{" "}
+            <code className="text-cyan-300">ARK #0003</code> inscribes the complete{" "}
+            <code className="text-white">938,519</code>-byte{" "}
+            <code className="text-white">.torrent</code> file (all 46,533 x 32 MiB piece hashes + 112 file paths/sizes + BEP-19 Hugging Face webseed) across{" "}
+            <code className="text-white">241</code> cleartext <code className="text-white">txv1</code> chunks and freezes its SHA-256 + Merkle root inside consensus{" "}
+            <code className="text-cyan-300">ManifestPDA 6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB</code>. Download{" "}
+            <a href="/ark0003-kimi-k3.1-pro.torrent" className="text-[#00ff66] underline">
+              /ark0003-kimi-k3.1-pro.torrent
+            </a>{" "}
+            and{" "}
+            <a href="/ARK0003-SHA256SUMS.txt" className="text-cyan-300 underline">
+              /ARK0003-SHA256SUMS.txt
+            </a>{" "}
+            and verify every byte against Solana Mainnet.
           </p>
           <p>
             <strong className="text-white">Pull Reality &amp; Upgrade Status:</strong>{" "}

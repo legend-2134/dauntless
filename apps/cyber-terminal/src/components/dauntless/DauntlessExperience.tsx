@@ -41,6 +41,11 @@ interface LiveMessage {
   verification?: ReceiptVerificationResult;
 }
 
+const ARK0003_MANIFEST_PDA = "6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB";
+const ARK0003_INFOHASH = "1d8d33053b6af171dae97a7fdcd72658366f62dd";
+const ARK0003_MAGNET =
+  "magnet:?xt=urn:btih:1d8d33053b6af171dae97a7fdcd72658366f62dd&dn=Kimi-K3.1-Pro-ARK-0003&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce&tr=udp%3A%2F%2Fexodus.desync.com%3A6969%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969%2Fannounce&tr=https%3A%2F%2Ftracker.tamersunion.org%3A443%2Fannounce&ws=https%3A%2F%2Fhuggingface.co%2Fmoonshotai%2FKimi-K3.1-Pro%2Fresolve%2F";
+
 const ARK_REGISTRY = [
   {
     slot: "ARK #0001",
@@ -49,6 +54,7 @@ const ARK_REGISTRY = [
     status: "LIVE ON MAINNET",
     live: true,
     arkKey: "ark0001" as ArkModelId | null,
+    isTorrent: false,
   },
   {
     slot: "ARK #0002",
@@ -57,22 +63,25 @@ const ARK_REGISTRY = [
     status: "LIVE ON MAINNET",
     live: true,
     arkKey: "ark0002" as ArkModelId | null,
+    isTorrent: false,
   },
   {
     slot: "ARK #0003",
-    model: "Frontier Open Coder / Reasoning Checkpoint",
-    spec: "On-chain model_id: 3 · Self-contained byte-plane GGUF",
-    status: "QUEUED · NEXT INSCRIPTION",
-    live: false,
+    model: "Kimi K3.1 Pro (2.8T MoE / 104B Active · 96 MXFP4 Shards)",
+    spec: "1.56 TB Solana-Anchored Torrent · 241 on-chain .torrent chunks · infohash 1d8d3305...f62dd",
+    status: "ANCHORED ON MAINNET",
+    live: true,
     arkKey: null,
+    isTorrent: true,
   },
   {
     slot: "ARK #0004-65535",
     model: "Every Open-Weight Model Created by Humanity",
-    spec: "u16 Registry · Permanent Integrity Anchors · Zero Gatekeepers",
+    spec: "u16 Registry · Permanent Integrity Anchors · Redundant Availability",
     status: "SOLANA L1 PROTOCOL",
     live: false,
     arkKey: null,
+    isTorrent: false,
   },
 ];
 
@@ -442,17 +451,18 @@ export function DauntlessExperience() {
 
             <p className="mt-7 text-base sm:text-lg leading-relaxed text-white/80 max-w-2xl font-light">
               Permanent Solana L1 cryptographic integrity anchors and redundant
-              ledger-history availability for frontier open-source AI, beyond
-              state bans, takedowns, and corporate kill-switches. ARK #0001
-              (DAUNTLESS-35B, 21.43 GB) and ARK #0002 (RealVisXL V5.0 Lightning
-              Uncensored Image, 2.80 GB) are live on Mainnet.
+              availability for frontier open-source AI, beyond state bans,
+              takedowns, and corporate kill-switches. ARK #0001 (35B, 21.43 GB)
+              and ARK #0002 (RealVisXL Lightning, 2.80 GB) are inscribed on L1,
+              and ARK #0003 (Kimi K3.1 Pro 2.8T MoE, 1.56 TB) is anchored via
+              on-chain BitTorrent proof.
             </p>
 
             {/* 3 Clean Stats */}
             <div className="mt-9 flex flex-col sm:flex-row sm:flex-wrap items-center justify-center gap-x-5 gap-y-2 font-mono-raw text-[11px] tracking-[0.16em] text-cyan-100/90">
-              <span>2 ARKS LIVE ON MAINNET</span>
+              <span>3 ARKS LIVE ON MAINNET</span>
               <span className="hidden sm:inline text-white/30">·</span>
-              <span>5,876,508 TXV1 CHUNKS</span>
+              <span>1.58 TB INTEGRITY ANCHORED</span>
               <span className="hidden sm:inline text-white/30">·</span>
               <span>0 KILL-SWITCHES</span>
             </div>
@@ -518,7 +528,33 @@ export function DauntlessExperience() {
                       </div>
                     </div>
 
-                    {entry.live && entry.arkKey ? (
+                    {entry.isTorrent ? (
+                      <div className="self-start sm:self-center shrink-0 flex flex-wrap items-center gap-1.5">
+                        <a
+                          href="/ark0003-kimi-k3.1-pro.torrent"
+                          download="ark0003-kimi-k3.1-pro.torrent"
+                          className="px-2.5 py-1 rounded-full border font-mono-raw text-[9px] tracking-[0.14em] bg-cyan-400/15 hover:bg-cyan-400/25 border-cyan-300/40 text-cyan-200 transition-colors"
+                        >
+                          .TORRENT ↓
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => copyText("ark0003-magnet", ARK0003_MAGNET)}
+                          title={`infohash: ${ARK0003_INFOHASH}`}
+                          className="px-2.5 py-1 rounded-full border font-mono-raw text-[9px] tracking-[0.14em] bg-white/[0.05] hover:bg-white/[0.12] border-white/20 text-white/85 transition-colors cursor-pointer"
+                        >
+                          {copiedKey === "ark0003-magnet" ? "MAGNET COPIED" : "COPY MAGNET"}
+                        </button>
+                        <a
+                          href={`https://solscan.io/account/${ARK0003_MANIFEST_PDA}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-2.5 py-1 rounded-full border font-mono-raw text-[9px] tracking-[0.14em] bg-emerald-400/15 hover:bg-emerald-400/25 border-emerald-300/40 text-emerald-200 transition-colors"
+                        >
+                          PDA ↗
+                        </a>
+                      </div>
+                    ) : entry.live && entry.arkKey ? (
                       <button
                         type="button"
                         onClick={() => {
