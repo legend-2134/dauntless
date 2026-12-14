@@ -1,0 +1,214 @@
+use anyhow::Result;
+use clap::Parser;
+use ed25519_dalek::SigningKey;
+use rand::RngCore;
+use reqwest::Client;
+use solana_address::Address;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+use unbound_blaster::load_keypair_file;
+use unbound_node::access::{AccessConfig, AccessGateway, DEFAULT_FREE_TRIAL_LIMIT};
+use unbound_node::agent::AgentRuntime;
+use unbound_node::boot::verify_boot_gate;
+use unbound_node::oracle_worker::{OracleWorker, OracleWorkerConfig};
+use unbound_node::scheduler::GpuScheduler;
+use unbound_node::server::{build_router_with_cors, NodeState, DEFAULT_CORS_ORIGINS};
+use unbound_node::tools::{HydraArchiveSeeder, SandboxCapabilities};
+
+#[derive(Parser)]
+#[command(
+    name = "dauntless-node",
+    about = "DAUNTLESS-L1 boot-attested sovereign agent daemon, cypherpunk tools & Solana x402 gateway"
+)]
+struct Args {
+    #[arg(long)]
+    gguf: PathBuf,
+    #[arg(long)]
+    manifest_pda: String,
+    #[arg(long, default_value = "https://api.mainnet-beta.solana.com")]
+    rpc: String,
+    #[arg(long, default_value = "http://127.0.0.1:8081")]
+    llama_server: String,
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    listen: SocketAddr,
+    #[arg(long, default_value_t = 4)]
+    max_gpu_slots: usize,
+    #[arg(long, default_value_t = 128)]
+    max_queue_depth: usize,
+    #[arg(long)]
+    chunks_dir: Option<PathBuf>,
+    #[arg(long, default_value = "unbound_x402.sqlite")]
+    ledger_db: PathBuf,
+    #[arg(long, default_value = "EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa")]
+    spl_token_mint: String,
+    #[arg(long, default_value_t = 1_000_000)]
+    min_hold_amount: u64,
+    #[arg(long, default_value_t = DEFAULT_FREE_TRIAL_LIMIT)]
+    free_trial_prompts: u32,
+    #[arg(long, help = "Path to isolated node Ed25519 attestation keypair (never use deployer/treasury keys)")]
+    attestation_keypair: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',', help = "Comma-separated CORS allowed origins")]
+    cors_origins: Option<Vec<String>>,
+    #[arg(long, default_value_t = 60, help = "Upstream llama-server request timeout in seconds")]
+    llama_timeout_secs: u64,
+    #[arg(long, default_value_t = false, help = "Allow unsafe host sandbox fallbacks / rustc (default OFF)")]
+    enable_unsafe_sandbox: bool,
+    #[arg(long, default_value_t = 100_000)]
+    x402_price_lamports: u64,
+    #[arg(long, default_value = "1nc1nerator11111111111111111111111111111111")]
+    x402_burn_vault: String,
+    #[arg(long, default_value = "11111111111111111111111111111111")]
+    x402_operator_vault: String,
+    #[arg(long)]
+    enable_oracle_worker: bool,
+    #[arg(long)]
+    oracle_program_id: Option<String>,
+    #[arg(long)]
+    oracle_enclave_pda: Option<String>,
+    #[arg(long)]
+    oracle_payer_keypair: Option<PathBuf>,
+    #[arg(long, default_value_t = 1500)]
+    oracle_poll_ms: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+        .init();
+
+    let args = Args::parse();
+    let manifest_pda = Address::from_str(&args.manifest_pda)?;
+
+    // MANDATORY BOOT GATE: refuses boot (panics) on unfrozen PDA or SHA-256 mismatch
+    let boot = verify_boot_gate(&args.gguf, &manifest_pda, &args.rpc)
+        .await
+        .expect("DAUNTLESS-L1 BOOT GATE FAILED — refusing to serve unverified weights");
+
+    let sk_bytes: [u8; 32] = if let Some(ref kp_path) = args.attestation_keypair {
+        let kp = load_keypair_file(kp_path)?;
+        *kp.secret_bytes()
+    } else {
+        let default_isolated = std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".dauntless-keys/node-attestation.json"));
+        if let Some(p) = default_isolated.filter(|p| p.exists()) {
+            let kp = load_keypair_file(&p)?;
+            *kp.secret_bytes()
+        } else {
+            let mut b = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut b);
+            b
+        }
+    };
+    let signing_key = SigningKey::from_bytes(&sk_bytes);
+    let worker_signing_key = SigningKey::from_bytes(&sk_bytes);
+    let node_pubkey_b58 = bs58::encode(signing_key.verifying_key().to_bytes()).into_string();
+    let _unsafe_sbx = args.enable_unsafe_sandbox;
+
+    let http_client = Client::builder()
+        .timeout(Duration::from_secs(args.llama_timeout_secs))
+        .connect_timeout(Duration::from_secs(5))
+        .build()?;
+
+    let seeder = match args.chunks_dir {
+        Some(dir) => Some(Arc::new(HydraArchiveSeeder::from_dir(&dir)?)),
+        None => None,
+    };
+
+    let access = AccessGateway::new(
+        AccessConfig {
+            rpc_url: args.rpc.clone(),
+            spl_token_mint: args.spl_token_mint,
+            min_hold_amount: args.min_hold_amount,
+            x402_price_lamports: args.x402_price_lamports,
+            x402_burn_vault: args.x402_burn_vault.clone(),
+            x402_operator_vault: args.x402_operator_vault.clone(),
+            free_tier_limit: args.free_trial_prompts,
+        },
+        &args.ledger_db,
+    )?;
+
+    let agent = Arc::new(AgentRuntime {
+        llama_server_url: args.llama_server,
+        rpc_url: args.rpc.clone(),
+        manifest_pda,
+        signing_key,
+        seeder: seeder.clone(),
+        client: http_client,
+    });
+
+    let scheduler = GpuScheduler::new(args.max_gpu_slots, args.max_queue_depth);
+
+    if args.enable_oracle_worker {
+        let oracle_prog = Address::from_str(
+            args.oracle_program_id
+                .as_deref()
+                .expect("--oracle-program-id required with --enable-oracle-worker"),
+        )?;
+        let enclave_pda = Address::from_str(
+            args.oracle_enclave_pda
+                .as_deref()
+                .expect("--oracle-enclave-pda required with --enable-oracle-worker"),
+        )?;
+        let payer_path = args
+            .oracle_payer_keypair
+            .as_ref()
+            .expect("--oracle-payer-keypair required with --enable-oracle-worker");
+        let payer = load_keypair_file(payer_path)?;
+        let burn_vault = Address::from_str(&args.x402_burn_vault)?;
+        let payout_authority = Address::from_str(&args.x402_operator_vault)?;
+        let worker = Arc::new(OracleWorker::new(
+            OracleWorkerConfig {
+                rpc_url: args.rpc,
+                oracle_program_id: oracle_prog,
+                enclave_pda,
+                manifest_pda,
+                burn_vault,
+                payout_authority,
+                poll_interval: Duration::from_millis(args.oracle_poll_ms),
+            },
+            payer,
+            worker_signing_key,
+            Arc::clone(&agent),
+            Arc::clone(&scheduler),
+        ));
+        tokio::spawn(worker.run_forever());
+        info!(oracle_program = %oracle_prog, enclave_pda = %enclave_pda, "started background OracleWorker (Lane 0 priority)");
+    }
+
+    let state = Arc::new(NodeState {
+        boot,
+        node_pubkey_b58: node_pubkey_b58.clone(),
+        access,
+        agent: Arc::clone(&agent),
+        scheduler,
+        oracle_worker_enabled: args.enable_oracle_worker,
+        seeder,
+        sandbox_caps: SandboxCapabilities::detect(),
+    });
+
+    info!(
+        listen = %args.listen,
+        manifest_pda = %manifest_pda,
+        node_pubkey = %node_pubkey_b58,
+        "dauntless-node boot gate verified; serving attested agent daemon"
+    );
+
+    let cors_origins: Vec<String> = args.cors_origins.unwrap_or_else(|| {
+        DEFAULT_CORS_ORIGINS.iter().map(|s| s.to_string()).collect()
+    });
+    let app = build_router_with_cors(state, &cors_origins);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}

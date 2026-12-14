@@ -1,0 +1,50 @@
+[package]
+name = "unbound-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dauntless"
+path = "src/bin/dauntless.rs"
+
+[[bin]]
+name = "unbound"
+path = "src/main.rs"
+
+[[bin]]
+name = "unbound-native-drill"
+path = "src/bin/unbound_native_drill.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bs58.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+solana-address.workspace = true
+solana-hash.workspace = true
+solana-instruction.workspace = true
+solana-keypair.workspace = true
+solana-message.workspace = true
+solana-signer.workspace = true
+solana-transaction.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unbound-blaster = { path = "../unbound-blaster" }
+unbound-common = { path = "../unbound-common" }
+wincode.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+litesvm.workspace = true
+solana-account.workspace = true
+solana-signature.workspace = true
+tempfile = "3"

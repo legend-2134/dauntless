@@ -1,0 +1,21 @@
+# Outbound-only Cloudflare Tunnel configuration for DAUNTLESS Local GPU Rig.
+# ZERO open router ports required; residential/colocation IP remains completely hidden.
+#
+# Replace <TUNNEL_UUID> with the UUID printed by `cloudflared tunnel create dauntless-api`,
+# then save as ~/.cloudflared/config.yml (user run) or /etc/cloudflared/config.yml (systemd).
+
+tunnel: <TUNNEL_UUID>
+credentials-file: /home/qwen/.cloudflared/<TUNNEL_UUID>.json
+
+ingress:
+  # Public DAUNTLESS boot-attested node (/v1/health, /v1/auth/siws, /v1/chat, /v1/chunks/:idx)
+  - hostname: api.dauntless.rip
+    service: http://127.0.0.1:8080
+    originRequest:
+      connectTimeout: 10s
+      noHappyEyeballs: true
+      keepAliveConnections: 64
+      keepAliveTimeout: 90s
+
+  # Explicitly drop all unmatched hostnames (never expose llama-server on 127.0.0.1:8081!)
+  - service: http_status:404

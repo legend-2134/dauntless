@@ -1,0 +1,8 @@
+[target.'cfg(any(target_os = "solana", target_arch = "bpf"))']
+rustflags = [
+    "--remap-path-prefix=/home/qwen/unbound-l1=/s",
+    "--remap-path-prefix=crates/unbound-manifest-prog=m0",
+    "--remap-path-prefix=crates/unbound-reflex-prog=r0",
+    "--remap-path-prefix=crates/unbound-oracle-prog=o0",
+    "--remap-path-prefix=crates/unbound-common=c0",
+]

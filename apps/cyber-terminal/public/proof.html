@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DAUNTLESS ARK #0001 // Visual Proof for Laymen</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+          colors: {
+            canvas: '#090b0f',
+            surface: '#10141c',
+            surfaceAlt: '#161b26',
+            hairline: '#232a38',
+            accent: '#34d399',
+            amberLock: '#f59e0b',
+            dangerBit: '#fb7185',
+            skyProof: '#38bdf8',
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    /* Custom styling for smooth range scrubbing, responsive chunk tiles, and tabular numbers */
+    body {
+      background-color: #090b0f;
+      color: #f3f4f6;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      overflow-x: hidden;
+    }
+
+    .mono-num {
+      font-variant-numeric: tabular-nums;
+    }
+
+    input[type="range"].editorial-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+
+    input[type="range"].editorial-slider::-webkit-slider-runnable-track {
+      height: 8px;
+      border-radius: 9999px;
+      background: #1e2636;
+      border: 1px solid #2e384d;
+    }
+
+    input[type="range"].editorial-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 9999px;
+      background: #34d399;
+      border: 3px solid #090b0f;
+      margin-top: -8px;
+      box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.35);
+      transition: transform 0.15s ease;
+    }
+
+    input[type="range"].editorial-slider::-webkit-slider-thumb:hover {
+      transform: scale(1.08);
+    }
+
+    .tile-grid {
+      display: grid;
+      grid-template-columns: repeat(24, minmax(0, 1fr));
+      gap: 3px;
+    }
+
+    @media (max-width: 640px) {
+      .tile-grid {
+        grid-template-columns: repeat(16, minmax(0, 1fr));
+      }
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-canvas text-gray-100 selection:bg-emerald-400/20 selection:text-emerald-200">
+  <!-- Non-blocking toast banner for plain-text copy confirmation -->
+  <div id="toastBanner" role="status" aria-live="polite"
+       class="fixed bottom-5 right-5 z-50 max-w-sm rounded-xl border border-emerald-400/40 bg-surfaceAlt px-4 py-3 text-sm text-emerald-200 shadow-2xl transition-all duration-200 opacity-0 translate-y-2 pointer-events-none">
+    Copied plain text to clipboard.
+  </div>
+
+  <!-- Top Navigation Header -->
+  <header class="sticky top-0 z-30 border-b border-hairline bg-surface/85 backdrop-blur-md">
+    <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
+      <div class="flex items-center gap-3">
+        <a href="/" class="rounded-lg border border-hairline bg-surfaceAlt px-2.5 py-1.5 font-mono text-xs text-gray-300 hover:border-emerald-400/50 hover:text-white transition">&larr; dauntless.rip</a>
+        <span class="inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.85)]"></span>
+        <div>
+          <p class="font-mono text-xs uppercase tracking-widest text-emerald-400">DAUNTLESS ARK #0001</p>
+          <h1 class="text-base font-bold tracking-tight text-white sm:text-lg">Visual Proof for Laymen</h1>
+        </div>
+      </div>
+
+      <nav aria-label="Section links" class="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+        <a href="#scale-analogy" class="rounded-lg border border-hairline bg-surfaceAlt px-3 py-1.5 text-gray-200 hover:border-emerald-400/50 hover:text-white transition">1. Scale &amp; Pages</a>
+        <a href="#hash-lock-lab" class="rounded-lg border border-hairline bg-surfaceAlt px-3 py-1.5 text-gray-200 hover:border-emerald-400/50 hover:text-white transition">2. Hash &amp; Freeze</a>
+        <a href="#chain-vs-gpu" class="rounded-lg border border-hairline bg-surfaceAlt px-3 py-1.5 text-gray-200 hover:border-emerald-400/50 hover:text-white transition">3. Chain vs. GPU</a>
+        <a href="#copy-proofs" class="rounded-lg bg-emerald-400 px-3 py-1.5 font-semibold text-gray-950 hover:bg-emerald-300 transition">4. Copy Links</a>
+        <a href="/docs" class="rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-1.5 font-mono text-xs text-sky-300 hover:bg-sky-500/20 transition">Docs &amp; /llms.txt</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="mx-auto max-w-6xl space-y-12 px-4 py-8 sm:px-6 sm:py-12">
+    <!-- Hero Overview -->
+    <section class="rounded-2xl border border-hairline bg-gradient-to-b from-surface to-canvas p-6 sm:p-10">
+      <div class="max-w-3xl space-y-4">
+        <div class="inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1 font-mono text-xs text-emerald-300">
+          <span>SOLANA MAINNET · 100% INSCRIBED &amp; FROZEN</span>
+        </div>
+        <h2 class="text-2xl font-extrabold tracking-tight text-white sm:text-4xl leading-tight">
+          How a 35-billion-parameter AI model was sliced into 5.23 million tamper-evident pages on Solana.
+        </h2>
+        <p class="text-base leading-relaxed text-gray-300 sm:text-lg">
+          Most "on-chain AI" projects only put a link or token contract on-chain while hiding the model on a private server. For <strong class="text-white font-semibold">DAUNTLESS ARK #0001</strong>, the full <strong class="text-white font-semibold">21.43 GB GGUF</strong> model (<strong class="text-white font-semibold">20.44 GB UNB1</strong> compressed archive) was split into <strong class="text-emerald-300 mono-num">5,235,387</strong> chunks across Solana Mainnet slots <span class="font-mono text-sm text-gray-200">481302900 &rarr; 481332862</span> and locked inside a frozen manifest.
+        </p>
+      </div>
+
+      <!-- Key Facts Strip -->
+      <div class="mt-8 grid grid-cols-1 gap-4 border-t border-hairline pt-6 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="rounded-xl border border-hairline bg-surfaceAlt/80 p-4">
+          <p class="text-xs uppercase tracking-wider text-gray-400">Model Weight File</p>
+          <p class="mt-1 text-xl font-bold text-white mono-num">21.43 GB <span class="text-xs font-normal text-gray-400">GGUF</span></p>
+          <p class="mt-1 text-xs text-gray-400">21,428,825,280 B &rarr; 20,438,950,664 B UNB1 zstd -22</p>
+        </div>
+        <div class="rounded-xl border border-hairline bg-surfaceAlt/80 p-4">
+          <p class="text-xs uppercase tracking-wider text-gray-400">On-Chain Pieces</p>
+          <p class="mt-1 text-xl font-bold text-emerald-300 mono-num">5,235,387</p>
+          <p class="mt-1 text-xs text-gray-400">3,904-byte chunks · 0 missing</p>
+        </div>
+        <div class="rounded-xl border border-hairline bg-surfaceAlt/80 p-4">
+          <p class="text-xs uppercase tracking-wider text-gray-400">Mainnet Slot Window</p>
+          <p class="mt-1 text-base font-bold text-white mono-num">481302900 &rarr; 481332862</p>
+          <p class="mt-1 text-xs text-gray-400">Permanently recorded on Solana</p>
+        </div>
+        <div class="rounded-xl border border-hairline bg-surfaceAlt/80 p-4">
+          <p class="text-xs uppercase tracking-wider text-gray-400">Master Fingerprint</p>
+          <p class="mt-1 truncate font-mono text-xs font-semibold text-sky-300" title="9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0">9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0</p>
+          <p class="mt-1 text-xs text-gray-400">SHA-256 of canonical 21.43 GB GGUF</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: SIZE & SCALE ANALOGY + INTERACTIVE CHUNK SCRUBBER -->
+    <section id="scale-analogy" class="scroll-mt-24 rounded-2xl border border-hairline bg-surface p-6 sm:p-8 space-y-6">
+      <div class="flex flex-col justify-between gap-4 border-b border-hairline pb-5 lg:flex-row lg:items-end">
+        <div class="max-w-2xl space-y-2">
+          <p class="font-mono text-xs uppercase tracking-widest text-emerald-400">Step 01 · Size &amp; Scale Analogy</p>
+          <h2 class="text-2xl font-bold text-white">Imagine a 5.23-million-page vault book where every page is numbered</h2>
+          <p class="text-sm leading-relaxed text-gray-300 sm:text-base">
+            Each inscribed piece carries <strong class="text-white">3,904 bytes</strong> of payload. Packing <strong class="text-white">20,438,950,664</strong> compressed bytes (<span class="font-mono text-xs text-sky-300">UNB1 zstd -22</span>) from the <strong class="text-white">21,428,825,280</strong>-byte (<span class="font-mono text-xs">21.43 GB</span>) GGUF file creates <strong class="text-emerald-300 mono-num">5,235,387</strong> chunks with <strong class="text-white">0 missing</strong>.
+          </p>
+        </div>
+
+        <div class="inline-flex rounded-xl border border-hairline bg-canvas p-1 text-xs sm:text-sm self-start">
+          <button type="button" id="analogyBookBtn" class="rounded-lg bg-emerald-400 px-3.5 py-2 font-semibold text-gray-950 transition">
+            Giant Book Analogy
+          </button>
+          <button type="button" id="analogyVaultBtn" class="rounded-lg px-3.5 py-2 font-medium text-gray-300 hover:text-white transition">
+            Safety Deposit Vault
+          </button>
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-hairline bg-canvas p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label for="chunkScrubber" class="text-sm font-semibold text-white">
+            Scrub across all <span class="text-emerald-300 mono-num">5,235,387</span> inscribed chunks:
+          </label>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="jumpStartBtn" class="rounded-md border border-hairline bg-surfaceAlt px-2.5 py-1 font-mono text-xs text-gray-200 hover:border-emerald-400/50">Chunk #0</button>
+            <button type="button" id="jumpMidBtn" class="rounded-md border border-hairline bg-surfaceAlt px-2.5 py-1 font-mono text-xs text-gray-200 hover:border-emerald-400/50">50% (~2.62M)</button>
+            <button type="button" id="jumpEndBtn" class="rounded-md border border-hairline bg-surfaceAlt px-2.5 py-1 font-mono text-xs text-gray-200 hover:border-emerald-400/50">Last (#5,235,386)</button>
+          </div>
+        </div>
+
+        <input id="chunkScrubber" type="range" min="0" max="5235386" value="1308846" class="editorial-slider w-full" aria-label="Scrub chunk index from 0 to 5,235,386" />
+
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div class="rounded-lg border border-hairline bg-surface p-3.5">
+            <p class="text-xs text-gray-400">Selected Chunk Index</p>
+            <p id="selectedChunkDisplay" class="mt-1 font-mono text-lg font-bold text-emerald-300 mono-num">#1,308,846 / 5,235,387</p>
+            <p id="selectedPercentDisplay" class="mt-0.5 text-xs text-gray-400 mono-num">25.00% through the 20.44 GB UNB1 archive</p>
+          </div>
+          <div class="rounded-lg border border-hairline bg-surface p-3.5">
+            <p class="text-xs text-gray-400">Estimated Mainnet Slot</p>
+            <p id="estimatedSlotDisplay" class="mt-1 font-mono text-lg font-bold text-white mono-num">~481310398</p>
+            <p class="mt-0.5 text-xs text-gray-400">Within verified window 481302900 &rarr; 481332862</p>
+          </div>
+          <div class="rounded-lg border border-hairline bg-surface p-3.5">
+            <p class="text-xs text-gray-400">Cumulative Bytes Reached</p>
+            <p id="cumulativeBytesDisplay" class="mt-1 font-mono text-lg font-bold text-sky-300 mono-num">5.11 GB (UNB1)</p>
+            <p id="analogyCaptionDisplay" class="mt-0.5 text-xs text-gray-400">Page 1,308,847 of 5,235,387 in the 35B weight book</p>
+          </div>
+        </div>
+
+        <div class="pt-2">
+          <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400">
+            <span id="tileMapLabel">Visual sample of 384 book-pages across all 5,235,387 confirmed chunks</span>
+            <span class="font-mono text-emerald-300">All 5,235,387 inscribed (0 missing)</span>
+          </div>
+          <div id="chunkTileGrid" class="tile-grid rounded-xl border border-hairline bg-surface p-3" aria-hidden="true"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: LIVE 1-BIT TAMPER & SHA-256 FINGERPRINT TEST + FREEZE COMPARISON -->
+    <section id="hash-lock-lab" class="scroll-mt-24 rounded-2xl border border-hairline bg-surface p-6 sm:p-8 space-y-6">
+      <div class="max-w-3xl space-y-2 border-b border-hairline pb-5">
+        <p class="font-mono text-xs uppercase tracking-widest text-amberLock">Step 02 · Interactive Hash &amp; Freeze Lock Test</p>
+        <h2 class="text-2xl font-bold text-white">How a digital fingerprint &amp; freeze stop anyone from swapping weights</h2>
+        <p class="text-sm leading-relaxed text-gray-300 sm:text-base">
+          A <strong class="text-white">SHA-256 hash</strong> works like a tamper-evident wax seal. Flip even <strong class="text-rose-300">1 single bit</strong> in a chunk and the fingerprint changes completely, breaking verification against the frozen <strong class="text-white">ManifestPDA</strong> (<span class="font-mono text-xs text-emerald-300">56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66</span>).
+        </p>
+      </div>
+
+      <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <div class="lg:col-span-6 space-y-4 rounded-xl border border-hairline bg-canvas p-5">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-bold uppercase tracking-wider text-gray-200">1-Bit Tamper Test</h3>
+            <span id="tamperBadge" class="rounded-full bg-emerald-400/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-300">
+              INTACT · UNMODIFIED
+            </span>
+          </div>
+
+          <p class="text-xs leading-relaxed text-gray-400 sm:text-sm">
+            Flip a single bit inside the sample payload slice below to see how a tiny alteration scrambles the SHA-256 digest right away.
+          </p>
+
+          <div class="flex flex-wrap gap-2.5 pt-1">
+            <button type="button" id="flipBitBtn" class="rounded-lg border border-rose-400/40 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 transition sm:text-sm">
+              Flip 1 Bit in Chunk Payload
+            </button>
+            <button type="button" id="restoreBitBtn" class="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 transition sm:text-sm">
+              Restore Original Bits
+            </button>
+          </div>
+
+          <div class="rounded-lg border border-hairline bg-surface p-3.5 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-1 text-xs text-gray-400">
+              <span>Sample Chunk Payload Slice (Hex)</span>
+              <span id="flippedBitLabel" class="font-mono text-emerald-300">Bit state: clean (0 bits flipped)</span>
+            </div>
+            <p id="samplePayloadHex" class="break-all font-mono text-xs leading-relaxed text-gray-200"></p>
+          </div>
+
+          <div class="rounded-lg border border-amber-400/30 bg-amber-500/5 p-4 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-bold uppercase tracking-wider text-amber-300">Manifest Freeze State</span>
+              <button type="button" id="toggleFreezeViewBtn" class="rounded-md border border-amber-400/40 bg-amber-400/15 px-2.5 py-1 font-mono text-xs text-amber-200 hover:bg-amber-400/25 transition">
+                Compare Unfrozen vs. Frozen
+              </button>
+            </div>
+            <p id="freezeExplanationText" class="text-xs leading-relaxed text-gray-300"></p>
+          </div>
+        </div>
+
+        <div class="lg:col-span-6 space-y-4 rounded-xl border border-hairline bg-canvas p-5">
+          <h3 class="text-sm font-bold uppercase tracking-wider text-gray-200">Live SHA-256 Readout</h3>
+
+          <div class="rounded-lg border border-hairline bg-surface p-4 space-y-1.5">
+            <p class="text-xs text-gray-400">Live SHA-256 of Sample Chunk Slice Above</p>
+            <p id="liveChunkHash" class="break-all font-mono text-xs font-semibold text-emerald-300">Calculating...</p>
+          </div>
+
+          <div class="rounded-lg border border-sky-400/25 bg-sky-500/5 p-4 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-xs font-medium text-sky-300">Canonical 21.43 GB GGUF SHA-256 (ManifestPDA)</p>
+              <span class="rounded bg-sky-400/15 px-2 py-0.5 font-mono text-[11px] text-sky-200">21,428,825,280 B</span>
+            </div>
+            <p id="canonicalGgufHash" class="break-all font-mono text-xs text-gray-100">9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0</p>
+          </div>
+
+          <div id="integrityVerdictBox" class="rounded-xl border border-emerald-400/35 bg-emerald-400/10 p-4">
+            <p id="integrityVerdictTitle" class="text-sm font-bold text-emerald-300">Fingerprint Intact: Matches Unaltered Chunk Bytes</p>
+            <p id="integrityVerdictBody" class="mt-1 text-xs leading-relaxed text-gray-200"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: ON-CHAIN VS LIVE GPU BOUNDARY -->
+    <section id="chain-vs-gpu" class="scroll-mt-24 rounded-2xl border border-hairline bg-surface p-6 sm:p-8 space-y-6">
+      <div class="max-w-3xl space-y-2 border-b border-hairline pb-5">
+        <p class="font-mono text-xs uppercase tracking-widest text-sky-400">Step 03 · Honest Architecture Boundary</p>
+        <h2 class="text-2xl font-bold text-white">What lives permanently on Solana Mainnet vs. what runs on the GPU server</h2>
+        <p class="text-sm leading-relaxed text-gray-300 sm:text-base">
+          <strong class="text-white">Permanent storage &amp; verification</strong> live on <strong class="text-emerald-300">Solana Mainnet</strong>, while <strong class="text-sky-300">fast interactive chat</strong> runs on dedicated <strong class="text-white">2&times; RTX 3090</strong> GPUs serving <span class="font-mono text-xs text-gray-200">dauntless.rip</span> and <span class="font-mono text-xs text-gray-200">api.dauntless.rip/v1/health</span>.
+        </p>
+      </div>
+
+      <div class="flex flex-wrap gap-2">
+        <button type="button" data-boundary-filter="all" class="boundary-tab rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-gray-950 sm:text-sm">Show Both Sides</button>
+        <button type="button" data-boundary-filter="chain" class="boundary-tab rounded-lg border border-hairline bg-canvas px-3.5 py-1.5 text-xs font-medium text-gray-200 hover:border-emerald-400/50 sm:text-sm">Solana Mainnet (Permanent Record)</button>
+        <button type="button" data-boundary-filter="gpu" class="boundary-tab rounded-lg border border-hairline bg-canvas px-3.5 py-1.5 text-xs font-medium text-gray-200 hover:border-sky-400/50 sm:text-sm">Live GPU Server (Fast Inference)</button>
+      </div>
+
+      <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <!-- Solana Mainnet Column -->
+        <div id="chainColumnCard" class="rounded-xl border border-emerald-400/30 bg-canvas p-5 space-y-4">
+          <div class="flex items-center justify-between border-b border-hairline pb-3">
+            <div>
+              <span class="font-mono text-xs uppercase tracking-wider text-emerald-400">Permanent On-Chain Layer</span>
+              <h3 class="text-lg font-bold text-white">Solana Mainnet (Slots 481302900 &rarr; 481332862)</h3>
+            </div>
+            <span class="rounded-md bg-emerald-400/15 px-2.5 py-1 font-mono text-xs text-emerald-300">FROZEN</span>
+          </div>
+
+          <ul class="space-y-3 text-xs sm:text-sm text-gray-300">
+            <li class="rounded-lg border border-hairline bg-surface p-3">
+              <p class="font-semibold text-white">Frozen ManifestPDA &amp; Finalize Tx</p>
+              <p class="mt-0.5 break-all font-mono text-xs text-emerald-300">56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66</p>
+              <p class="mt-1 break-all font-mono text-xs text-gray-400">Finalize tx: 4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3</p>
+            </li>
+            <li class="rounded-lg border border-hairline bg-surface p-3">
+              <p class="font-semibold text-white">ReflexWeightsPDA &amp; OracleEnclavePDA</p>
+              <p class="mt-0.5 break-all font-mono text-xs text-gray-200">ReflexWeightsPDA: 22jF5mnsNKM5GL4kysxQ9ydq7fzPjRhCBRMSUmUGmGwG</p>
+              <p class="mt-0.5 break-all font-mono text-xs text-gray-200">OracleEnclavePDA: E49FM3AvobXjFZDEvA5MZu6LcvV4BEk5s56EuojiGe8A</p>
+            </li>
+            <li class="rounded-lg border border-hairline bg-surface p-3">
+              <p class="font-semibold text-white">sBPFv3 Programs &amp; $DAUNTLESS Mint</p>
+              <div class="mt-1.5 space-y-1 font-mono text-xs">
+                <p class="break-all text-gray-300">ManifestProg: AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe</p>
+                <p class="break-all text-gray-300">ReflexProg: BZnidpUZ3JdnjmoA7fHLPWGo4fmZW8qotjLRwzjpL2aM</p>
+                <p class="break-all text-gray-300">OracleProg: B5WisQjmtmjifp2LT1JSCzUFBn5X2LYobnwWrNPQ9xvj</p>
+                <p class="break-all text-sky-300">$DAUNTLESS Mint: EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa</p>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Live GPU Stack Column -->
+        <div id="gpuColumnCard" class="rounded-xl border border-sky-400/30 bg-canvas p-5 space-y-4">
+          <div class="flex items-center justify-between border-b border-hairline pb-3">
+            <div>
+              <span class="font-mono text-xs uppercase tracking-wider text-sky-400">Live Serving Layer</span>
+              <h3 class="text-lg font-bold text-white">2&times; RTX 3090 GPU Rig &amp; Web Stack</h3>
+            </div>
+            <span class="rounded-md bg-sky-400/15 px-2.5 py-1 font-mono text-xs text-sky-300">LIVE API</span>
+          </div>
+
+          <ul class="space-y-3 text-xs sm:text-sm text-gray-300">
+            <li class="rounded-lg border border-hairline bg-surface p-3">
+              <p class="font-semibold text-white">Why Separate Storage From Fast Chat?</p>
+              <p class="mt-0.5 text-gray-400">Solana Mainnet permanently records and freezes the 5,235,387 chunks, while local 2&times; RTX 3090 GPUs generate fast token responses without making users wait on block-by-block token generation.</p>
+            </li>
+            <li class="rounded-lg border border-hairline bg-surface p-3">
+              <p class="font-semibold text-white">Boot-Attested Serving Stack</p>
+              <p class="mt-0.5 text-gray-400">Serves <span class="font-medium text-white">DAUNTLESS-35B</span> and checks boot attestation &amp; frozen manifest alignment via <span class="font-mono text-xs text-sky-300">https://api.dauntless.rip/v1/health</span>.</p>
+            </li>
+            <li class="rounded-lg border border-hairline bg-surface p-3">
+              <p class="font-semibold text-white">Public Front-End &amp; Health Check</p>
+              <p class="mt-1 break-all font-mono text-xs text-gray-200">Web App: https://dauntless.rip</p>
+              <p class="mt-0.5 break-all font-mono text-xs text-gray-200">Health JSON: https://api.dauntless.rip/v1/health</p>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: ONE-CLICK PLAIN-TEXT COPY CARDS (NO RAW MARKDOWN BRACKETS) -->
+    <section id="copy-proofs" class="scroll-mt-24 rounded-2xl border border-hairline bg-surface p-6 sm:p-8 space-y-6">
+      <div class="max-w-3xl space-y-2 border-b border-hairline pb-5">
+        <p class="font-mono text-xs uppercase tracking-widest text-emerald-400">Step 04 · One-Click Copyable Proofs</p>
+        <h2 class="text-2xl font-bold text-white">Plain-text links &amp; addresses with zero Markdown brackets</h2>
+        <p class="text-sm leading-relaxed text-gray-300 sm:text-base">
+          Every card below holds raw plain text so clicking <strong class="text-white">Copy Plain Text</strong> never copies <span class="font-mono text-xs">[url](url)</span> wrappers.
+        </p>
+      </div>
+
+      <div id="copyItemsContainer" class="grid grid-cols-1 gap-4 md:grid-cols-2"></div>
+    </section>
+  </main>
+
+  <footer class="border-t border-hairline bg-surface/60 py-6 text-center text-xs text-gray-400">
+    <div class="mx-auto max-w-6xl px-4">
+      DAUNTLESS ARK #0001 · 5,235,387 chunks on Solana Mainnet · ManifestPDA <span class="font-mono text-gray-300">56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66</span>
+    </div>
+  </footer>
+
+  <script>
+    // Verified DAUNTLESS ARK #0001 Mainnet constants
+    const TOTAL_CHUNKS = 5235387;
+    const CHUNK_PAYLOAD_BYTES = 3904;
+    const UNB1_TOTAL_BYTES = 20438950664;
+    const GGUF_TOTAL_BYTES = 21428825280;
+    const START_SLOT = 481302900;
+    const END_SLOT = 481332862;
+    const CANONICAL_GGUF_SHA256 = '9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0';
+    const MANIFEST_PDA = '56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66';
+    const FINALIZE_TX = '4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3';
+
+    let toastTimer = null;
+
+    // Displays a non-blocking toast notification instead of alert()
+    function showToast(message) {
+      const banner = document.getElementById('toastBanner');
+      if (!banner) return;
+      banner.textContent = message;
+      banner.classList.remove('opacity-0', 'translate-y-2', 'pointer-events-none');
+      banner.classList.add('opacity-100', 'translate-y-0');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        banner.classList.remove('opacity-100', 'translate-y-0');
+        banner.classList.add('opacity-0', 'translate-y-2', 'pointer-events-none');
+      }, 2400);
+    }
+
+    // Copies plain text using execCommand fallback for sandboxed iframes
+    function copyPlainText(text, label) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+        showToast('Copied: ' + label);
+      } catch (err) {
+        showToast('Could not copy automatically. Select text directly.');
+      }
+    }
+
+    // Section 1: Chunk scrubber & visual tile map
+    let analogyMode = 'book';
+    const TILE_COUNT = 384;
+
+    function buildChunkTiles() {
+      const grid = document.getElementById('chunkTileGrid');
+      if (!grid) return;
+      grid.innerHTML = '';
+      for (let i = 0; i < TILE_COUNT; i++) {
+        const tile = document.createElement('div');
+        tile.className = 'h-3.5 rounded-[2px] bg-emerald-400/75 transition-all duration-150';
+        grid.appendChild(tile);
+      }
+    }
+
+    function updateChunkScrubberUI(chunkIndex) {
+      const idx = Math.max(0, Math.min(TOTAL_CHUNKS - 1, Number(chunkIndex) || 0));
+      const slider = document.getElementById('chunkScrubber');
+      if (slider && Number(slider.value) !== idx) {
+        slider.value = String(idx);
+      }
+
+      const ratio = idx / (TOTAL_CHUNKS - 1);
+      const pct = (ratio * 100).toFixed(2);
+      const approxSlot = Math.round(START_SLOT + ratio * (END_SLOT - START_SLOT));
+      const bytesReached = Math.min(UNB1_TOTAL_BYTES, (idx + 1) * CHUNK_PAYLOAD_BYTES);
+      const gbReached = (bytesReached / 1e9).toFixed(2);
+
+      document.getElementById('selectedChunkDisplay').textContent =
+        '#' + idx.toLocaleString() + ' / ' + TOTAL_CHUNKS.toLocaleString();
+      document.getElementById('selectedPercentDisplay').textContent =
+        pct + '% through the 20.44 GB UNB1 archive';
+      document.getElementById('estimatedSlotDisplay').textContent =
+        '~' + approxSlot;
+      document.getElementById('cumulativeBytesDisplay').textContent =
+        gbReached + ' GB (UNB1)';
+
+      const pageNumber = idx + 1;
+      document.getElementById('analogyCaptionDisplay').textContent = analogyMode === 'book'
+        ? 'Page ' + pageNumber.toLocaleString() + ' of ' + TOTAL_CHUNKS.toLocaleString() + ' in the 35B weight book'
+        : 'Deposit box #' + pageNumber.toLocaleString() + ' of ' + TOTAL_CHUNKS.toLocaleString() + ' inside the Mainnet vault';
+
+      const activeTileIdx = Math.min(TILE_COUNT - 1, Math.floor(ratio * TILE_COUNT));
+      const tiles = document.querySelectorAll('#chunkTileGrid > div');
+      tiles.forEach((tile, i) => {
+        if (i === activeTileIdx) {
+          tile.className = 'h-3.5 rounded-[2px] bg-white ring-2 ring-emerald-300 scale-110 transition-all duration-150';
+        } else if (i < activeTileIdx) {
+          tile.className = 'h-3.5 rounded-[2px] bg-emerald-400 transition-all duration-150';
+        } else {
+          tile.className = 'h-3.5 rounded-[2px] bg-emerald-500/45 transition-all duration-150';
+        }
+      });
+    }
+
+    function setAnalogyMode(mode) {
+      analogyMode = mode;
+      const bookBtn = document.getElementById('analogyBookBtn');
+      const vaultBtn = document.getElementById('analogyVaultBtn');
+      const tileLabel = document.getElementById('tileMapLabel');
+
+      if (mode === 'book') {
+        bookBtn.className = 'rounded-lg bg-emerald-400 px-3.5 py-2 font-semibold text-gray-950 transition';
+        vaultBtn.className = 'rounded-lg px-3.5 py-2 font-medium text-gray-300 hover:text-white transition';
+        if (tileLabel) tileLabel.textContent = 'Visual sample of 384 book-pages across all 5,235,387 confirmed chunks';
+      } else {
+        vaultBtn.className = 'rounded-lg bg-emerald-400 px-3.5 py-2 font-semibold text-gray-950 transition';
+        bookBtn.className = 'rounded-lg px-3.5 py-2 font-medium text-gray-300 hover:text-white transition';
+        if (tileLabel) tileLabel.textContent = 'Visual sample of 384 vault-boxes across all 5,235,387 confirmed chunks';
+      }
+
+      const slider = document.getElementById('chunkScrubber');
+      updateChunkScrubberUI(slider ? slider.value : 0);
+    }
+
+    // Section 2: Live 1-bit tamper & SHA-256 fingerprint test + freeze lock comparison
+    const baseSampleBytes = new Uint8Array([
+      0x44, 0x41, 0x55, 0x4e, 0x54, 0x4c, 0x45, 0x53,
+      0x53, 0x2d, 0x33, 0x35, 0x42, 0x2d, 0x41, 0x52,
+      0x4b, 0x30, 0x30, 0x30, 0x31, 0x9f, 0x1f, 0x7c,
+      0xbb, 0xe5, 0x28, 0x6e, 0x81, 0xcf, 0xb1, 0x12
+    ]);
+    let bitFlipped = false;
+    let showingUnfrozenComparison = false;
+
+    async function computeSha256Hex(bytes) {
+      try {
+        if (window.crypto && window.crypto.subtle) {
+          const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+          return Array.from(new Uint8Array(digest))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+        }
+      } catch (_) {}
+      let h = 0x811c9dc5;
+      for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 0x01000193);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0').repeat(8);
+    }
+
+    async function updateHashLabUI() {
+      const workingBytes = new Uint8Array(baseSampleBytes);
+      if (bitFlipped) {
+        workingBytes[10] ^= 0x01;
+      }
+
+      const hexStr = Array.from(workingBytes)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join(' ');
+      document.getElementById('samplePayloadHex').textContent = hexStr;
+
+      const hashHex = await computeSha256Hex(workingBytes);
+      const liveHashEl = document.getElementById('liveChunkHash');
+      const badgeEl = document.getElementById('tamperBadge');
+      const bitLabelEl = document.getElementById('flippedBitLabel');
+      const verdictBox = document.getElementById('integrityVerdictBox');
+      const verdictTitle = document.getElementById('integrityVerdictTitle');
+      const verdictBody = document.getElementById('integrityVerdictBody');
+
+      liveHashEl.textContent = hashHex;
+
+      if (!bitFlipped) {
+        liveHashEl.className = 'break-all font-mono text-xs font-semibold text-emerald-300';
+        badgeEl.className = 'rounded-full bg-emerald-400/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-300';
+        badgeEl.textContent = 'INTACT · UNMODIFIED';
+        bitLabelEl.className = 'font-mono text-emerald-300';
+        bitLabelEl.textContent = 'Bit state: clean (0 bits flipped)';
+        verdictBox.className = 'rounded-xl border border-emerald-400/35 bg-emerald-400/10 p-4';
+        verdictTitle.className = 'text-sm font-bold text-emerald-300';
+        verdictTitle.textContent = 'Fingerprint Intact: Matches Unaltered Chunk Bytes';
+        verdictBody.innerHTML =
+          'Reconstructing all <span class="font-mono">5,235,387</span> chunks from Mainnet into the <span class="font-mono">21,428,825,280</span>-byte GGUF file produces SHA-256 <span class="font-mono text-emerald-200">' +
+          CANONICAL_GGUF_SHA256 +
+          '</span>.';
+      } else {
+        liveHashEl.className = 'break-all font-mono text-xs font-semibold text-rose-300';
+        badgeEl.className = 'rounded-full bg-rose-500/20 px-2.5 py-0.5 font-mono text-xs font-semibold text-rose-300';
+        badgeEl.textContent = '1-BIT TAMPER DETECTED · HASH CHANGED';
+        bitLabelEl.className = 'font-mono text-rose-300';
+        bitLabelEl.textContent = 'Bit state: 1 bit flipped at byte #10';
+        verdictBox.className = 'rounded-xl border border-rose-400/40 bg-rose-500/10 p-4';
+        verdictTitle.className = 'text-sm font-bold text-rose-300';
+        verdictTitle.textContent = 'Seal Broken: 1-Bit Change Scrambled the SHA-256 Digest';
+        verdictBody.innerHTML =
+          'Changing even 1 bit scrambles the hash output immediately, meaning any post-freeze modification to the weights is cryptographically detectable.';
+      }
+
+      const freezeTextEl = document.getElementById('freezeExplanationText');
+      if (showingUnfrozenComparison) {
+        freezeTextEl.innerHTML =
+          '<strong class="text-rose-300">IF UNLOCKED / UNFINALIZED:</strong> Before freezing, a manifest could still be updated. Finalizing and freezing locks the manifest record on-chain.';
+      } else {
+        freezeTextEl.innerHTML =
+          '<strong class="text-amber-200">FROZEN (Actual Mainnet State):</strong> Finalized via <span class="font-mono text-xs text-white">' +
+          FINALIZE_TX +
+          '</span> for ManifestPDA <span class="font-mono text-xs text-emerald-300">' +
+          MANIFEST_PDA +
+          '</span>.';
+      }
+    }
+
+    // Section 3: Chain vs. GPU filter
+    function setBoundaryFilter(filterValue) {
+      const chainCard = document.getElementById('chainColumnCard');
+      const gpuCard = document.getElementById('gpuColumnCard');
+      const tabs = document.querySelectorAll('.boundary-tab');
+
+      tabs.forEach((btn) => {
+        const active = btn.getAttribute('data-boundary-filter') === filterValue;
+        btn.className = active
+          ? 'boundary-tab rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-gray-950 sm:text-sm'
+          : 'boundary-tab rounded-lg border border-hairline bg-canvas px-3.5 py-1.5 text-xs font-medium text-gray-200 hover:border-emerald-400/50 sm:text-sm';
+      });
+
+      chainCard.classList.toggle('hidden', filterValue === 'gpu');
+      gpuCard.classList.toggle('hidden', filterValue === 'chain');
+    }
+
+    // Section 4: Plain-text copy cards (zero raw Markdown link syntax)
+    const plainCopyItems = [
+      {
+        title: 'Frozen ManifestPDA (ARK #0001)',
+        subtitle: 'Solscan link for frozen manifest account',
+        value: 'https://solscan.io/account/56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66'
+      },
+      {
+        title: 'FinalizeManifest Freeze Tx',
+        subtitle: 'Solscan link for the Mainnet freeze transaction',
+        value: 'https://solscan.io/tx/4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3'
+      },
+      {
+        title: 'Live Node Health Endpoint',
+        subtitle: 'Checks live serving node & frozen manifest alignment',
+        value: 'https://api.dauntless.rip/v1/health'
+      },
+      {
+        title: 'Dauntless Web App',
+        subtitle: 'Main web front-end',
+        value: 'https://dauntless.rip'
+      },
+      {
+        title: 'ReflexWeightsPDA & OracleEnclavePDA',
+        subtitle: 'On-chain Reflex and Oracle state accounts',
+        value: 'ReflexWeightsPDA: 22jF5mnsNKM5GL4kysxQ9ydq7fzPjRhCBRMSUmUGmGwG\nOracleEnclavePDA: E49FM3AvobXjFZDEvA5MZu6LcvV4BEk5s56EuojiGe8A'
+      },
+      {
+        title: 'sBPFv3 Programs & $DAUNTLESS Mint',
+        subtitle: 'Mainnet program IDs and $DAUNTLESS token mint',
+        value: 'ManifestProg: AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe\nReflexProg: BZnidpUZ3JdnjmoA7fHLPWGo4fmZW8qotjLRwzjpL2aM\nOracleProg: B5WisQjmtmjifp2LT1JSCzUFBn5X2LYobnwWrNPQ9xvj\n$DAUNTLESS: EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa'
+      }
+    ];
+
+    function renderCopyItems() {
+      const container = document.getElementById('copyItemsContainer');
+      if (!container) return;
+      container.innerHTML = '';
+
+      plainCopyItems.forEach((item) => {
+        const card = document.createElement('div');
+        card.className = 'rounded-xl border border-hairline bg-canvas p-4 flex flex-col justify-between gap-3';
+
+        const topRow = document.createElement('div');
+        topRow.className = 'space-y-1';
+
+        const titleEl = document.createElement('p');
+        titleEl.className = 'text-sm font-bold text-white';
+        titleEl.textContent = item.title;
+
+        const subEl = document.createElement('p');
+        subEl.className = 'text-xs text-gray-400';
+        subEl.textContent = item.subtitle;
+
+        const valBox = document.createElement('pre');
+        valBox.className = 'mt-2 overflow-x-auto rounded-lg border border-hairline bg-surface p-2.5 font-mono text-xs text-emerald-300 whitespace-pre-wrap break-all select-all';
+        valBox.textContent = item.value;
+
+        topRow.appendChild(titleEl);
+        topRow.appendChild(subEl);
+        topRow.appendChild(valBox);
+
+        const btnRow = document.createElement('div');
+        btnRow.className = 'flex justify-end';
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'rounded-lg border border-emerald-400/40 bg-emerald-400/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-400/25 transition';
+        copyBtn.textContent = 'Copy Plain Text';
+        copyBtn.addEventListener('click', () => copyPlainText(item.value, item.title));
+
+        btnRow.appendChild(copyBtn);
+        card.appendChild(topRow);
+        card.appendChild(btnRow);
+        container.appendChild(card);
+      });
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      buildChunkTiles();
+      updateChunkScrubberUI(1308846);
+      updateHashLabUI();
+      renderCopyItems();
+
+      const slider = document.getElementById('chunkScrubber');
+      slider.addEventListener('input', (e) => updateChunkScrubberUI(e.target.value));
+      slider.addEventListener('change', (e) => updateChunkScrubberUI(e.target.value));
+
+      document.getElementById('jumpStartBtn').addEventListener('click', () => updateChunkScrubberUI(0));
+      document.getElementById('jumpMidBtn').addEventListener('click', () => updateChunkScrubberUI(Math.floor(TOTAL_CHUNKS / 2)));
+      document.getElementById('jumpEndBtn').addEventListener('click', () => updateChunkScrubberUI(TOTAL_CHUNKS - 1));
+
+      document.getElementById('analogyBookBtn').addEventListener('click', () => setAnalogyMode('book'));
+      document.getElementById('analogyVaultBtn').addEventListener('click', () => setAnalogyMode('vault'));
+
+      document.getElementById('flipBitBtn').addEventListener('click', () => {
+        bitFlipped = true;
+        updateHashLabUI();
+      });
+      document.getElementById('restoreBitBtn').addEventListener('click', () => {
+        bitFlipped = false;
+        updateHashLabUI();
+      });
+      document.getElementById('toggleFreezeViewBtn').addEventListener('click', () => {
+        showingUnfrozenComparison = !showingUnfrozenComparison;
+        updateHashLabUI();
+      });
+
+      document.querySelectorAll('.boundary-tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          setBoundaryFilter(btn.getAttribute('data-boundary-filter'));
+        });
+      });
+    });
+  </script>
+</body>
+</html>

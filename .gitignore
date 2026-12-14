@@ -1,0 +1,33 @@
+# Rust & build artifacts
+target/
+**/*.rs.bk
+
+# Python & Node artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+python/forge/.venv/
+apps/cyber-terminal/node_modules/
+apps/cyber-terminal/.next/
+apps/cyber-terminal/.vercel/
+
+# Secrets, keypairs, seeds, backups & local env files (STRICT OPSEC HYGIENE)
+*.keypair.json
+*seed*
+*backup*
+.env
+.env.*
+.dauntless-keys/
+*.sqlite
+*.sqlite-journal
+*.bitmap
+
+# Logs, runtime state & packed L1 chunks
+logs/
+*.log
+*.gguf
+*.unb1
+*.safetensors
+chunks.bin
+chunk_*.bin
+reflex_weights.bin

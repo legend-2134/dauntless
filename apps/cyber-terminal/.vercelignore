@@ -1,0 +1,13 @@
+# DAUNTLESS Vercel upload hygiene — block secrets, weights, keypairs, and build artifacts
+*.keypair.json
+*seed*
+*backup*
+.env
+.env.*
+*.gguf
+chunks.bin
+chunk_*.bin
+*.sqlite
+node_modules
+.next
+.dauntless-keys/

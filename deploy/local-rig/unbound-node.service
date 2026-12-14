@@ -1,0 +1,37 @@
+[Unit]
+Description=UNBOUND-L1 Boot-Attested Sovereign Agent Daemon & Lane-0 Oracle Worker
+After=network-online.target unbound-llama.service
+Requires=unbound-llama.service
+
+[Service]
+Type=simple
+User=unbound
+Group=unbound
+EnvironmentFile=/etc/unbound-l1/rig.env
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 120); do curl -fsS http://127.0.0.1:8081/health && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/local/bin/unbound-node \
+  --gguf ${GGUF_PATH} \
+  --manifest-pda ${MANIFEST_PDA} \
+  --rpc ${SOLANA_RPC} \
+  --llama-server http://127.0.0.1:8081 \
+  --listen 127.0.0.1:8080 \
+  --max-gpu-slots ${MAX_GPU_SLOTS} \
+  --max-queue-depth ${MAX_QUEUE_DEPTH} \
+  --ledger-db /var/lib/unbound-l1/unbound_x402.sqlite \
+  --spl-token-mint ${SPL_TOKEN_MINT} \
+  --min-hold-amount ${MIN_HOLD_AMOUNT} \
+  --x402-burn-vault ${X402_BURN_VAULT} \
+  --x402-operator-vault ${X402_OPERATOR_VAULT} \
+  ${ORACLE_WORKER_FLAGS}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/unbound-l1
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

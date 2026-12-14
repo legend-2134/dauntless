@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #030309;
+  --surface: #0b0d10;
+  --surface-2: #11151b;
+  --border: #1e2630;
+  --phosphor: #00ff66;
+  --amber: #ffb000;
+  --danger: #ff3b5c;
+  --text: #f2f5f9;
+  --muted: #7f8d9c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  overflow-x: clip;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100dvh;
+  overflow-x: clip;
+}
+
+.font-editorial {
+  font-family: "Cormorant Garamond", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+}
+
+.font-sans-clean {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.font-mono-raw {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Refractive Liquid Glass with dark legibility floor & full Safari/iOS prefixing */
+.liquid-glass {
+  background:
+    linear-gradient(
+      140deg,
+      rgba(255, 255, 255, 0.085) 0%,
+      rgba(12, 15, 28, 0.56) 46%,
+      rgba(130, 210, 255, 0.06) 100%
+    ),
+    rgba(6, 7, 15, 0.52);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  backdrop-filter: blur(28px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(145, 210, 255, 0.08),
+    0 24px 64px -18px rgba(0, 0, 0, 0.72);
+}
+
+.liquid-sheen {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: radial-gradient(
+    380px circle at var(--mx, -240px) var(--my, -240px),
+    rgba(255, 255, 255, 0.12),
+    rgba(140, 225, 255, 0.045) 38%,
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 0.35s ease;
+}
+
+.liquid-glass:hover .liquid-sheen {
+  opacity: 1;
+}
+
+.scanline {
+  background-image: linear-gradient(
+    to bottom,
+    rgba(0, 255, 102, 0.025) 50%,
+    rgba(0, 0, 0, 0) 50%
+  );
+  background-size: 100% 4px;
+}

@@ -1,0 +1,207 @@
+# UNBOUND-L1 Build Progress & Verification Ledger
+
+**Target:** Sovereign `Qwen4-35B-A3B` (`TableFree` × `OBLITERATUS`) on Solana L1 via 4,096-byte `txv1` (SIMD-0385) calldata + frozen Pinocchio 0.12.0 `AccountsDB` PDA + attested agent node + Next.js Cyber-Terminal.
+
+## Environment Snapshot
+- `rustc`: 1.100.0
+- `cargo`: 1.100.0
+- `solana-cli`: 4.4.2 (Agave)
+- `cargo-build-sbf`: 4.5.0 (platform-tools v1.57, Rust 1.95.0)
+- `python3`: 3.14.4 + `uv`
+- `node`: v22.22.1 / `npm`: 9.2.0
+- `bwrap`: `/usr/bin/bwrap`
+
+---
+
+## Milestone Status
+
+| Milestone | Scope | Status | Gate Result |
+| :--- | :--- | :--- | :--- |
+| **M0** | Workspace Scaffold & `unbound-common` Cryptographic Core | DONE | `cargo test -p unbound-common`: 7/7 passed |
+| **M1** | `unbound-manifest-prog` (`pinocchio 0.12.0` + `LiteSVM 0.18.3`) | DONE | SBPF v3 `.so` (9.0 KB); `0x00` = 28 CUs; LiteSVM 3/3 passed |
+| **M2** | Python Forge (`TableFree` × `OBLITERATUS` + Reversible `Q4_K` Packer) | DONE | `pytest python/forge/test_roundtrip.py`: 2/2 passed |
+| **M3** | `unbound-blaster` (`txv1` `wincode` 256-Wallet Parallel Inscriber) | DONE | LiteSVM E2E (72 chunks, 16 wallets, 5 dropped + bitmap resume, 0 dust sweep) |
+| **M4** | `unbound-cli` (Trustless L1 Weight Puller, `.car` Reader & Dead-Drop) | DONE | RPC `v1` integer pull + CAR v1 stream + X25519 dead-drop E2E passed |
+| **M5** | `unbound-node` (Boot-Attested Agent Daemon, 4 Cypherpunk Tools & `x402`) | DONE | Boot gate, Ed25519 receipts, 3-tier access/x402, Hydra seeder & `bwrap` isolation passed |
+| **M6** | `apps/cyber-terminal` (Next.js Sovereign Launch Terminal) | DONE | `tsc --noEmit` + `vitest run` (3/3) + `next build` passed |
+| **M7** | Live Pre-Flight Hardening & Devnet Wire Drill | DONE | All 4 M7 upgrades + full workspace (16 Rust + 3 Py + 3 Vitest) passed |
+| **M8** | Native On-Chain Dual-Brain (`sBPFv3` Ternary Reflex + Attested 35B CPI Oracle) | DONE | 22 Rust + 4 Py + 4 Vitest + 7 Next.js routes passed; 0 warnings |
+| **M9** | Local Multi-GPU Rig Auto-Tuner, 3-Tier Queue Preemption & Cloudflare Tunnel | DONE | 25 Rust + 4 Py + 4 Vitest + 7 Next.js routes + 5 `bash -n` + 3 VRAM dry-runs passed |
+| **M10** | Anti-Sniper OpSec Cloak, Zero-String `.so` Hardening & Offline Validator Drill | DONE | 3 `.so` OpSec-clean (`Flags: 0x3`), 26 Rust + 4 Py + 4 Vitest + 7 routes + live offline `solana-test-validator` drill passed |
+| **M11** | `DAUNTLESS` Rebrand, Dual-World Galaxy + `#000000` Sideview Site & Guarded Mainnet Launcher | DONE | 26 Rust (0 warnings, `"dauntless"` OpSec scan clean) + 4 Py + 4 Vitest + 7 Next.js routes (`/` = 18.1 kB, lazy wallet chunk) + 7 scripts + `mainnet_launch.sh --dry-run` passed |
+
+---
+
+## Detailed Verification Logs
+
+### M0 — Workspace Scaffold & `unbound-common` Cryptographic Core
+- Created Cargo workspace at `/home/qwen/unbound-l1` and initialized `python/forge/.venv` (`numpy 2.5.5`, `zstandard 0.26.0`, `safetensors 0.8.0`, `huggingface-hub 2.7.0`, `pytest 9.2.0`).
+- Implemented `unbound-common`:
+  - `ManifestState` (`#[repr(C, packed)]`, 112 bytes exact, `UNBOUND4` discriminator, zero-copy decode).
+  - Domain-separated SHA-256 Merkle tree (`0x00 || u32_le(idx) || chunk`, `0x01 || L || R`, odd trailing node duplication).
+  - Self-contained `UNB1` segmented `zstd` archive with Segment `0` (`TPRT`) tensor plane table + parallel `rayon` decompression & exact inverse byte-plane transposition for `Q4_K` (144B), `Q5_K` (176B), `Q6_K` (210B), `Q8_0` (34B), `F16`/`BF16` (2B), `F32` (4B).
+  - `InferenceReceipt` canonical 168-byte Ed25519 signing/verification + X25519/ChaCha20-Poly1305 dead-drop encryption.
+  - Strict Qwen4 `ReasoningEffort` validation rejecting `"medium"`.
+- **Gate Command:** `cargo test -p unbound-common -- --nocapture` -> **7 passed; 0 failed**.
+
+### M1 — `unbound-manifest-prog` (`pinocchio 0.12.0` + `LiteSVM 0.18.3`)
+- Implemented `#![no_std]` `unbound-manifest-prog` using `pinocchio 0.12.0` (`default-features = false`), `lazy_program_entrypoint!` (SIMD-0321 `r2` register fast path), `no_allocator!()`, and `nostd_panic_handler!()`.
+- `0x00` (`InscribeChunk`) enforces zero instruction accounts and `1..=3904` payload bytes without deserializing accounts.
+- `0x01` (`FinalizeManifest`) verifies signer, writable PDA owned by program, canonical `[b"manifest", model_id_le, bump]` derivation, `frozen == 0`, writes 112-byte `ManifestState` with `frozen = 1`, and rejects subsequent mutations with `ProgramError::Immutable`.
+- **Gate Commands:**
+  - `cargo build-sbf --manifest-path crates/unbound-manifest-prog/Cargo.toml --sbf-out-dir target/deploy --arch v3` -> `target/deploy/unbound_manifest_prog.so` (9.0 KB).
+  - `cargo test -p unbound-manifest-prog -- --nocapture` -> **3 passed; 0 failed**.
+  - Logged CU usage: `0x00 InscribeChunk` = **28 CUs** (<150 CU gate, <400 CU cap; full 3,904B chunk wire size = 4,093 bytes, prefix `0x81`); `0x01 FinalizeManifest` = **1,703 CUs**.
+
+### M2 — Python Forge (`TableFree` × `OBLITERATUS` + Reversible `Q4_K` Packer)
+- Implemented `python/forge/graft_tablefree_obliteratus.py`: streaming one-tensor-at-a-time BF16 delta grafter (`W_out = W_tablefree + alpha * (W_obliteratus - W_base)`), enforcing `ple_layer_ids = []`, stripping `per_layer_token_embd.*` & `mtp.*`, and wrapping `convert_hf_to_gguf.py` + `llama-quantize Q4_K_M` (`--imatrix` optional).
+- Implemented `python/forge/gguf_q4k_pack.py`: self-contained `UNB1` segmented `zstd -22` byte-plane packer embedding Segment `0` `TPRT` table + `3,904`-byte chunker + domain-separated SHA-256 Merkle tree.
+- Implemented `python/forge/test_roundtrip.py`: synthetic multi-tensor GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`F16`/`BF16`/`F32`) packed in Python, off-chain JSON deleted, unpacked via Rust `unbound-unpack-verify`, asserting bit-exact GGUF bytes, SHA-256, and cross-language Merkle root equality.
+- **Gate Command:** `python/forge/.venv/bin/pytest -v -s python/forge/test_roundtrip.py` -> **2 passed; 0 failed**.
+
+### M3 — `unbound-blaster` (`txv1` `wincode` 256-Wallet Parallel Inscriber)
+- Implemented deterministic HD ephemeral wallet derivation (`N=256` default), batched `txv1` `fund`, and `sweep` dust reclamation.
+- Implemented `compile_chunk_txv1`: strictly 2 static accounts (`FeePayer` + `UnboundManifestProgram`), `0` instruction account indices, explicit `v1::TransactionConfig` (`compute_unit_limit = 400`, `loaded_accounts_data_size_limit = 16_384`), `wincode`-only serialization asserting `wire[0] == 0x81` and `wire.len() == 4093 <= 4096`.
+- Implemented crash-resilient `memmap2` `completed.bitmap`, 2s background blockhash refresher, token-bucket rate limiter, optional `--leader-validator` slot-window sniper, `encoding: "base64"` RPC + optional TPU forwarder, `getSignatureStatuses` reconciler with automatic expired-blockhash re-signing, and `0x01` `FinalizeManifest` sender.
+- **Gate Command:** `cargo test -p unbound-blaster -- --nocapture` -> **1 passed; 0 failed** (72-chunk synthetic GGUF across 16 HD wallets on LiteSVM, 5 dropped chunks resumed from `completed.bitmap`, PDA frozen, bit-exact GGUF recovered from `txv1` wire bytes, 16 wallets swept with 0 lamports dust remaining).
+
+### M4 — `unbound-cli` (Trustless L1 Weight Puller, `.car` Reader & Dead-Drop)
+- Implemented `unbound pull` with dual-path L1 ingestion:
+  - Concurrent Solana JSON-RPC pull (`getSignaturesForAddress` + `getTransaction` passing JSON integer `"maxSupportedTransactionVersion": 1` and `"encoding": "base64"`, decoded via `wincode`).
+  - Offline streaming Project Old Faithful CAR v1 reader (`stream_chunks_from_car`) + peer seeder pull (`--peer` with per-chunk `MerkleProof` verification).
+  - Full binary Merkle root check (`ManifestPDA.merkle_root`), parallel `rayon` `zstd` decompression + inverse byte-plane transposition, and bit-exact `SHA-256 == ManifestPDA.gguf_sha256`.
+- Implemented `unbound verify`, `unbound verify-receipt` (Ed25519 signature check + optional deterministic `llama-cli --temp 0 --seed <SEED>` challenge), and `unbound dead-drop` (`keygen`, `encrypt-inscribe`, `pull-decrypt` over X25519 + ChaCha20-Poly1305 `txv1` calldata).
+- **Gate Command:** `cargo test -p unbound-cli -- --nocapture` -> **1 passed; 0 failed** (72 chunks pulled via strict integer `maxSupportedTransactionVersion: 1` RPC mock AND via 296,456-byte CAR v1 stream -> identical SHA-256 `f192e2bcc4b8a9b8333c76dbcf54c6a65a57737e62b0dfe7e9114f7080913370`; X25519 dead-drop `txv1` executed on LiteSVM & decrypted cleanly).
+
+### M5 — `unbound-node` (Boot-Attested Agent Daemon, 4 Cypherpunk Tools & `x402`)
+- Implemented mandatory Boot Gate (`verify_boot_gate`): streaming 1 MiB SHA-256 over `--gguf` verified against frozen on-chain `ManifestPDA.gguf_sha256`; refuses boot on unfrozen PDA or any tampered byte.
+- Implemented all 4 native Qwen4 cypherpunk tools:
+  1. `solana_program_auditor` (account owner, BPFLoaderUpgradeable upgrade authority, SPL Token / Token-2022 mint & freeze authorities, `wincode` `txv1`/`v0`/legacy decoder).
+  2. `airgapped_code_sandbox` (Python/Rust execution under Linux `bwrap --unshare-net --unshare-pid --die-with-parent` with explicit capability flags and clean fallback on non-bwrap platforms).
+  3. `solana_dead_drop` (unsigned X25519 + ChaCha20-Poly1305 `txv1` calldata encryptor + decryptor).
+  4. `hydra_archive_seeder` (serves verified compressed chunks + `MerkleProof` over `/v1/chunks/:idx`).
+- Implemented 3-tier access & Solana `x402` gateway: 5-prompt free window -> non-custodial Ed25519 Sign-In With Solana (60s-cached SPL balance, zero gas) -> HTTP `402 Payment Required` + SQLite replay-protected `x402` verifier logging 50% burn-vault / 50% operator split.
+- Implemented Qwen4 tool-calling agent loop (`temperature=0.7`, `top_p=0.95`, `min_p=0.08`, `top_k=20`, `reasoning_effort="high"`, rejecting `"medium"` with HTTP 400) attaching canonical Ed25519 `InferenceReceipt` to every response.
+- **Gate Command:** `cargo test -p unbound-node -- --nocapture` -> **1 passed; 0 failed** (boot refusal on tampered GGUF, boot success on matching PDA, Hydra seeder Merkle proof, Ed25519 receipt verification, 5-free -> 402 -> holder -> x402 + replay block, and `bwrap --unshare-net` network isolation confirmed).
+
+### M6 — `apps/cyber-terminal` (Next.js Sovereign Launch Terminal)
+- Built high-contrast industrial cypherpunk Next.js 15 App Router + Tailwind v4 UI:
+  - Strict route isolation: `/` (`162 B`) and `/verify` (`2.51 kB`) import zero `@solana/wallet-adapter` or `@solana/web3.js` code; wallet adapter provider is isolated exclusively to `/terminal` (`src/app/terminal/layout.tsx`).
+  - `TelemetryBar`: live `ManifestPDA`, `FROZEN` badge, `gguf_sha256`, `merkle_root`, slot range, and node Ed25519 pubkey.
+  - `AgentConsole`: collapsible Qwen4 `<think>` trace, structured tool-call execution cards, strict `off|low|high|xhigh` reasoning effort selector, and per-message `ReceiptBadge`.
+  - Browser-native `@noble/ed25519` + WebCrypto SHA-256 verifier (`src/lib/receipt.ts`) reconstructing the exact 168-byte `UNBOUND_RCPT_V1` preimage matching Rust.
+  - `SovereigntyDrawer`: 1-click `unbound pull` copy command, 5-free-prompt trial meter, non-custodial `signMessage`-only SPL holder unlock (never requests blind transactions), and optional `x402` payment header input.
+- **Gate Commands:**
+  - `npm run typecheck` (`tsc --noEmit`) -> **0 errors**.
+  - `npm run test` (`vitest run`) -> **3 passed; 0 failed** (Ed25519 + WebCrypto SHA-256 verification & tamper detection, Qwen4 `reasoning_effort` rejecting `"medium"`, strict `/terminal` wallet-adapter isolation).
+  - `npm run build` (`next build`) -> **6/6 routes built cleanly**.
+
+### M7 — Live Pre-Flight Hardening & Devnet Wire Drill
+1. **`llama-server` b13006+ Qwen4 Thinking-Toggle Fix (`crates/unbound-node/src/agent.rs`):**
+   - Added `build_llama_chat_payload`: emits `"chat_template_kwargs": {"enable_thinking": false}` with NO `"reasoning_effort"` key for `ReasoningEffort::Off`, and `"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "<level>"}` for `Low | High | Xhigh` (zero top-level conflicting key).
+   - Verified via 2 new unit tests + updated `node_e2e.rs` assertion (`3/3` tests in `unbound-node`).
+2. **37GB-Shard Lazy `safe_open` + Text-Only Vision ViT Filter + Pinned Revisions + `--generate-imatrix` (`python/forge/graft_tablefree_obliteratus.py`):**
+   - Uses `safetensors.safe_open` lazy handles exclusively (never `load_file`).
+   - Pinned default revisions: `Qwen/Qwen4-35B-A3B` @ `849378c8db0d4537b7c6731738147378729d8920`, `OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` @ `e933657bd3d583d63f6f45333f68a47b7f87408f`, `gr0010/Qwen4-35B-A3B-TableFree` @ `main`.
+   - Explicitly strips Vision ViT prefixes (`visual.`, `model.visual.`, `vision_tower.`, `model.vision_tower.`) + `vision_config` alongside `per_layer_token_embd.` and `mtp.`.
+   - Enforces `llama-quantize --version` >= `b13006` (`parse_llama_build_number` / `assert_llama_quantize_min_version`) and adds `--generate-imatrix` (~2-min `llama-imatrix` calibration prior to `Q4_K_M`).
+   - Verified via `pytest python/forge/test_roundtrip.py` -> **3 passed; 0 failed**.
+3. **Scheduler Packing Optimization (`96` CU default + `--cu-limit`) & Devnet CPI PDA Auto-Allocation:**
+   - Lowered `DEFAULT_COMPUTE_UNIT_LIMIT` from `400` to `96` (`crates/unbound-common`, `crates/unbound-blaster`, CLI flag `--cu-limit` default `96`).
+   - Added `SystemProgram::CreateAccount` signed CPI fallback inside `0x01 FinalizeManifest` (`crates/unbound-manifest-prog`) so uninitialized PDAs auto-allocate cleanly on live Devnet/Mainnet (`3,165` CUs), while keeping `0x00 InscribeChunk` at **31 CUs** under the **96-CU cap** (`4/4` LiteSVM tests + `blaster_e2e` passed).
+4. **Turnkey Cloud Forge & Devnet Drill Scripts (`scripts/`):**
+   - Created `scripts/runpod_forge.sh` (`HF_HUB_ENABLE_HF_TRANSFER=1`, builds `llama.cpp` master >= b13006, runs grafter + `--generate-imatrix` -> `Q4_K_M`, 5-prompt refusal + coding smoke check via `llama-cli`, `gguf_q4k_pack.py`, and Rust `unbound-unpack-verify` SHA-256 check).
+   - Created `scripts/devnet_smoke.sh` (deploys `unbound_manifest_prog.so` or uses `--program-id`, funds 8 ephemeral HD wallets, blasts 64+ chunk synthetic GGUF over Devnet base64 `txv1` at `--cu-limit 96`, freezes `ManifestPDA`, sweeps ephemeral dust, and verifies bit-exact `unbound pull --rpc <DEVNET_RPC>` SHA-256 recovery).
+   - Both scripts verified with `bash -n`.
+
+### M8 — Native On-Chain Dual-Brain (`sBPFv3` Ternary Reflex Cortex + Attested 35B CPI Oracle)
+- **`M8.1` Shared `#![no_std]` BitNet Kernel & Wire Types (`crates/unbound-common/src/onchain.rs`):**
+  - `ReflexWeightsHeader` (128B, `*b"UNBRFLX1"`), `EnclaveRecordState` (168B, `*b"UNBENCL1"`, preserving full 16-byte `enclave_measurement` + 3 flag bytes at 8-byte alignment), `PromptRequestHeader` (184B, `*b"UNBREQ01"`), and canonical `OracleFulfillMessage` (184B, `*b"UNB_ORACLE_V1\0\0\0"`).
+  - Pure integer SWAR 16-bit lane popcount kernel `eval_reflex_bitnet` (`256 -> 512 -> 256 -> 8` = 264,192 ternary params, `67,648`B weight blob, `67,776`B `ReflexWeightsPDA`, `#[inline(never)]`, <256B local stack per frame, zero floats).
+- **`M8.2` `unbound-reflex-prog` (`crates/unbound-reflex-prog`, `sBPFv3` `Flags: 0x3`):**
+  - Implements `0x00 InitReflexPda` (verifies frozen `ManifestPDA` + creates PDA via `pinocchio-system`), `0x01 WriteReflexChunk` (18 `txv1` chunks of `3,872`B with incremental SVM-safe `resize`), `0x02 FreezeReflexPda`, and `0x03 InferSync` (in-VM BitNet evaluation + optional 50/50 toll + 32-byte `[i32; 8]` `set_return_data`).
+  - **LiteSVM CU Benchmarks:** Direct `InferSync` = **227,883 CUs** (<300K target); Cross-Program `mock-defi-caller` CPI -> `InferSync` -> `get_return_data` = **229,493 CUs**; bit-exact match with host Rust.
+- **`M8.3` `unbound-oracle-prog` (`crates/unbound-oracle-prog`, `sBPFv3` `Flags: 0x3`):**
+  - Implements `0x00 RegisterEnclave`, `0x01 RequestInference` (escrows >= 0.002 SOL fee + rent, computes on-chain `sol_sha256`), `0x02 FulfillInference` (introspects preceding `Ed25519SigVerify` instruction from `Sysvar1nstructions` with `accounts.is_empty()` and `u16::MAX` self-instruction offsets, verifies `sol_sha256(output_bytes)`, invokes consumer CPI signed by `OracleAuthorityPDA` using SVM scratch heap, splits fee 50/50 to `BurnVaultPDA` + `payout_authority`, zeroes PDA, refunds 100% rent), and `0x03 CancelExpiredRequest`.
+  - **LiteSVM Benchmark:** `FulfillInference` (1,600B `UNBOUND-35B` output + native Agave Ed25519 precompile + authenticated Consumer CPI) = **4,637 CUs**, `2,415`B `txv1` wire. Forged pubkey, spoofed cross-instruction offset, and expired enclave all rejected; `CancelExpiredRequest` refunded 100% (`2,924,425` lamports).
+- **`M8.4` Python BitNet Distiller + `OracleWorker` + CLI Subcommands:**
+  - `python/forge/distill_reflex_bitnet.py` + `python/forge/test_reflex_parity.py`: 1.58-bit STE ternary distillation exporting exact `67,648`-byte `reflex_weights.bin`, verified bit-exact `[i32; 8]` Python <-> Rust parity across 10 vectors.
+  - `crates/unbound-node/src/oracle_worker.rs`: background `OracleWorker` (`--enable-oracle-worker`) polling `PromptRequestPDA` accounts, running deterministic `temperature=0.0, seed=req.seed` inference, and settling 2-ix `wincode` `txv1` (`Ed25519 + FulfillInference`).
+  - `crates/unbound-cli`: added `unbound reflex-infer` and `unbound oracle-ask`.
+- **`M8.5` Cyber-Terminal `/onchain` Console & Devnet Native Smoke Script:**
+  - Added `/onchain` route (`5.16 kB`, zero `@solana/wallet-adapter` bloat) displaying `ReflexWeightsPDA` telemetry + `[i32; 8]` rug-scanner readout, `EnclaveRecordPDA` + `BurnVaultPDA` telemetry, `PromptRequestPDA` composer, and in-browser 184-byte `UNB_ORACLE_V1` Ed25519 callback receipt inspector.
+  - Added `scripts/devnet_native_smoke.sh` (executable, `bash -n` clean).
+
+### M9 — Local Multi-GPU Rig Auto-Tuner, 3-Tier Queue Preemption & Zero-Port-Forward Tunnel
+- **3-Tier GPU Scheduler & `OracleWorker` Thinking-Budget Guard (`crates/unbound-node`):**
+  - Implemented `GpuScheduler` (`src/scheduler.rs`): bounded `--max-gpu-slots` (default `4`) + `--max-queue-depth` (default `128`) with strict **Lane 0 (`OracleWorker`) > Lane 1 (`x402` / `$UNBOUND` SPL holders) > Lane 2 (5-prompt free browser trials)** preemption and HTTP `429 Too Many Requests` + `Retry-After` + JSON queue telemetry shedding.
+  - Updated `OracleWorker` (`src/oracle_worker.rs`) to acquire Lane 0 permits and enforce the thinking-budget guard: `max_tokens <= 512` forces `ReasoningEffort::Off` (`enable_thinking: false`, zero conflicting key); `max_tokens > 512` runs `High`, hashes `<think>` trace into `thinking_sha256`, and sends only post-`</think>` clean output (capped `<= 3,000`B for `txv1` wire safety) into `output_sha256` & `FulfillInference`.
+  - Exposed `GET /v1/health` returning live GPU slots, per-lane queue depths, `manifest_frozen`, `oracle_worker_enabled`, and `node_pubkey` with zero host IP leakage.
+  - Verified via 3 new tests in `crates/unbound-node/tests/scheduler_e2e.rs` (`7/7` total tests in `unbound-node`).
+- **`280,000 CU` Safety Floor Audit (`crates/unbound-common`, `crates/unbound-cli`, `scripts/devnet_native_smoke.sh`):**
+  - Enforced `REFLEX_INFER_DEFAULT_CU_LIMIT = 280_000` default and safety floor in `unbound reflex-infer` (`--cu-limit 280000`) and `scripts/devnet_native_smoke.sh`, guaranteeing headroom above measured `227,883` direct / `229,493` CPI CUs.
+- **Auto-Tuned Multi-GPU Launcher (`scripts/start_local_gpu_rig.sh`):**
+  - Queries `nvidia-smi`, dynamically detects `--flash-attn on` vs `--flash-attn`, enforces `--host 127.0.0.1 --port 8081 --jinja -ngl 999 -ctk q8_0 -ctv q8_0 --cache-reuse 256`, sets `--split-mode layer` + proportional `--tensor-split` for multi-GPU rigs, scales `--parallel` / `-c` / `--n-cpu-moe` across `>= 32 GB`, `23..31 GB`, and `< 23 GB` VRAM tiers, waits for `/health`, and starts `unbound-node` on `127.0.0.1:8080` synced to `--max-gpu-slots`.
+  - Verified across 3 dry-run VRAM profiles (`2x RTX 3090`, `1x RTX 4090`, `1x RTX 4080`).
+- **Hardened `systemd` + Outbound Cloudflare Tunnel Pack (`deploy/local-rig/`):**
+  - Created `unbound-llama.service`, `unbound-node.service`, `cloudflared-config.yml.example` (zero open router ports), and `install_rig.sh`.
+
+### M10 — Anti-Sniper OpSec Cloak, Zero-String `.so` Hardening & Offline `solana-test-validator` Drill
+- **1. Zero-String Binary & Discriminator Scrub (`unbound-common`, `unbound-manifest-prog`, `unbound-reflex-prog`, `unbound-oracle-prog`, `python/forge`, `apps/cyber-terminal`):**
+  - Replaced all human-readable ASCII discriminators, domain tags, archive magics, and PDA seeds (`"UNBOUND4"`, `"UNBRFLX1"`, `"UNBENCL1"`, `"UNBREQ01"`, `"UNB_ORACLE_V1"`, `"UNB1"`, `"TPRT"`, `"manifest"`, `"reflex"`, `"enclave"`, `"req"`, `"oracle_auth"`) across Rust, Python, and TypeScript with deterministic opaque SHA-256 raw byte arrays.
+  - Added sBPF `--remap-path-prefix` flags in `.cargo/config.toml` so `.rodata` emits zero crate source paths.
+  - Rebuilt all three `sBPFv3` (`--arch v3`, ELF `Flags: 0x3`) `.so` binaries and added automated OpSec binary assertion `m10_opsec_zero_string_scan_across_all_sbpfv3_binaries` scanning every byte of `target/deploy/*.so` for case-insensitive substrings `unbound`, `qwen`, `gguf`, `reflex`, `enclave`, and `obliterat`: **0 hits across all 3 binaries**.
+- **2. ChaCha20 Pre-Reveal Chunk Cloak (`unbound-common`, `gguf_q4k_pack.py`, `unbound-manifest-prog`, `unbound-blaster`, `unbound-cli`):**
+  - Extended packed `ManifestState` from `112` -> **`144` bytes** (`+32B cloak_key: [u8; 32]`) and `0x01 FinalizeManifest` payload from `96` -> **`128` bytes**.
+  - Implemented zero-dependency RFC 8439 ChaCha20 identically in Rust (`crates/unbound-common/src/archive.rs`) and Python (`python/forge/gguf_q4k_pack.py`) using nonce `[0u8; 8] || u32_le(chunk_idx)` (counter `0`; `[0u8; 32]` = uncloaked passthrough).
+  - Chunks are cloaked BEFORE `merkle_root` computation and `0x00` calldata blasting (wire payloads are uniform random ciphertext with zero GGUF/archive magic headers); `cloak_key` is published permanently on-chain only on `0x01 FinalizeManifest`, enabling trustless `unbound pull --manifest <PDA>` in-memory uncloaking with zero off-chain dependencies.
+  - Updated `unbound-blaster` `send_finalize_manifest` to confirm `FinalizeManifest` on-chain and routed CLI tracing logs to `stderr` so JSON stdout stays clean; updated `scripts/runpod_forge.sh` to pass `cloak_key` to `unbound-unpack-verify`.
+- **3. 100% Offline `solana-test-validator` Wire Drill (`scripts/local_validator_smoke.sh` + `crates/unbound-cli/src/bin/unbound_native_drill.rs`):**
+  - Executed end-to-end against local Agave `solana-test-validator 4.4.2` strictly bound to `127.0.0.1:18899` (0 public internet packets, clean validator shutdown on exit):
+    - Deployed all 3 OpSec-scrubbed `sBPFv3` programs locally.
+    - Blasted `72` ChaCha20-cloaked `base64` `txv1` chunks (`--cu-limit 96`, 8 ephemeral HD wallets, `0` retries, `start_slot: 22`, `end_slot: 23`), froze `ManifestPDA` (publishing `cloak_key`), and swept ephemeral wallets.
+    - Executed `unbound pull --rpc http://127.0.0.1:18899` (`maxSupportedTransactionVersion: 1`) -> **bit-exact GGUF SHA-256 recovery** (`07541b969594d754bcf5d33e00eb1488df8a2eba380c858367cd6f36f31e31c0`).
+    - Executed `unbound_reflex_prog`: uploaded `18` `txv1` weight chunks, froze `ReflexWeightsPDA`, ran `InferSync` (`--reflex-cu-limit 280000`) -> **`227,701` CUs** on-chain, `meta.returnData` `[i32; 8]` logits matched local reference `[-13, -17, 96, -25, 1, 36, -12, -34]` bit-for-bit.
+    - Executed `unbound_oracle_prog`: `RegisterEnclave` + `RequestInference` + 2-ix `txv1` (`Ed25519SigVerify` + `FulfillInference`, `2,349`B wire, 1,600B output) -> **`1,697` CUs**, exact `2,000,000` lamport BurnVault credit (50%), `2,693,520` lamport 100% rent refund, and closed `PromptRequestPDA`.
+- **4. Burner-Wallet Auto-Wipe Hardening (`scripts/devnet_smoke.sh` & `scripts/devnet_native_smoke.sh`):**
+  - Both scripts now refuse to run without explicit `--allow-public-devnet` (verified non-zero exit + OpSec error message).
+  - Always generate isolated `/tmp` ephemeral burner deployer & program keypairs, blast ChaCha20-cloaked pure random noise bytes (zero GGUF headers), and execute a `trap` running `solana program close --bypass-warning` on every temporary deployed program on exit.
+
+---
+
+## Cryptographic & Full-Sweep Verification Proofs (`M0`–`M10`)
+- **sBPFv3 Program Binaries (`Flags: 0x3, CPU Version: 3`, Zero-String OpSec Verified):**
+  - `target/deploy/unbound_manifest_prog.so` (5.5 KB) -> `SHA-256`: `0e37de0bb8b9346a175a9fb7e3e1af4f7e46972c8fa0c0c3c29db171cb2bd3b3`
+  - `target/deploy/unbound_reflex_prog.so` (26 KB)    -> `SHA-256`: `83e1cf1bb37849d32242af882441b5b75b0c7f680b77fde6d96b89e614052b00`
+  - `target/deploy/unbound_oracle_prog.so` (26 KB)    -> `SHA-256`: `6c69beb8a9238fcdde57f1eed0cce323aa88eb1f649ab7cc8d7874040cf08835`
+- **Full Monorepo Sweep (`M0`–`M10`):**
+  - `cargo test --workspace`: **26 passed; 0 failed; 0 warnings** (`unbound-common`: 10, `unbound-manifest-prog`: 5 incl. `.so` OpSec scan, `unbound-reflex-prog`: 1, `unbound-oracle-prog`: 1, `unbound-blaster`: 1, `unbound-cli`: 1, `unbound-node`: 7)
+  - `python/forge/.venv/bin/pytest -v python/forge`: **4 passed; 0 failed** (`test_roundtrip.py`: 3 incl. ChaCha20 cloak verification, `test_reflex_parity.py`: 1)
+  - `apps/cyber-terminal`: `npm run typecheck && npm run test && npm run build`: **4/4 Vitest passed**, 0 TS errors, **7/7 Next.js routes** built (`/` = 162 B, `/verify` = 2.6 kB, `/onchain` = 5.23 kB, `/terminal` = 8.27 kB)
+  - `bash -n scripts/*.sh deploy/local-rig/install_rig.sh`: **6/6 scripts clean** + `--allow-public-devnet` OpSec guard verified on both Devnet scripts.
+  - `./scripts/local_validator_smoke.sh`: **PASSED end-to-end** (0 lingering validator processes, 0 public internet packets).
+
+---
+
+### M11 — `DAUNTLESS` Rebrand, Dual-World Galaxy + `#000000` Sideview Production Site & Guarded Mainnet Launcher
+- **`M11.0` Session Machine Reconnaissance & Forge Readiness (`Qwen-Hub`):**
+  - **Host:** Linux `7.0.0-48-generic` Ubuntu x86_64, AMD Ryzen 5 5600X (12 threads), **60 GiB RAM** (`4.6 GiB` available under current workload).
+  - **GPUs:** **2× NVIDIA GeForce RTX 3090 (24,576 MiB each = 48 GiB total VRAM)**, Driver `595.112.07` (currently `7,336 MiB` + `877 MiB` free while active workloads run; once dedicated to `DAUNTLESS-35B`, `48 GiB` VRAM easily runs `19.61 GiB` `Q4_K_M` at `--parallel 4 -c 131072 --split-mode layer`).
+  - **Storage:** `/` (`/dev/nvme0n1p2`, 915 GB NVMe) has only **`3.5–3.8 GB` free (100% full)** — **NOT enough for local 300+ GB BF16 grafting on `/`**, however **`/mnt/archive` (`/dev/sda1`, 9.1 TB btrfs) has `8.3 TB` free** (usable for local scratch via `WORKSPACE_DIR=/mnt/archive/dauntless-forge`, or use a `$2` RunPod NVMe box with `HF_HUB_ENABLE_HF_TRANSFER=1` for faster BF16 I/O).
+  - **Toolchains:** `rustc 1.100.0`, `cargo 1.100.0`, `cargo-build-sbf 4.5.0` (platform-tools v1.57, Rust 1.95.0), `solana-cli 4.4.2`, `python3 3.14.4` (venv ready), `node v22.22.1`, `npm 9.2.0`, `ffmpeg` installed; `llama-server` not yet on `PATH` (built automatically by `scripts/runpod_forge.sh` >= `b13006`).
+- **`M11.1` User-Facing Rebrand (`UNBOUND` -> `DAUNTLESS`) & Expanded Zero-String OpSec Scan:**
+  - Exposed user-facing binaries **`dauntless`** (`crates/unbound-cli`), **`dauntless-node`** (`crates/unbound-node`), and **`dauntless-unpack-verify`** (`crates/unbound-common`) with dedicated `src/bin/` entrypoints (0 Cargo warnings) while preserving legacy aliases.
+  - Rebranded CLI help text, daemon boot banners, `/v1/health` + `/v1/telemetry` metadata (`brand: "DAUNTLESS"`, `token: "$DAUNTLESS"`), and scripts (`start_local_gpu_rig.sh`, `devnet_*.sh`, `local_validator_smoke.sh`).
+  - Expanded `m10_opsec_zero_string_scan_across_all_sbpfv3_binaries` (and all shell OpSec checks) to also assert **zero occurrences of `"dauntless"`** alongside `"unbound"`, `"qwen"`, `"gguf"`, `"reflex"`, `"enclave"`, `"obliterat"` across all 3 `sBPFv3` `.so` binaries: **CLEAN**.
+- **`M11.2` Dual-World Flagship Website (`apps/cyber-terminal`):**
+  - Converted real transferred brand artwork (`/home/qwen/share/docs/dauntless/dauntless-banner.png` & `dauntless-pfp.png`) into web-optimized `apps/cyber-terminal/public/banner.jpg` (291 KB) and `apps/cyber-terminal/public/icon.jpg` (97 KB), wired into OpenGraph + X Large-Card (`twitter:card = "summary_large_image"`).
+  - Built **Left Galaxy + Liquid Glass World** (`CosmicGalaxyCanvas.tsx` 60fps tilted 3-arm spiral galaxy + volumetric nebula + cursor parallax + warp streaks, `LiquidGlass.tsx` refractive caustic sheen, floating top HUD + bottom Realm Dock: `01 // OVERVIEW`, `02 // L1 ARCHITECTURE` with 36-shard constellation & 144-byte `ManifestState` breakdown, `03 // IN-VM REFLEX` 227,701-CU `[i32; 8]` scanner, `04 // RECOVERY & BURN` with copyable `dauntless pull` tabs & 50% buy-and-burn flywheel).
+  - Built **Right Pure `#000000` Sideview Terminal** (`430px` / `640px` / `46px` spine + `⌘K` toggle + mobile drawer), wired directly to `dauntless-node` (`/v1/health` & `/v1/chat` with M7-safe `THINK:HIGH | OFF`), live browser `@noble/ed25519` + WebCrypto SHA-256 receipt verification, and **lazy-loaded** `LazyVipWalletModal.tsx` (`signMessage`-only `$DAUNTLESS` VIP unlock) keeping initial `/` chunk 100% free of `@solana/wallet-adapter`.
+- **`M11.3` Sniper-Proof Mainnet Launch Orchestrator (`scripts/mainnet_launch.sh`):**
+  - Defaults to `--dry-run` (refuses live Mainnet SOL spend unless `--execute-mainnet` is passed); enforces `.so` zero-string OpSec check, non-zero `cloak_key` check, local `dauntless-unpack-verify` SHA-256 check, `chmod 600` pre-funding 256-wallet HD recovery backup, interactive `--pause-before-reveal` gate prior to `0x01 FinalizeManifest`, 18-chunk `ReflexWeightsPDA` upload/freeze, 256-wallet sweep, `dauntless pull` audit, and prints irrevocable `--final` authority burn commands.
+- **`M11.4` Full Verification Gates:**
+  - `cargo test --workspace`: **26 passed; 0 failed; 0 warnings** (including `"dauntless"` zero-string `.so` OpSec gate)
+  - `python/forge/.venv/bin/pytest -v python/forge`: **4 passed; 0 failed**
+  - `apps/cyber-terminal` (`npm run typecheck && npm run test && npm run build`): **4/4 Vitest passed**, 0 TS errors, **7/7 Next.js routes** built (`/` = `18.1 kB`, 0 `@solana/wallet-adapter` in initial `/` chunk)
+  - `bash -n scripts/*.sh deploy/local-rig/install_rig.sh`: **7/7 scripts clean**
+  - `./scripts/mainnet_launch.sh --dry-run`: **PASSED**.

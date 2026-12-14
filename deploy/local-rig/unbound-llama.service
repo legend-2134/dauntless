@@ -1,0 +1,22 @@
+[Unit]
+Description=UNBOUND-L1 Local Multi-GPU llama-server (UNBOUND-35B Q4_K_M)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unbound
+Group=unbound
+EnvironmentFile=/etc/unbound-l1/rig.env
+ExecStart=/usr/local/lib/unbound-l1/scripts/start_local_gpu_rig.sh --llama-only
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
