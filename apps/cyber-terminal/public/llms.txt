@@ -51,6 +51,19 @@ All programs are deployed on Solana Mainnet as sBPFv3 (`Flags: 0x3`) binaries:
 - Canonical BurnVault (native Solana incinerator): `1nc1nerator11111111111111111111111111111111`
 - Isolated Inference Node Ed25519 Attestation Pubkey: `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d`
 
+## 1b. Canonical Solana Mainnet Addresses (ARK #0002 - Uncensored Image Model)
+
+- Model: `RealVisXL V5.0 Lightning` (Uncensored photorealistic SDXL Lightning, single-file Q4_K GGUF with FP16 VAE, 6-step `euler`/`sgm_uniform`, live on `POST https://api.dauntless.rip/v1/images`)
+- Frozen `ManifestPDA` (`model_id = 2`): `pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk`
+- `FinalizeManifest` Freeze Tx: `Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS`
+- Inscribed Chunks (`txv1`, 3,904B payload): `641,121` chunks (`0` missing), slots `481440115..481492349`
+- Packed `UNB1` Archive Size (`zstd -22`): `2,502,932,671` bytes (`2.50 GB`)
+- Canonical GGUF Size & SHA-256: `2,798,492,912` bytes (`2.80 GB`), `36e544130374b4144f4abaabb678a8bed7436d76605e2c350c8c0c320862951e`
+- Merkle Root (cloaked chunks): `0ce7b6a2dc15d2500860b49389de3758ebceaed27f853277f9e8343bf5584774`
+- ChaCha20 `cloak_key` (revealed on-chain): `5516bbf3fa8c30afe0b869d0a6ecbe204981ca93d51f0e070d5c01083ba3f9df`
+- Solscan Frozen ManifestPDA: https://solscan.io/account/pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk
+- Solscan FinalizeManifest Tx: https://solscan.io/tx/Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS
+
 ### Security Invariants Enforced On-Chain (Slots 481468388..481468566)
 1. `OracleProg`: `RegisterEnclave` and `RevokeEnclave` require `CANONICAL_PROTOCOL_AUTHORITY`; `RequestInference` binds every `PromptRequestPDA` (216B header) to a validated active `target_enclave_pda`; `FulfillInference` rejects any other enclave.
 2. `OracleProg` & `ReflexProg`: 50/50 fee/toll splits enforce canonical `1nc1nerator11111111111111111111111111111111` and `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` with writability, signer, distinctness, and checked arithmetic.
@@ -148,9 +161,11 @@ Expected verified fields:
 - `"boot_attested": true`
 - `"manifest_frozen": true`
 - `"manifest_pda": "56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66"`
+- `"image_boot_attested": true`
+- `"image_manifest_pda": "pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk"`
 - `"node_pubkey": "E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d"`
 
-Every `/v1/chat` completion returns a 168-byte canonical `UNBOUND_RCPT_V1` Ed25519 receipt signed by `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d` binding `(manifest_pda, prompt_sha256, thinking_sha256, output_sha256, timestamp)`. Verify any receipt offline at https://dauntless.rip/verify.
+Every `/v1/chat` and `/v1/images` completion returns a 168-byte canonical `UNBOUND_RCPT_V1` Ed25519 receipt signed by `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d` binding `(manifest_pda, prompt_sha256, thinking_sha256, output_sha256, timestamp)`. Verify any receipt offline at https://dauntless.rip/verify.
 
 ### Check 5: Full Trustless Weight Reconstruction From Archive RPC or `.car`
 To independently reconstruct the runnable 21.43 GB GGUF from Solana ledger history archives (with cryptographic verification against consensus state):

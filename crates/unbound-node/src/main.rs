@@ -17,7 +17,7 @@ use unbound_node::agent::AgentRuntime;
 use unbound_node::boot::verify_boot_gate;
 use unbound_node::oracle_worker::{OracleWorker, OracleWorkerConfig};
 use unbound_node::scheduler::GpuScheduler;
-use unbound_node::server::{build_router_with_cors, NodeState, DEFAULT_CORS_ORIGINS};
+use unbound_node::server::{build_router_with_cors, ImageRuntime, NodeState, DEFAULT_CORS_ORIGINS};
 use unbound_node::tools::{HydraArchiveSeeder, SandboxCapabilities};
 
 #[derive(Parser)]
@@ -74,6 +74,14 @@ struct Args {
     oracle_payer_keypair: Option<PathBuf>,
     #[arg(long, default_value_t = 1500)]
     oracle_poll_ms: u64,
+    #[arg(long, help = "Optional path to boot-attested ARK #0002 image GGUF (RealVisXL V5.0 Lightning)")]
+    image_gguf: Option<PathBuf>,
+    #[arg(long, help = "Frozen Solana Mainnet ManifestPDA for --image-gguf")]
+    image_manifest_pda: Option<String>,
+    #[arg(long, default_value = "http://127.0.0.1:8082", help = "Local stable-diffusion.cpp sd-server URL")]
+    sd_server: String,
+    #[arg(long, default_value = "ARK #0002 // RealVisXL V5.0 Lightning")]
+    image_model_name: String,
 }
 
 #[tokio::main]
@@ -89,6 +97,29 @@ async fn main() -> Result<()> {
     let boot = verify_boot_gate(&args.gguf, &manifest_pda, &args.rpc)
         .await
         .expect("DAUNTLESS-L1 BOOT GATE FAILED — refusing to serve unverified weights");
+
+    // OPTIONAL BOOT-ATTESTED IMAGE ARK GATE (ARK #0002): verifies image GGUF SHA-256 against frozen ManifestPDA
+    let image = match (&args.image_gguf, &args.image_manifest_pda) {
+        (Some(img_gguf), Some(img_pda_str)) => {
+            let img_pda = Address::from_str(img_pda_str)?;
+            let img_boot = verify_boot_gate(img_gguf, &img_pda, &args.rpc)
+                .await
+                .expect("DAUNTLESS-L1 IMAGE ARK BOOT GATE FAILED — refusing to serve unverified image weights");
+            info!(
+                image_manifest_pda = %img_pda,
+                image_model = %args.image_model_name,
+                sd_server = %args.sd_server,
+                "ARK #0002 image boot gate verified against frozen Solana Mainnet ManifestPDA"
+            );
+            Some(Arc::new(ImageRuntime {
+                boot: img_boot,
+                sd_server_url: args.sd_server.trim_end_matches('/').to_string(),
+                model_name: args.image_model_name.clone(),
+                semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            }))
+        }
+        _ => None,
+    };
 
     let sk_bytes: [u8; 32] = if let Some(ref kp_path) = args.attestation_keypair {
         let kp = load_keypair_file(kp_path)?;
@@ -184,6 +215,7 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(NodeState {
         boot,
+        image,
         node_pubkey_b58: node_pubkey_b58.clone(),
         access,
         agent: Arc::clone(&agent),

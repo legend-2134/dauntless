@@ -209,7 +209,7 @@ impl AgentRuntime {
         }
     }
 
-    async fn fetch_current_slot(&self) -> Result<u64> {
+    pub async fn fetch_current_slot(&self) -> Result<u64> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,

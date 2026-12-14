@@ -283,6 +283,7 @@ async fn m5_boot_gate_receipts_3tier_access_and_sandbox_isolation() {
 
     let node_state = Arc::new(NodeState {
         boot,
+        image: None,
         node_pubkey_b58: node_pubkey_b58.clone(),
         access,
         agent: Arc::new(AgentRuntime {
@@ -733,6 +734,7 @@ async fn hard_dauntless_token_gate_zero_free_trial_and_siws_endpoint() {
     });
     let state = Arc::new(NodeState {
         boot,
+        image: None,
         node_pubkey_b58: node_pk,
         access,
         agent,
@@ -914,6 +916,7 @@ async fn hardened_sandbox_blocks_host_files_env_rustc_and_enforces_cors_body_cap
     .unwrap();
     let state = Arc::new(NodeState {
         boot,
+        image: None,
         node_pubkey_b58: node_pk,
         access,
         agent: Arc::new(AgentRuntime {

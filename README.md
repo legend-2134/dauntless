@@ -53,6 +53,20 @@ DAUNTLESS deliberately separates **permanent consensus account state** from **bu
 | **Merkle Root (cloaked chunks)** | `22bace2389578ff96291d87964c37bc1795bbfe6d29401d77c6a36174cd684b8` |
 | **Node Attestation Pubkey (Ed25519)** | `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d` |
 
+## Live Solana Mainnet Deployment (`ARK #0002`)
+
+`ARK #0002` (`RealVisXL V5.0 Lightning`, uncensored photorealistic SDXL Lightning, single self-contained `Q4_K` GGUF with FP16 VAE, 6-step `euler`/`sgm_uniform`, live on `POST /v1/images` at `~3.6s` per 1024x1024):
+
+| Resource | Address / Value |
+| --- | --- |
+| **Frozen `ManifestPDA` (`model_id = 2`)** | [`pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk`](https://solscan.io/account/pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk) |
+| **`0x01 FinalizeManifest` Freeze Tx** | [`Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS`](https://solscan.io/tx/Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS) |
+| **Inscribed Chunks (`txv1`, 3,904B payload)** | `641,121` chunks (`0` missing), slots `481440115..481492349` |
+| **Packed `UNB1` Archive Size (`zstd -22`)** | `2,502,932,671` bytes (`2.50 GB`) |
+| **Canonical GGUF Size & SHA-256** | `2,798,492,912` bytes (`2.80 GB`), `36e544130374b4144f4abaabb678a8bed7436d76605e2c350c8c0c320862951e` |
+| **Merkle Root (cloaked chunks)** | `0ce7b6a2dc15d2500860b49389de3758ebceaed27f853277f9e8343bf5584774` |
+| **ChaCha20 `cloak_key` (revealed on-chain)** | `5516bbf3fa8c30afe0b869d0a6ecbe204981ca93d51f0e070d5c01083ba3f9df` |
+
 ### On-Chain Security Hardening (Upgraded on Mainnet, Pre-Finalization)
 
 All three `sBPFv3` programs were audited and upgraded on Solana Mainnet (upgrade authority `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` remains active and has **not** been burned with `--final`):

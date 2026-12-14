@@ -131,8 +131,9 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 /** Browser & Node WebCrypto SHA-256 returning lowercase hex. */
-export async function sha256Hex(text: string): Promise<string> {
-  const encoded = new TextEncoder().encode(text);
+export async function sha256Hex(input: string | Uint8Array): Promise<string> {
+  const encoded =
+    typeof input === "string" ? new TextEncoder().encode(input) : input;
   const copy = new Uint8Array(encoded.byteLength);
   copy.set(encoded);
   const digest = await globalThis.crypto.subtle.digest("SHA-256", copy);
@@ -182,7 +183,7 @@ export function buildCanonicalPreimage(receipt: InferenceReceipt): Uint8Array {
  */
 export async function verifyInferenceReceipt(
   receipt: InferenceReceipt,
-  content?: { prompt: string; thinking: string; output: string }
+  content?: { prompt: string; thinking: string; output: string | Uint8Array }
 ): Promise<ReceiptVerificationResult> {
   try {
     const pubkey = decodeBase58(receipt.node_pubkey);

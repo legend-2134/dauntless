@@ -15,10 +15,22 @@ const ADDRESSES = [
     note: "144-byte immutable manifest: 5,235,387 chunks, Merkle root, GGUF SHA-256, ChaCha20 reveal key",
   },
   {
-    label: "FinalizeManifest Freeze Tx",
+    label: "FinalizeManifest Freeze Tx (ARK #0001)",
     value: "4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3",
     href: "https://solscan.io/tx/4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3",
     note: "Exact Solana Mainnet slot freezing ARK #0001 and publishing the ChaCha20 reveal key",
+  },
+  {
+    label: "Frozen ManifestPDA (ARK #0002 - RealVisXL V5.0 Lightning)",
+    value: "pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk",
+    href: "https://solscan.io/account/pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk",
+    note: "144-byte immutable manifest (model_id = 2): 641,121 chunks (2.50 GB UNB1 / 2.80 GB Q4_K GGUF, FP16 VAE), slots 481440115..481492349, GGUF SHA-256 36e54413...62951e",
+  },
+  {
+    label: "FinalizeManifest Freeze Tx (ARK #0002)",
+    value: "Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS",
+    href: "https://solscan.io/tx/Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS",
+    note: "Exact Solana Mainnet tx freezing ARK #0002 (uncensored image model) via hardened ManifestProg",
   },
   {
     label: "ManifestProg (sBPFv3)",

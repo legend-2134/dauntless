@@ -25,6 +25,7 @@ const MANIFEST_PDA =
   "7xK9mN4pQrV8zL2wF5tY9cB3dH6jS1aE8uW4xZ9v3Qp";
 
 type ThinkMode = "HIGH" | "OFF";
+type ArkModelId = "ark0001" | "ark0002";
 
 interface LiveMessage {
   id: string;
@@ -34,6 +35,8 @@ interface LiveMessage {
   thinkMs?: number;
   tool?: string | null;
   toolLog?: string;
+  imageDataUrl?: string;
+  imageMeta?: string;
   receipt?: InferenceReceipt;
   verification?: ReceiptVerificationResult;
 }
@@ -41,31 +44,35 @@ interface LiveMessage {
 const ARK_REGISTRY = [
   {
     slot: "ARK #0001",
-    model: "Qwen4-35B-A3B Obliterated",
-    spec: "4-Bit Reasoning & Code · 18.2 GB · 4.66M txv1",
-    status: "GENESIS READY",
+    model: "DAUNTLESS-35B (Qwen4-35B-A3B Obliterated)",
+    spec: "21.43 GB GGUF · 5,235,387 txv1 chunks · 128K Context",
+    status: "LIVE ON MAINNET",
     live: true,
+    arkKey: "ark0001" as ArkModelId | null,
   },
   {
     slot: "ARK #0002",
-    model: "Frontier Open Coder / Math Checkpoint",
-    spec: "On-chain model_id: 2 · Self-contained byte-plane GGUF",
-    status: "QUEUED · NEXT INSCRIPTION",
-    live: false,
+    model: "RealVisXL V5.0 Lightning (Uncensored Image)",
+    spec: "2.80 GB Q4_K GGUF (FP16 VAE) · 641,121 txv1 chunks · 1024x1024",
+    status: "LIVE ON MAINNET",
+    live: true,
+    arkKey: "ark0002" as ArkModelId | null,
   },
   {
     slot: "ARK #0003",
-    model: "Uncensored Open Diffusion / Vision Weights",
-    spec: "On-chain model_id: 3 · Permanent Solana L1 archive",
-    status: "QUEUED · ARK VAULT",
+    model: "Frontier Open Coder / Reasoning Checkpoint",
+    spec: "On-chain model_id: 3 · Self-contained byte-plane GGUF",
+    status: "QUEUED · NEXT INSCRIPTION",
     live: false,
+    arkKey: null,
   },
   {
-    slot: "ARK #0004–65535",
+    slot: "ARK #0004-65535",
     model: "Every Open-Weight Model Created by Humanity",
-    spec: "u16 Registry · Zero gatekeepers · Immutable AccountsDB PDAs",
-    status: "PERMANENT L1 PROTOCOL",
+    spec: "u16 Registry · Permanent Integrity Anchors · Zero Gatekeepers",
+    status: "SOLANA L1 PROTOCOL",
     live: false,
+    arkKey: null,
   },
 ];
 
@@ -107,7 +114,8 @@ export function DauntlessExperience() {
   const [archiveTraceOpen, setArchiveTraceOpen] = useState(false);
   const [archiveReceiptOpen, setArchiveReceiptOpen] = useState(false);
 
-  // Live holder-authenticated chat state
+  // Live holder-authenticated chat & image generation state
+  const [activeArk, setActiveArk] = useState<ArkModelId>("ark0001");
   const [thinkMode, setThinkMode] = useState<ThinkMode>("HIGH");
   const [chatInput, setChatInput] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
@@ -195,9 +203,75 @@ export function DauntlessExperience() {
     setIsGenerating(true);
 
     const t0 = performance.now();
-    const reasoningEffort = thinkMode === "HIGH" ? "high" : "off";
 
     try {
+      if (activeArk === "ark0002") {
+        const res = await fetch(
+          `${CONFIGURED_NODE_URL.replace(/\/$/, "")}/v1/images`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-solana-wallet": vipProof.wallet,
+              "x-solana-challenge": vipProof.challenge,
+              "x-solana-signature": vipProof.signature,
+            },
+            body: JSON.stringify({
+              prompt: text,
+              width: 1024,
+              height: 1024,
+              output_format: "jpeg",
+            }),
+            signal: AbortSignal.timeout(90000),
+          }
+        );
+
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(errJson.error || `Node returned HTTP ${res.status}`);
+        }
+
+        const data = (await res.json()) as {
+          image_base64: string;
+          mime_type?: string;
+          width?: number;
+          height?: number;
+          duration_ms?: number;
+          model?: string;
+          receipt?: InferenceReceipt;
+        };
+        const mime = data.mime_type || "image/jpeg";
+        const binStr = atob(data.image_base64);
+        const rawBytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) {
+          rawBytes[i] = binStr.charCodeAt(i);
+        }
+        const verification = data.receipt
+          ? await verifyInferenceReceipt(data.receipt, {
+              prompt: text,
+              thinking: "",
+              output: rawBytes,
+            })
+          : undefined;
+        const secs = ((data.duration_ms ?? Math.round(performance.now() - t0)) / 1000).toFixed(2);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `img-${Date.now()}`,
+            role: "assistant",
+            content: `${data.model || "ARK #0002 // RealVisXL V5.0 Lightning"} rendered ${data.width ?? 1024}x${data.height ?? 1024} in ${secs}s.`,
+            imageDataUrl: `data:${mime};base64,${data.image_base64}`,
+            imageMeta: `${data.width ?? 1024}x${data.height ?? 1024} · ${secs}s · 6-step Euler SGM`,
+            receipt: data.receipt,
+            verification,
+          },
+        ]);
+        return;
+      }
+
+      const reasoningEffort = thinkMode === "HIGH" ? "high" : "off";
       const res = await fetch(
         `${CONFIGURED_NODE_URL.replace(/\/$/, "")}/v1/chat`,
         {
@@ -367,17 +441,18 @@ export function DauntlessExperience() {
             </h1>
 
             <p className="mt-7 text-base sm:text-lg leading-relaxed text-white/80 max-w-2xl font-light">
-              Putting every frontier open-source AI model permanently on-chain,
-              beyond state bans, Hugging Face takedowns, and corporate
-              kill-switches. Genesis Ark #0001 (35B Obliterated, 18.2 GB) is
-              just the beginning.
+              Permanent Solana L1 cryptographic integrity anchors and redundant
+              ledger-history availability for frontier open-source AI, beyond
+              state bans, takedowns, and corporate kill-switches. ARK #0001
+              (DAUNTLESS-35B, 21.43 GB) and ARK #0002 (RealVisXL V5.0 Lightning
+              Uncensored Image, 2.80 GB) are live on Mainnet.
             </p>
 
             {/* 3 Clean Stats */}
             <div className="mt-9 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 font-mono-raw text-[11px] tracking-[0.16em] text-cyan-100/90">
-              <span>65,535 ON-CHAIN MODEL SLOTS</span>
+              <span>2 ARKS LIVE ON MAINNET</span>
               <span className="text-white/30">·</span>
-              <span>18.2 GB GENESIS #0001</span>
+              <span>5,876,508 TXV1 CHUNKS</span>
               <span className="text-white/30">·</span>
               <span>0 KILL-SWITCHES</span>
             </div>
@@ -443,15 +518,22 @@ export function DauntlessExperience() {
                       </div>
                     </div>
 
-                    <span
-                      className={`self-start sm:self-center shrink-0 px-3 py-1 rounded-full border font-mono-raw text-[9px] tracking-[0.16em] ${
-                        entry.live
-                          ? "bg-emerald-400/15 border-emerald-300/40 text-emerald-200"
-                          : "bg-white/[0.04] border-white/15 text-white/65"
-                      }`}
-                    >
-                      {entry.status}
-                    </span>
+                    {entry.live && entry.arkKey ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveArk(entry.arkKey!);
+                          openTerminal();
+                        }}
+                        className="self-start sm:self-center shrink-0 px-3 py-1 rounded-full border font-mono-raw text-[9px] tracking-[0.16em] bg-emerald-400/15 hover:bg-emerald-400/25 border-emerald-300/40 text-emerald-200 transition-colors cursor-pointer"
+                      >
+                        {entry.status} ↗
+                      </button>
+                    ) : (
+                      <span className="self-start sm:self-center shrink-0 px-3 py-1 rounded-full border font-mono-raw text-[9px] tracking-[0.16em] bg-white/[0.04] border-white/15 text-white/65">
+                        {entry.status}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
@@ -652,11 +734,29 @@ export function DauntlessExperience() {
         </div>
 
         {/* Compact Ark Model Selector Strip */}
-        <div className="px-4 py-2 border-b border-[#141414] bg-[#050505] flex flex-wrap items-center justify-between gap-2 text-[9px] shrink-0 min-w-0">
-          <span className="text-[#e0e0e0] truncate">
-            MODEL: ARK #0001 · QWEN4-35B-OBLITERATED [LIVE]
-          </span>
-          <span className="text-[#666666] shrink-0">[ARK #0002+ QUEUED]</span>
+        <div className="px-3 py-2 border-b border-[#141414] bg-[#050505] flex items-center gap-1.5 text-[9px] shrink-0 min-w-0">
+          <button
+            type="button"
+            onClick={() => setActiveArk("ark0001")}
+            className={`flex-1 py-1 px-2 border text-left truncate transition-colors ${
+              activeArk === "ark0001"
+                ? "border-[#00ff66]/60 bg-[#0b1710] text-[#00ff66]"
+                : "border-[#1d1d1d] bg-[#000000] text-[#777777] hover:text-[#e0e0e0]"
+            }`}
+          >
+            ARK #0001 · 35B CHAT [LIVE]
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveArk("ark0002")}
+            className={`flex-1 py-1 px-2 border text-left truncate transition-colors ${
+              activeArk === "ark0002"
+                ? "border-cyan-400/60 bg-[#07151a] text-cyan-300"
+                : "border-[#1d1d1d] bg-[#000000] text-[#777777] hover:text-[#e0e0e0]"
+            }`}
+          >
+            ARK #0002 · IMAGE GEN [LIVE]
+          </button>
         </div>
 
         {/* Scrollable Terminal Feed */}
@@ -832,6 +932,27 @@ export function DauntlessExperience() {
                   {m.content}
                 </div>
 
+                {m.imageDataUrl && (
+                  <div className="space-y-1.5 pt-1">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={m.imageDataUrl}
+                      alt="ARK #0002 Generated Output"
+                      className="w-full rounded border border-[#242424] bg-[#050505]"
+                    />
+                    <div className="flex items-center justify-between text-[9px] text-[#777777]">
+                      <span>{m.imageMeta}</span>
+                      <a
+                        href={m.imageDataUrl}
+                        download={`dauntless-ark0002-${m.id}.jpg`}
+                        className="text-cyan-300 hover:underline"
+                      >
+                        [ DOWNLOAD JPG ]
+                      </a>
+                    </div>
+                  </div>
+                )}
+
                 {m.receipt && (
                   <div className="pt-1 min-w-0">
                     <button
@@ -875,7 +996,9 @@ export function DauntlessExperience() {
 
           {isGenerating && (
             <div className="text-[10px] text-[#888888]">
-              &gt; awaiting attested Ark #0001 enclave response...
+              {activeArk === "ark0002"
+                ? "> rendering 1024x1024 on attested Ark #0002 RTX 3090 enclave (~3.6s)..."
+                : "> awaiting attested Ark #0001 enclave response..."}
             </div>
           )}
 
@@ -921,28 +1044,38 @@ export function DauntlessExperience() {
                       void sendLivePrompt();
                     }
                   }}
-                  placeholder="enter command, contract address, or query..."
+                  placeholder={
+                    activeArk === "ark0002"
+                      ? "describe any uncensored 1024x1024 image to render on ARK #0002..."
+                      : "enter command, contract address, or query..."
+                  }
                   className="w-full bg-transparent text-xs text-[#F2F2F2] placeholder:text-[#555555] focus:outline-none resize-none leading-relaxed"
                 />
               </div>
 
               <div className="px-2.5 pb-2 pt-1.5 flex items-center justify-between border-t border-[#141414] mt-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setThinkMode((m) => (m === "HIGH" ? "OFF" : "HIGH"))
-                  }
-                  className="px-1.5 py-0.5 border border-[#222222] hover:border-[#444444] bg-[#000000] text-[9px] text-[#888888] hover:text-[#F2F2F2]"
-                >
-                  THINK:{thinkMode}
-                </button>
+                {activeArk === "ark0001" ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setThinkMode((m) => (m === "HIGH" ? "OFF" : "HIGH"))
+                    }
+                    className="px-1.5 py-0.5 border border-[#222222] hover:border-[#444444] bg-[#000000] text-[9px] text-[#888888] hover:text-[#F2F2F2]"
+                  >
+                    THINK:{thinkMode}
+                  </button>
+                ) : (
+                  <span className="px-1.5 py-0.5 border border-cyan-500/30 bg-[#051217] text-[9px] text-cyan-300">
+                    1024x1024 · 6-STEP LIGHTNING
+                  </span>
+                )}
 
                 <button
                   type="submit"
                   disabled={isGenerating || !chatInput.trim()}
                   className="px-3 py-1 bg-[#F2F2F2] hover:bg-white disabled:opacity-25 text-[#000000] text-[10px] font-semibold tracking-[0.14em] uppercase"
                 >
-                  EXEC [↵]
+                  {activeArk === "ark0002" ? "RENDER [↵]" : "EXEC [↵]"}
                 </button>
               </div>
             </form>

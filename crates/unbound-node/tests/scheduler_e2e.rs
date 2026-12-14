@@ -129,6 +129,7 @@ async fn m9_http_429_backpressure_and_v1_health_telemetry() {
             local_gguf_sha256: gguf_sha,
             gguf_size_bytes: 1024,
         },
+        image: None,
         node_pubkey_b58: node_pk_b58.clone(),
         access: AccessGateway::new(
             AccessConfig {
