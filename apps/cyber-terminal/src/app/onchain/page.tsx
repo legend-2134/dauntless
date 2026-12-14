@@ -129,7 +129,7 @@ export default function OnChainPage() {
   } --payer-keypair ~/.config/solana/id.json --rpc ${rpcUrl}`;
 
   return (
-    <main className="mx-auto min-h-screen max-w-6xl px-6 py-8 text-xs">
+    <main className="mx-auto min-h-screen max-w-6xl px-6 py-8 text-xs break-words">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2630] pb-4">
         <div className="flex items-center gap-3">
           <span className="font-bold tracking-widest text-[#00ff66]">
@@ -159,7 +159,7 @@ export default function OnChainPage() {
           type="text"
           value={rpcUrl}
           onChange={(e) => setRpcUrl(e.target.value)}
-          className="min-w-[280px] flex-1 border border-[#1e2630] bg-[#050607] px-2.5 py-1.5 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
+          className="min-w-0 min-w-[280px] flex-1 border border-[#1e2630] bg-[#050607] px-2.5 py-1.5 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
         />
       </div>
 
@@ -183,12 +183,12 @@ export default function OnChainPage() {
               value={reflexPda}
               onChange={(e) => setReflexPda(e.target.value)}
               placeholder="ReflexWeightsPDA base58 address..."
-              className="flex-1 border border-[#1e2630] bg-[#050607] px-2.5 py-1.5 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
+              className="min-w-0 flex-1 border border-[#1e2630] bg-[#050607] px-2.5 py-1.5 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
             />
             <button
               type="button"
               onClick={fetchReflexTelemetry}
-              className="border border-[#00ff66] bg-[#00ff66]/10 px-3 py-1.5 font-bold text-[#00ff66] hover:bg-[#00ff66] hover:text-black"
+              className="shrink-0 border border-[#00ff66] bg-[#00ff66]/10 px-3 py-1.5 font-bold text-[#00ff66] hover:bg-[#00ff66] hover:text-black"
             >
               QUERY PDA
             </button>

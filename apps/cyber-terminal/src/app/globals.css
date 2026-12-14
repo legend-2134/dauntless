@@ -85,3 +85,12 @@ body {
   );
   background-size: 100% 4px;
 }
+
+/* iOS Safari zooms the page when a focused field is under 16px */
+@media (max-width: 767px) {
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}

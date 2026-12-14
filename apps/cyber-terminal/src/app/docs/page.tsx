@@ -132,7 +132,7 @@ const CMD_HEALTH = `curl -s https://api.dauntless.rip/v1/health | python3 -m jso
 
 export default function DocsPage() {
   return (
-    <main className="mx-auto min-h-screen max-w-4xl px-6 py-10 font-mono text-xs text-[#e4ebf1]">
+    <main className="mx-auto min-h-screen max-w-4xl px-6 py-10 font-mono text-xs break-words text-[#e4ebf1]">
       <div className="mb-8 flex flex-wrap items-center justify-between gap-4 border-b border-[#1e2630] pb-4">
         <span className="font-bold tracking-widest text-[#00ff66]">
           DAUNTLESS // ZERO-TRUST VERIFICATION DOCS
@@ -373,7 +373,7 @@ export default function DocsPage() {
             Decrypt each chunk with RFC 8439 ChaCha20 using{" "}
             <code className="text-white">cloak_key</code> and nonce{" "}
             <code className="text-white">
-              [0,0,0,0, model_id_le(2B), chunk_idx_le(4B), 0,0]
+              [0,0,0,0,0,0,0,0, chunk_idx_le(4B)]
             </code>
             , concatenate into <code className="text-white">archive.unb1</code>{" "}
             (20,438,950,664 bytes), and decompress all 1,279{" "}

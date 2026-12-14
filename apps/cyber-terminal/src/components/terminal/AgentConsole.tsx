@@ -236,7 +236,7 @@ export function AgentConsole({
         className="border-t border-[#1e2630] bg-[#0b0d10] p-4"
       >
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7f8d9c]">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span>REASONING_EFFORT:</span>
             {VALID_REASONING_EFFORTS.map((opt) => (
               <button
@@ -262,12 +262,12 @@ export function AgentConsole({
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder="Issue cypherpunk audit, airgapped sandbox script, or dead-drop directive..."
-            className="flex-1 border border-[#1e2630] bg-[#050607] px-3 py-2.5 text-xs text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
+            className="min-w-0 flex-1 border border-[#1e2630] bg-[#050607] px-3 py-2.5 text-xs text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
           />
           <button
             type="submit"
             disabled={loading}
-            className="border border-[#00ff66] bg-[#00ff66] px-5 py-2.5 text-xs font-bold tracking-widest text-black hover:bg-[#00ff66]/90 disabled:opacity-50"
+            className="shrink-0 border border-[#00ff66] bg-[#00ff66] px-4 sm:px-5 py-2.5 text-xs font-bold tracking-widest text-black hover:bg-[#00ff66]/90 disabled:opacity-50"
           >
             {loading ? "EXECUTING..." : "EXECUTE"}
           </button>

@@ -354,8 +354,8 @@ export function DauntlessExperience() {
       <CosmicGalaxyCanvas warpSignal={warpSignal} />
 
       {/* MINIMAL TOP NAVIGATION BAR */}
-      <header className="fixed top-0 left-0 right-0 z-30 px-4 sm:px-6 py-4 pointer-events-none">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 min-w-0">
+      <header className="fixed top-0 left-0 right-0 z-30 px-4 sm:px-6 pt-3 pb-5 md:py-4 pointer-events-none bg-gradient-to-b from-[#030309] via-[#030309]/90 to-transparent md:bg-none">
+        <div className="max-w-5xl mx-auto flex flex-wrap md:flex-nowrap items-center justify-between gap-2 min-w-0">
           <div className="pointer-events-auto liquid-glass rounded-full px-3 py-1.5 flex items-center gap-2.5 min-w-0">
             <Link href="/" className="flex items-center gap-2 shrink-0">
               {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -368,12 +368,12 @@ export function DauntlessExperience() {
                 DAUNTLESS
               </span>
             </Link>
-            <span className="hidden sm:inline text-white/25">|</span>
+            <span className="hidden lg:inline text-white/25">|</span>
             <button
               type="button"
               onClick={() => copyText("ca-top", DAUNTLESS_CA)}
               title={DAUNTLESS_CA}
-              className="hidden sm:flex items-center gap-1.5 font-mono-raw text-[10px] text-white/75 hover:text-cyan-200 transition-colors"
+              className="hidden lg:flex items-center gap-1.5 font-mono-raw text-[10px] text-white/75 hover:text-cyan-200 transition-colors"
             >
               <span className="text-cyan-200">$DAUNTLESS</span>
               <span className="text-white/50">
@@ -385,32 +385,32 @@ export function DauntlessExperience() {
             </button>
           </div>
 
-          <nav className="pointer-events-auto flex items-center gap-2 shrink-0">
-            <div className="liquid-glass rounded-full p-1 flex items-center gap-1">
+          <nav className="pointer-events-auto contents md:flex items-center gap-2 shrink-0">
+            <div className="order-last md:order-none w-full md:w-auto liquid-glass rounded-full p-1 flex items-center justify-between md:justify-start gap-1">
               <a
                 href="/proof"
-                className="px-2.5 sm:px-3 py-1 rounded-full font-mono-raw text-[10px] tracking-[0.14em] text-emerald-300 hover:text-white hover:bg-emerald-400/15 transition-colors"
+                className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-emerald-300 hover:text-white hover:bg-emerald-400/15 transition-colors"
               >
                 PROOF
               </a>
               <Link
                 href="/docs"
                 onClick={triggerWarp}
-                className="px-2.5 sm:px-3 py-1 rounded-full font-mono-raw text-[10px] tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
+                className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
               >
                 DOCS
               </Link>
               <Link
                 href="/verify"
                 onClick={triggerWarp}
-                className="px-2.5 sm:px-3 py-1 rounded-full font-mono-raw text-[10px] tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
+                className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
               >
                 VERIFY
               </Link>
               <Link
                 href="/onchain"
                 onClick={triggerWarp}
-                className="px-2.5 sm:px-3 py-1 rounded-full font-mono-raw text-[10px] tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
+                className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
               >
                 ONCHAIN
               </Link>
@@ -419,7 +419,7 @@ export function DauntlessExperience() {
             <button
               type="button"
               onClick={openTerminal}
-              className="lg:hidden px-2.5 py-1.5 bg-[#000000] border border-[#2a2a2a] hover:border-white/50 font-mono-raw text-[10px] tracking-[0.14em] text-[#F2F2F2]"
+              className="lg:hidden shrink-0 px-3 py-2.5 md:py-1.5 bg-[#000000] border border-[#2a2a2a] hover:border-white/50 font-mono-raw text-[10px] tracking-[0.14em] text-[#F2F2F2]"
             >
               [ TERMINAL ]
             </button>
@@ -430,13 +430,13 @@ export function DauntlessExperience() {
       {/* MAIN EDITORIAL ARK MONOLITH (4 CALM SECTIONS, ~70% OPEN GALAXY) */}
       <main className="relative z-10 w-full font-sans-clean">
         {/* SECTION 1: MONUMENTAL CENTERED HERO */}
-        <section className="min-h-[100dvh] w-full flex flex-col items-center justify-center text-center px-6 pt-24 pb-16">
-          <div className="max-w-3xl mx-auto flex flex-col items-center">
-            <div className="liquid-glass rounded-full px-4 py-1.5 font-mono-raw text-[10px] tracking-[0.22em] uppercase text-cyan-200/95">
+        <section className="min-h-[100dvh] w-full flex flex-col items-center justify-center text-center px-6 pt-32 md:pt-24 pb-16">
+          <div className="w-full min-w-0 max-w-3xl mx-auto flex flex-col items-center">
+            <div className="liquid-glass rounded-full max-w-full px-4 py-1.5 font-mono-raw text-[9px] sm:text-[10px] tracking-[0.08em] sm:tracking-[0.22em] uppercase text-cyan-200/95">
               SOLANA L1 // THE PERMANENT OPEN-SOURCE AI ARK
             </div>
 
-            <h1 className="mt-8 font-editorial text-6xl sm:text-8xl lg:text-[108px] leading-[0.9] tracking-[0.06em] font-normal text-white drop-shadow-[0_6px_36px_rgba(0,0,0,0.65)]">
+            <h1 className="mt-8 font-editorial text-[12vw] md:text-8xl lg:text-[108px] leading-[0.9] tracking-[0.06em] font-normal text-white drop-shadow-[0_6px_36px_rgba(0,0,0,0.65)]">
               DAUNTLESS
             </h1>
 
@@ -449,11 +449,11 @@ export function DauntlessExperience() {
             </p>
 
             {/* 3 Clean Stats */}
-            <div className="mt-9 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 font-mono-raw text-[11px] tracking-[0.16em] text-cyan-100/90">
+            <div className="mt-9 flex flex-col sm:flex-row sm:flex-wrap items-center justify-center gap-x-5 gap-y-2 font-mono-raw text-[11px] tracking-[0.16em] text-cyan-100/90">
               <span>2 ARKS LIVE ON MAINNET</span>
-              <span className="text-white/30">·</span>
+              <span className="hidden sm:inline text-white/30">·</span>
               <span>5,876,508 TXV1 CHUNKS</span>
-              <span className="text-white/30">·</span>
+              <span className="hidden sm:inline text-white/30">·</span>
               <span>0 KILL-SWITCHES</span>
             </div>
 
@@ -462,7 +462,7 @@ export function DauntlessExperience() {
               <button
                 type="button"
                 onClick={openTerminal}
-                className="px-7 py-3.5 rounded-full bg-white text-[#030309] hover:bg-cyan-50 font-mono-raw text-[11px] font-semibold tracking-[0.16em] uppercase shadow-[0_0_40px_rgba(165,230,255,0.3)] transition-all"
+                className="px-5 sm:px-7 py-3.5 rounded-full whitespace-nowrap bg-white text-[#030309] hover:bg-cyan-50 font-mono-raw text-[11px] font-semibold tracking-[0.16em] uppercase shadow-[0_0_40px_rgba(165,230,255,0.3)] transition-all"
               >
                 [ UNLOCK HOLDER TERMINAL ]
               </button>
@@ -611,7 +611,7 @@ export function DauntlessExperience() {
               </div>
 
               <div className="w-full min-w-0 overflow-x-auto rounded-2xl bg-black/55 border border-white/12 px-4 py-3.5">
-                <code className="font-mono-raw text-xs text-cyan-100 whitespace-nowrap block">
+                <code className="font-mono-raw text-xs text-cyan-100 whitespace-pre-wrap break-words sm:whitespace-nowrap block">
                   {pullCommand}
                 </code>
               </div>
@@ -619,7 +619,7 @@ export function DauntlessExperience() {
 
             <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 px-2 font-mono-raw text-[10px] tracking-[0.18em] text-white/50">
               <span>DAUNTLESS // SOLANA L1 OPEN-SOURCE AI ARK</span>
-              <div className="flex items-center gap-6">
+              <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1 sm:gap-6 [&>a]:py-2 sm:[&>a]:py-0">
                 <a
                   href="/proof"
                   className="text-emerald-300 hover:text-white transition-colors"
@@ -1016,7 +1016,7 @@ export function DauntlessExperience() {
               <button
                 type="button"
                 onClick={() => setVipModalOpen(true)}
-                className="w-full py-2.5 bg-[#F2F2F2] hover:bg-white text-[#000000] text-[10px] font-semibold tracking-[0.12em] uppercase transition-colors"
+                className="w-full py-2.5 bg-[#F2F2F2] hover:bg-white text-[#000000] text-[10px] font-semibold tracking-[0.02em] sm:tracking-[0.12em] uppercase transition-colors"
               >
                 [ CONNECT WALLET &amp; VERIFY $DAUNTLESS (0 GAS) ]
               </button>

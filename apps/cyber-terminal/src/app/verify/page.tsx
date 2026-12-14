@@ -53,7 +53,7 @@ export default function VerifyPage() {
 
   return (
     <main className="mx-auto min-h-screen max-w-4xl px-6 py-10">
-      <div className="mb-6 flex items-center justify-between border-b border-[#1e2630] pb-4 text-xs">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2630] pb-4 text-xs">
         <span className="font-bold tracking-widest text-[#00ff66]">
           DAUNTLESS // BROWSER ED25519 RECEIPT VERIFIER
         </span>
@@ -156,7 +156,7 @@ export default function VerifyPage() {
             L1 ARCHITECTURE // 36-SHARD CHACHA20 MERKLE CONSTELLATION
           </h2>
           <p className="mt-1 text-[#7f8d9c]">
-            4,661,886 Solana txv1 (0x81, 3,904B net) chunks partitioned across 36 verifiable sectors.
+            5,235,387 Solana txv1 (0x81, 3,904B net) chunks partitioned across 36 verifiable sectors.
           </p>
         </div>
 
@@ -183,8 +183,8 @@ export default function VerifyPage() {
         <div className="border border-[#1e2630] bg-[#0b0d10] p-4 flex flex-wrap justify-between gap-3 text-[11px] min-w-0">
           <span>SECTOR #{String(selectedShard).padStart(2, "0")}</span>
           <span className="text-[#00ff66]">
-            CHUNKS {(selectedShard * 129_496).toLocaleString()} →{" "}
-            {(selectedShard === 35 ? 4_661_885 : (selectedShard + 1) * 129_496 - 1).toLocaleString()}
+            CHUNKS {(selectedShard * 145_428).toLocaleString()} →{" "}
+            {(selectedShard === 35 ? 5_235_386 : (selectedShard + 1) * 145_428 - 1).toLocaleString()}
           </span>
           <span className="text-[#7f8d9c]">31 CU ENTRY • CHACHA20 RFC 8439</span>
         </div>
