@@ -141,7 +141,7 @@ export function DauntlessExperience() {
 
   const holderVerified = vipProof !== null;
   const pullCommand =
-    "dauntless pull --model 1 --out ark-0001-qwen4-35b.gguf";
+    "dauntless pull --model 1 --rpc https://api.mainnet-beta.solana.com --out ark-0001-qwen4-35b.gguf";
 
   const triggerWarp = useCallback(() => {
     setWarpSignal((n) => n + 1);
@@ -483,6 +483,14 @@ export function DauntlessExperience() {
               >
                 [ EXPLORE THE ARK ]
               </a>
+
+              <Link
+                href="/verify#reproduce"
+                onClick={triggerWarp}
+                className="liquid-glass rounded-full px-7 py-3.5 hover:border-emerald-300/50 font-mono-raw text-[11px] tracking-[0.16em] uppercase text-emerald-200 transition-all"
+              >
+                [ REPRODUCE &amp; VERIFY ]
+              </Link>
             </div>
           </div>
         </section>
@@ -651,6 +659,17 @@ export function DauntlessExperience() {
                   {pullCommand}
                 </code>
               </div>
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 font-mono-raw text-[10px] tracking-[0.14em] text-white/55">
+                <span>NO API KEYS. CHECK EVERY BYTE AGAINST THE FROZEN MANIFESTPDA.</span>
+                <Link
+                  href="/verify#reproduce"
+                  onClick={triggerWarp}
+                  className="text-emerald-300 hover:text-white transition-colors"
+                >
+                  STEP-BY-STEP WALKTHROUGH →
+                </Link>
+              </div>
             </LiquidGlass>
 
             <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 px-2 font-mono-raw text-[10px] tracking-[0.18em] text-white/50">
@@ -675,7 +694,7 @@ export function DauntlessExperience() {
                   /LLMS.TXT
                 </a>
                 <Link
-                  href="/verify"
+                  href="/verify#reproduce"
                   className="hover:text-white transition-colors"
                 >
                   /VERIFY

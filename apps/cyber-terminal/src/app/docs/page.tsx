@@ -1,5 +1,17 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import {
+  ARK_PROOFS,
+  OLD_FAITHFUL_CAR_BYTES,
+  OLD_FAITHFUL_CAR_URL,
+  type ProofStatus,
+} from "@/lib/reproduce";
+
+const STATUS_STYLE: Record<ProofStatus, string> = {
+  verified: "border-[#00ff66] text-[#00ff66]",
+  in_progress: "border-amber-400/70 text-amber-300",
+  anchor: "border-cyan-400/70 text-cyan-300",
+};
 
 export const metadata: Metadata = {
   title: "DAUNTLESS // On-Chain Verification Docs",
@@ -159,6 +171,9 @@ export default function DocsPage() {
           >
             VISUAL PROOF
           </a>
+          <Link href="/verify#reproduce" className="font-bold text-[#00ff66] hover:underline">
+            REPRODUCE &amp; VERIFY
+          </Link>
           <a
             href="/llms.txt"
             className="text-cyan-300 hover:underline"
@@ -173,7 +188,7 @@ export default function DocsPage() {
           >
             GITHUB
           </a>
-          <Link href="/verify" className="text-[#7f8d9c] hover:text-[#00ff66]">
+          <Link href="/verify#receipt-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
             RECEIPT VERIFIER
           </Link>
           <Link href="/onchain" className="text-[#7f8d9c] hover:text-[#00ff66]">
@@ -206,6 +221,49 @@ export default function DocsPage() {
         <pre className="overflow-x-auto rounded border border-[#1e2630] bg-[#070a0f] p-3 text-[11px] text-[#00ff66]">
           curl -s https://dauntless.rip/llms.txt
         </pre>
+      </section>
+
+      {/* Reproduce & Verify entry */}
+      <section className="mb-8 rounded border border-[#00ff66]/40 bg-[#00ff66]/[0.04] p-5">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-[11px] font-bold tracking-widest text-[#00ff66]">
+            REPRODUCE &amp; VERIFY IT YOURSELF (ZERO RPC API KEYS)
+          </div>
+          <Link
+            href="/verify#reproduce"
+            className="border border-[#00ff66] bg-[#00ff66] px-3 py-1 text-[10px] font-bold tracking-widest text-black hover:bg-[#00ff66]/90"
+          >
+            OPEN THE VISUAL WALKTHROUGH →
+          </Link>
+        </div>
+        <p className="mb-3 leading-relaxed text-[#c6d3df]">
+          Frozen ManifestPDA → txv1 chunks from ledger history (keyless <code className="text-white">getBlock</code>{" "}
+          or{" "}
+          <a href={OLD_FAITHFUL_CAR_URL} className="text-cyan-300 underline">
+            Old Faithful epoch-1114.car
+          </a>
+          , {OLD_FAITHFUL_CAR_BYTES.toLocaleString()} bytes) → Merkle check, ChaCha20 uncloak, UNB1
+          unpack → <code className="text-white">sha256sum</code> + keyless{" "}
+          <code className="text-white">dauntless verify</code>. Each step has copy-paste commands and an
+          in-browser ManifestPDA check.
+        </p>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {ARK_PROOFS.map((ark) => (
+            <Link
+              key={ark.key}
+              href="/verify#reproduce"
+              className="block border border-[#1e2630] bg-[#070a0f] p-3 hover:border-[#00ff66]/60"
+            >
+              <div className="font-bold text-white">{ark.label}</div>
+              <div className="text-[10px] text-[#7f8d9c]">{ark.model}</div>
+              <div
+                className={`mt-2 inline-block border px-1.5 py-0.5 text-[9px] font-bold tracking-widest ${STATUS_STYLE[ark.status]}`}
+              >
+                {ark.statusLabel}
+              </div>
+            </Link>
+          ))}
+        </div>
       </section>
 
       {/* Truth Model */}
@@ -247,8 +305,9 @@ export default function DocsPage() {
           </p>
           <p>
             <strong className="text-white">Pull Reality &amp; Upgrade Status:</strong>{" "}
-            Decoding <code className="text-white">ManifestPDA</code> is keyless and instant on public RPC. Full reconstruction across 5,235,387 chunks requires an archive-capable RPC (~5,236 signature pages + 5.24M tx fetches) or offline{" "}
-            <code className="text-white">.car</code> streaming. All 3 <code className="text-white">sBPFv3</code> programs were hardened and upgraded in slots{" "}
+            Decoding <code className="text-white">ManifestPDA</code> is keyless and instant on public RPC. Full reconstruction walks the 26,713 blocks in the ARK #0001 slot range with keyless{" "}
+            <code className="text-white">getBlock</code> (public RPC works, rate limited; add endpoints to go faster) or streams the offline Old Faithful{" "}
+            <code className="text-white">epoch-1114.car</code>. ARK #0002 has been rebuilt this way end to end. All 3 <code className="text-white">sBPFv3</code> programs were hardened and upgraded in slots{" "}
             <code className="text-white">481468388..481468566</code>; deployer upgrade authority remains active (not yet burned with <code className="text-white">--final</code>).
           </p>
         </div>
@@ -373,6 +432,14 @@ export default function DocsPage() {
         <h2 className="mb-2 text-sm font-bold tracking-widest text-white">
           4. TRUSTLESS WEIGHT RECONSTRUCTION PROTOCOL
         </h2>
+        <p className="mb-3 leading-relaxed text-[#94a3b8]">
+          ARK #0001 shown. The same five steps rebuilt ARK #0002 end to end (641,121 / 641,121 chunks,
+          SHA-256 36e54413...62951e). Step-by-step commands for every Ark:{" "}
+          <Link href="/verify#reproduce" className="text-[#00ff66] underline">
+            /verify#reproduce
+          </Link>
+          .
+        </p>
         <ol className="list-decimal space-y-2 pl-5 leading-relaxed text-[#c6d3df]">
           <li>
             Read <code className="text-white">56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66</code>{" "}
@@ -387,8 +454,10 @@ export default function DocsPage() {
             Pull all <code className="text-white">0x00</code> chunk instructions
             targeting <code className="text-white">AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe</code>{" "}
             across slots <code className="text-white">481302900..481332862</code>{" "}
-            from an archive-capable Solana RPC (Bigtable / archival node) or offline Project Old Faithful{" "}
-            <code className="text-white">.car</code> archive.
+            (26,713 blocks) with <code className="text-white">getBlock</code> and{" "}
+            <code className="text-white">maxSupportedTransactionVersion: 1</code> as a JSON integer (keyless
+            public RPC works, rate limited), or offline from Project Old Faithful{" "}
+            <code className="break-all text-white">{OLD_FAITHFUL_CAR_URL}</code> (whole epoch, about 432 GB).
           </li>
           <li>
             Verify the domain-separated SHA-256 Merkle root over all 5,235,387
@@ -405,8 +474,9 @@ export default function DocsPage() {
               [0,0,0,0,0,0,0,0, chunk_idx_le(4B)]
             </code>
             , concatenate into <code className="text-white">archive.unb1</code>{" "}
-            (20,438,950,664 bytes), and decompress all 1,279{" "}
-            <code className="text-white">zstd -22</code> frames.
+            (20,438,950,664 bytes), decompress all 1,279{" "}
+            <code className="text-white">zstd -22</code> frames, and reverse the per-tensor byte-plane
+            transpose recorded in UNB1 Segment 0.
           </li>
           <li>
             Verify <code className="text-white">sha256sum dauntless.gguf</code>{" "}
@@ -414,7 +484,11 @@ export default function DocsPage() {
             <code className="break-all text-[#00ff66]">
               9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0
             </code>
-            .
+            , then run{" "}
+            <code className="text-white">
+              dauntless verify --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 --gguf dauntless.gguf
+            </code>{" "}
+            (keyless) and expect <code className="text-white">&quot;verified&quot;:true</code>.
           </li>
         </ol>
       </section>

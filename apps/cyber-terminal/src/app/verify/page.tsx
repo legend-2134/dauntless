@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { ReproduceWalkthrough } from "@/components/verify/ReproduceWalkthrough";
 import {
   verifyInferenceReceipt,
   type InferenceReceipt,
@@ -9,7 +10,9 @@ import {
 } from "@/lib/receipt";
 
 /**
- * Standalone Offline Receipt Verifier (`/verify`): STRICTLY ZERO `@solana/wallet-adapter` imports.
+ * `/verify`: Reproduce & Verify walkthrough + standalone offline receipt verifier.
+ * STRICTLY ZERO `@solana/wallet-adapter` imports; the only network call is the opt-in,
+ * button-triggered keyless `getAccountInfo` in the walkthrough.
  */
 const MANIFEST_144_FIELDS = [
   { offset: "0..8", len: "8 B", name: "discriminator", desc: "Opaque SHA-256 tag (zero ASCII in .so)" },
@@ -52,14 +55,20 @@ export default function VerifyPage() {
   }
 
   return (
-    <main className="mx-auto min-h-screen max-w-4xl px-6 py-10">
+    <main className="mx-auto min-h-screen max-w-5xl px-6 py-10">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2630] pb-4 text-xs">
         <span className="font-bold tracking-widest text-[#00ff66]">
-          DAUNTLESS // BROWSER ED25519 RECEIPT VERIFIER
+          DAUNTLESS // REPRODUCE &amp; VERIFY
         </span>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
           <Link href="/" className="text-[#7f8d9c] hover:text-[#00ff66]">
             HOME
+          </Link>
+          <a href="#receipt-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
+            RECEIPT VERIFIER
+          </a>
+          <Link href="/docs" className="text-[#7f8d9c] hover:text-[#00ff66]">
+            DOCS
           </Link>
           <Link href="/terminal" className="text-[#00ff66] hover:underline">
             TERMINAL →
@@ -67,10 +76,18 @@ export default function VerifyPage() {
         </div>
       </div>
 
-      <p className="text-xs text-[#7f8d9c]">
+      <ReproduceWalkthrough />
+
+      <h2
+        id="receipt-verifier"
+        className="mt-14 scroll-mt-6 border-t border-[#1e2630] pt-8 text-sm font-bold tracking-widest text-[#00ff66]"
+      >
+        BROWSER ED25519 RECEIPT VERIFIER
+      </h2>
+      <p className="mt-2 text-xs text-[#7f8d9c]">
         Verifies canonical 168-byte <code className="text-[#e4ebf1]">UNBOUND_RCPT_V1</code>{" "}
-        Ed25519 signatures and WebCrypto SHA-256 digests directly in your browser. Zero RPC or
-        wallet dependencies loaded on this route.
+        Ed25519 signatures and WebCrypto SHA-256 digests directly in your browser. Fully offline:
+        no RPC call and no wallet code.
       </p>
 
       <div className="mt-6 space-y-4 text-xs">

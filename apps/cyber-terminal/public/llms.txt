@@ -8,7 +8,8 @@ Canonical URLs:
 - Visual Proof (interactive explainer): https://dauntless.rip/proof
 - Docs (human): https://dauntless.rip/docs
 - Docs (agent / raw markdown): https://dauntless.rip/llms.txt
-- Browser Ed25519 Receipt Verifier: https://dauntless.rip/verify
+- Reproduce & Verify walkthrough (all Arks, zero RPC API keys): https://dauntless.rip/verify#reproduce
+- Browser Ed25519 Receipt Verifier: https://dauntless.rip/verify#receipt-verifier
 - Live Inference Health & Boot Attestation: https://api.dauntless.rip/v1/health
 - Live Terminal: https://dauntless.rip
 
@@ -28,7 +29,68 @@ DAUNTLESS separates permanent consensus account state from bulk weight calldata 
   - Every reconstructed byte is cryptographically verified against the permanent consensus `merkle_root` and canonical GGUF `SHA-256` (`9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0`, `21,428,825,280` bytes), so no archive host or mirror needs to be trusted.
 - **Pull Reality:**
   - Reading `ManifestPDA` (`getAccountInfo`) and verifying sample chunks or `InferSync` txs is keyless and instant on public Solana RPC.
-  - Full reconstruction across `5,235,387` chunks requires ~5,236 `getSignaturesForAddress` pages plus `5,235,387` `getTransaction` (`maxSupportedTransactionVersion: 1`) calls on an archive-capable RPC with sufficient rate limits (recommended to cross-check across multiple archive providers) OR offline streaming from Project Old Faithful `.car` archives (`dauntless pull --car <ARCHIVE.car>`).
+  - Full reconstruction walks the `26,713` blocks in slots `481302900..481332862` with `getBlock` (`maxSupportedTransactionVersion: 1` as a JSON integer). Keyless public RPC works but is rate limited; adding archive endpoints (repeated `--rpc`) speeds it up and cross-checks providers. The offline alternative streams Project Old Faithful `epoch-1114.car` (`dauntless pull --car epoch-1114.car`). See "Reproduce & Verify" below.
+
+## Reproduce & Verify (All Arks, Zero RPC API Keys)
+
+Visual walkthrough with an in-browser ManifestPDA check: https://dauntless.rip/verify#reproduce
+
+Pipeline:
+1. Frozen `ManifestPDA` (consensus account state, permanent): `frozen = 1`, `merkle_root`, canonical GGUF `SHA-256`, revealed `ChaCha20` `cloak_key`. One keyless `getAccountInfo`.
+2. `txv1` chunks in Solana ledger history (redundant availability): RPC `getBlock` with `"maxSupportedTransactionVersion": 1` as a JSON integer (not a string), OR Project Old Faithful `https://files.old-faithful.net/1114/epoch-1114.car` (`432,104,277,326` bytes, byte-range capable). All three Arks sit in epoch `1114`.
+3. Recompute the chunk Merkle root and compare to the PDA, `ChaCha20` uncloak (nonce = 8 zero bytes || `chunk_idx` LE), `UNB1` unpack (`zstd -22` segments + per-tensor byte-plane transpose reversal) into `.gguf`.
+4. Local `sha256sum` comparison + keyless `dauntless verify` (expect `"verified":true`).
+
+Build once:
+```bash
+git clone https://github.com/legend-2134/dauntless && cd dauntless
+cargo build --release -p unbound-cli
+```
+
+### ARK #0002 (`model_id = 2`, RealVisXL V5.0 Lightning): STATUS 100% RECONSTRUCTED & VERIFIED
+- ManifestPDA `pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk`, freeze tx `Lg1GmdcQru6EKGrXYnoDkQ5Vedr9Q891TpuijvC2wZYrxBEUX19Spb8oar3hkzFZnD8HjfQyGwBDa1k3RhEfuJS`
+- `641,121 / 641,121` chunks across slots `481440115..481492349` (5,835 blocks), `2,798,492,912`-byte GGUF, SHA-256 `36e544130374b4144f4abaabb678a8bed7436d76605e2c350c8c0c320862951e`
+- Rebuilt end to end from Mainnet ledger history; `sha256sum` matched and keyless `dauntless verify` returned `verified: true`.
+```bash
+./target/release/dauntless pull --model 2 --rpc https://api.mainnet-beta.solana.com --concurrency 4 \
+  --out ark0002-realvisxl-v5-lightning.gguf
+sha256sum ark0002-realvisxl-v5-lightning.gguf   # 36e544130374b4144f4abaabb678a8bed7436d76605e2c350c8c0c320862951e
+./target/release/dauntless verify --manifest pqZqqPCFSs8hWMa2TwzS1kSAnJmPNZpGFhD8NJiwGCk \
+  --gguf ark0002-realvisxl-v5-lightning.gguf    # {"frozen":true,...,"verified":true}
+```
+
+### ARK #0001 (`model_id = 1`, Qwen4-35B Obliterated): STATUS FULL PULL IN PROGRESS
+- ManifestPDA `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66`, freeze tx `4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3`
+- `5,235,387` chunks across slots `481302900..481332862` (`26,713` blocks), `21,428,825,280`-byte GGUF, SHA-256 `9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0`
+- Manifest decode and sample chunk checks pass; the full public reconstruction run is underway and this status changes to VERIFIED only after `sha256sum` and `dauntless verify` both match.
+
+Option A, target-slot RPC (downloads only the 26,713 blocks holding its chunks; keyless public RPC works but is rate limited, so expect hours; repeat `--rpc` to add endpoints; streams to disk with low RAM):
+```bash
+./target/release/dauntless pull --model 1 --rpc https://api.mainnet-beta.solana.com --concurrency 4 \
+  --out ark0001-qwen4-35b-obliterated.gguf
+```
+
+Option B, Old Faithful epoch 1114 `.car` (fully offline and RPC-independent for chunks, but downloads the whole ~432 GB epoch, about 20x the model, and the `.car` path currently buffers chunks in RAM: budget about 64 GB):
+```bash
+curl -L -C - -o epoch-1114.car https://files.old-faithful.net/1114/epoch-1114.car
+./target/release/dauntless pull --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 \
+  --rpc https://api.mainnet-beta.solana.com --car epoch-1114.car --out ark0001-qwen4-35b-obliterated.gguf
+```
+
+Then:
+```bash
+sha256sum ark0001-qwen4-35b-obliterated.gguf   # 9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0
+./target/release/dauntless verify --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 \
+  --gguf ark0001-qwen4-35b-obliterated.gguf
+```
+
+### ARK #0003 (`model_id = 3`, Kimi-K3.1-Pro torrent anchor): STATUS TORRENT ANCHOR
+- ManifestPDA `6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB` (the `gguf_sha256` field anchors the 938,519-byte `.torrent`).
+```bash
+curl -sO https://dauntless.rip/ark0003-kimi-k3.1-pro.torrent
+sha256sum ark0003-kimi-k3.1-pro.torrent   # cb19805cfd6e29ec8322acb26890b56f4503e7b73fa9befa3511fb3d6dcf72f6
+./target/release/dauntless verify --manifest 6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB --gguf ark0003-kimi-k3.1-pro.torrent
+```
 
 ---
 
@@ -192,11 +254,11 @@ Every `/v1/chat` and `/v1/images` completion returns a 168-byte canonical `UNBOU
 ### Check 5: Full Trustless Weight Reconstruction From Archive RPC or `.car`
 To independently reconstruct the runnable 21.43 GB GGUF from Solana ledger history archives (with cryptographic verification against consensus state):
 1. Fetch `ManifestPDA` `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66` and read `(total_chunks=5235387, start_slot=481302900, end_slot=481332862, merkle_root, gguf_sha256, cloak_key)`.
-2. Pull all `5,235,387` `0x00` chunk instructions across slots `481302900..481332862` from an archive-capable Solana RPC (Bigtable/archival node, ~5,236 `getSignaturesForAddress` pages + `5.24M` `getTransaction` calls) OR offline from a Project Old Faithful `.car` archive (`dauntless pull --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 --car <FILE.car> --out dauntless.gguf`).
+2. Pull all `5,235,387` `0x00` chunk instructions across slots `481302900..481332862` (`26,713` blocks) via `getBlock` with `maxSupportedTransactionVersion: 1` as a JSON integer (`dauntless pull --model 1 --rpc https://api.mainnet-beta.solana.com --out dauntless.gguf`) OR offline from Project Old Faithful `https://files.old-faithful.net/1114/epoch-1114.car` (`dauntless pull --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 --rpc https://api.mainnet-beta.solana.com --car epoch-1114.car --out dauntless.gguf`).
 3. Verify the domain-separated SHA-256 Merkle root over all `5,235,387` cloaked chunks equals `22bace2389578ff96291d87964c37bc1795bbfe6d29401d77c6a36174cd684b8`.
 4. Decrypt each chunk in place with RFC 8439 ChaCha20 using `cloak_key` (`5f07db4deb7d78844565238e60df8545dc895fdbdc5a7814b0454aca1110a4d9`) and concatenate into `archive.unb1` (`20,438,950,664` bytes).
-5. Decompress the 1,279 `zstd -22` frames into `dauntless.gguf` (`21,428,825,280` bytes) and confirm:
-   `sha256sum dauntless.gguf` == `9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0`.
+5. Decompress the 1,279 `zstd -22` frames and reverse the per-tensor byte-plane transpose (UNB1 Segment 0) into `dauntless.gguf` (`21,428,825,280` bytes) and confirm:
+   `sha256sum dauntless.gguf` == `9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0`, then keyless `dauntless verify --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 --gguf dauntless.gguf` prints `"verified":true`.
 
 ---
 
