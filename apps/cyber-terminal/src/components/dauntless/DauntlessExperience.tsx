@@ -109,9 +109,11 @@ function midTruncate(value: string, head = 6, tail = 4): string {
   return `${value.slice(0, head)}...${value.slice(-tail)}`;
 }
 
-export function DauntlessExperience() {
-  // Sideview starts COLLAPSED by default on both desktop and mobile
-  const [terminalOpen, setTerminalOpen] = useState(false);
+export function DauntlessExperience({
+  startWithTerminalOpen = false,
+}: { startWithTerminalOpen?: boolean } = {}) {
+  // Sideview starts COLLAPSED by default; /chat opens it on load
+  const [terminalOpen, setTerminalOpen] = useState(startWithTerminalOpen);
   const [warpSignal, setWarpSignal] = useState(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
