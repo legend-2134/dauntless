@@ -18,15 +18,19 @@ use tracing_subscriber::EnvFilter;
 use unbound_blaster::{derive_manifest_pda, load_keypair_file, RpcTransport, TxTransport};
 use unbound_cli::car::stream_chunks_from_car;
 use unbound_cli::deaddrop::{decrypt_dead_drop_from_txv1_wire, encrypt_to_dead_drop_txv1};
-use unbound_cli::reconstruct::reconstruct_and_verify_gguf;
+use unbound_cli::reconstruct::{
+    reconstruct_and_verify_gguf, verify_merkle_and_unpack_archive_file,
+};
 use unbound_cli::rpc_pull::{
-    fetch_manifest_pda, fetch_single_tx_wire, pull_chunks_from_peer, pull_chunks_from_rpc,
+    fetch_manifest_pda, fetch_manifest_pda_multi, fetch_single_tx_wire, pull_chunks_from_peer,
+    pull_chunks_from_rpc_blocks_to_file,
 };
 use unbound_cli::verify_receipt::audit_receipt;
 use unbound_common::onchain::{
-    eval_reflex_bitnet, ReflexWeightsHeader, IX_ORACLE_REQUEST_INFERENCE, IX_REFLEX_INFER_SYNC,
-    ORACLE_MIN_FEE_LAMPORTS, REFLEX_HEADER_SIZE, REFLEX_INFER_DEFAULT_CU_LIMIT, REFLEX_IN_DIM,
-    REFLEX_PDA_SIZE, REFLEX_WEIGHTS_BLOB_SIZE, REQUEST_SEED_PREFIX,
+    eval_reflex_bitnet, ReflexWeightsHeader, CANONICAL_MANIFEST_PROGRAM_ID,
+    IX_ORACLE_REQUEST_INFERENCE, IX_REFLEX_INFER_SYNC, ORACLE_MIN_FEE_LAMPORTS,
+    REFLEX_HEADER_SIZE, REFLEX_INFER_DEFAULT_CU_LIMIT, REFLEX_IN_DIM, REFLEX_PDA_SIZE,
+    REFLEX_WEIGHTS_BLOB_SIZE, REQUEST_SEED_PREFIX,
 };
 use unbound_common::{
     sha256_bytes, x25519_public_from_secret, InferenceReceipt, ManifestState, TXV1_MAX_SIZE,
@@ -51,8 +55,8 @@ enum Command {
         manifest: Option<String>,
         #[arg(long, value_name = "MODEL_ID", help = "Ark model_id (u16, e.g. 1 for Genesis Ark #0001); auto-derives ManifestPDA from --program-id")]
         model: Option<u16>,
-        #[arg(long)]
-        rpc: Option<String>,
+        #[arg(long, env = "MAINNET_RPCS", value_delimiter = ',', hide_env_values = true, help = "Solana Mainnet archive RPC URL(s), comma-separated or repeated (or MAINNET_RPCS env)")]
+        rpc: Vec<String>,
         #[arg(long)]
         car: Option<PathBuf>,
         #[arg(long)]
@@ -65,6 +69,8 @@ enum Command {
         out: PathBuf,
         #[arg(long, default_value_t = 32)]
         concurrency: usize,
+        #[arg(long, default_value_t = false, help = "Preserve temporary uncloaked UNB1 archive file alongside output")]
+        keep_archive: bool,
     },
     /// Verify a local GGUF file's SHA-256 against the frozen on-chain ManifestPDA.
     Verify {
@@ -194,13 +200,10 @@ fn resolve_pull_manifest_pda(
         return Ok(Address::from_str(m)?);
     }
     if let Some(model_id) = model {
-        let prog_str = program_id.ok_or_else(|| {
-            anyhow!(
-                "--program-id (or DAUNTLESS_MANIFEST_PROGRAM_ID env) is required to derive ManifestPDA for --model {}",
-                model_id
-            )
-        })?;
-        let prog = Address::from_str(prog_str)?;
+        let prog = match program_id {
+            Some(prog_str) => Address::from_str(prog_str)?,
+            None => Address::new_from_array(CANONICAL_MANIFEST_PROGRAM_ID),
+        };
         let (pda, _bump) = derive_manifest_pda(&prog, model_id);
         return Ok(pda);
     }
@@ -226,7 +229,14 @@ async fn main() -> Result<()> {
             program_id,
             out,
             concurrency,
+            keep_archive,
         } => {
+            let rpc_urls: Vec<String> = rpc
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
             let manifest_pda = resolve_pull_manifest_pda(
                 manifest.as_deref(),
                 model,
@@ -241,11 +251,17 @@ async fn main() -> Result<()> {
                 };
                 (st, prog)
             } else {
-                let rpc_url = rpc
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("--rpc or --manifest-bytes required to fetch ManifestPDA"))?;
-                fetch_manifest_pda(rpc_url, &manifest_pda).await?
+                if rpc_urls.is_empty() {
+                    bail!("--rpc or --manifest-bytes required to fetch ManifestPDA");
+                }
+                fetch_manifest_pda_multi(&rpc_urls, &manifest_pda).await?
             };
+
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
 
             let expected_prog = if owner_prog == Address::default() {
                 None
@@ -253,35 +269,111 @@ async fn main() -> Result<()> {
                 Some(owner_prog)
             };
 
-            let chunks = if let Some(car_path) = car {
+            if let Some(car_path) = car {
                 let file = File::open(&car_path)?;
-                stream_chunks_from_car(
+                let chunks = stream_chunks_from_car(
                     BufReader::new(file),
                     expected_prog.as_ref(),
                     state.model_id(),
-                )?
+                )?;
+                let (gguf_bytes, sha) = reconstruct_and_verify_gguf(&state, &chunks)?;
+                fs::write(&out, &gguf_bytes)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "verified",
+                        "source": "car_v1",
+                        "manifest_pda": manifest_pda.to_string(),
+                        "model_id": state.model_id(),
+                        "out_path": out.display().to_string(),
+                        "archive_bytes": state.archive_bytes(),
+                        "gguf_bytes": gguf_bytes.len(),
+                        "gguf_sha256": hex::encode(sha),
+                        "merkle_root": hex::encode(state.merkle_root()),
+                        "total_chunks": state.total_chunks(),
+                    })
+                );
             } else if let Some(peer_url) = peer {
-                pull_chunks_from_peer(&peer_url, &state, concurrency).await?
-            } else if let Some(rpc_url) = rpc {
-                pull_chunks_from_rpc(&rpc_url, &owner_prog, &state, concurrency).await?
+                let chunks = pull_chunks_from_peer(&peer_url, &state, concurrency).await?;
+                let (gguf_bytes, sha) = reconstruct_and_verify_gguf(&state, &chunks)?;
+                fs::write(&out, &gguf_bytes)?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "verified",
+                        "source": "peer",
+                        "manifest_pda": manifest_pda.to_string(),
+                        "model_id": state.model_id(),
+                        "out_path": out.display().to_string(),
+                        "archive_bytes": state.archive_bytes(),
+                        "gguf_bytes": gguf_bytes.len(),
+                        "gguf_sha256": hex::encode(sha),
+                        "merkle_root": hex::encode(state.merkle_root()),
+                        "total_chunks": state.total_chunks(),
+                    })
+                );
+            } else if !rpc_urls.is_empty() {
+                let mut tmp_name = out
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| std::ffi::OsString::from("model.gguf"));
+                tmp_name.push(".archive.unb1.tmp");
+                let tmp_archive = out.with_file_name(tmp_name);
+
+                let pull_t0 = std::time::Instant::now();
+                let (leaves, pull_stats) = pull_chunks_from_rpc_blocks_to_file(
+                    &rpc_urls,
+                    &owner_prog,
+                    &state,
+                    &tmp_archive,
+                    concurrency,
+                )
+                .await?;
+                tracing::info!(
+                    chunks = pull_stats.chunks_found,
+                    blocks = pull_stats.blocks_fetched,
+                    elapsed_secs = format_args!("{:.1}", pull_stats.elapsed_secs),
+                    "all chunks pulled and uncloaked; verifying Merkle root and unpacking UNB1 archive"
+                );
+
+                let unpack_t0 = std::time::Instant::now();
+                let (gguf_bytes_len, sha) = verify_merkle_and_unpack_archive_file(
+                    &state,
+                    leaves,
+                    &tmp_archive,
+                    &out,
+                )?;
+                let unpack_secs = unpack_t0.elapsed().as_secs_f64();
+
+                if !keep_archive {
+                    let _ = fs::remove_file(&tmp_archive);
+                }
+
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "verified",
+                        "source": "solana_mainnet_rpc_getBlock_txv1",
+                        "manifest_pda": manifest_pda.to_string(),
+                        "owner_program": owner_prog.to_string(),
+                        "model_id": state.model_id(),
+                        "frozen": state.is_frozen(),
+                        "out_path": out.display().to_string(),
+                        "archive_bytes": state.archive_bytes(),
+                        "gguf_bytes": gguf_bytes_len,
+                        "gguf_sha256": hex::encode(sha),
+                        "merkle_root": hex::encode(state.merkle_root()),
+                        "cloak_key": hex::encode(state.cloak_key()),
+                        "total_chunks": state.total_chunks(),
+                        "slot_range": [state.start_slot(), state.end_slot()],
+                        "pull_stats": pull_stats,
+                        "unpack_and_verify_secs": unpack_secs,
+                        "total_elapsed_secs": pull_t0.elapsed().as_secs_f64(),
+                    }))?
+                );
             } else {
                 bail!("must provide one of --rpc, --car, or --peer");
-            };
-
-            let (gguf_bytes, sha) = reconstruct_and_verify_gguf(&state, &chunks)?;
-            fs::write(&out, &gguf_bytes)?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "verified",
-                    "manifest_pda": manifest_pda.to_string(),
-                    "out_path": out.display().to_string(),
-                    "gguf_bytes": gguf_bytes.len(),
-                    "gguf_sha256": hex::encode(sha),
-                    "merkle_root": hex::encode(state.merkle_root()),
-                    "total_chunks": state.total_chunks(),
-                })
-            );
+            }
         }
 
         Command::Verify {
@@ -296,8 +388,21 @@ async fn main() -> Result<()> {
             } else {
                 fetch_manifest_pda(&rpc, &manifest_pda).await?.0
             };
-            let local_bytes = fs::read(&gguf)?;
-            let local_sha = sha256_bytes(&local_bytes);
+            let local_sha: [u8; 32] = {
+                use sha2::Digest;
+                use std::io::Read;
+                let mut f = File::open(&gguf)?;
+                let mut hasher = sha2::Sha256::new();
+                let mut buf = vec![0u8; 16 * 1024 * 1024];
+                loop {
+                    let n = f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                hasher.finalize().into()
+            };
             if local_sha != state.gguf_sha256() {
                 bail!(
                     "GGUF SHA-256 MISMATCH! expected={}, actual={}",

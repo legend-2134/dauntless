@@ -60,3 +60,53 @@ pub fn reconstruct_and_verify_gguf(
     let (gguf, actual_sha) = unpack_archive_to_gguf(&archive, Some(&expected_sha))?;
     Ok((gguf, actual_sha))
 }
+
+
+/// Verifies the domain-separated binary SHA-256 Merkle root from precomputed cloaked chunk leaf
+/// hashes against `ManifestPDA.merkle_root`, then streams `UNB1` zstd decompression + inverse
+/// super-block byte-plane transposition directly from `archive_path` to `out_path`, enforcing
+/// bit-exact `SHA-256 == ManifestPDA.gguf_sha256`.
+pub fn verify_merkle_and_unpack_archive_file(
+    manifest: &ManifestState,
+    leaves: Vec<[u8; 32]>,
+    archive_path: &std::path::Path,
+    out_path: &std::path::Path,
+) -> Result<(u64, [u8; 32])> {
+    ensure!(manifest.is_frozen(), "manifest must be frozen");
+    let total = manifest.total_chunks() as usize;
+    ensure!(
+        leaves.len() == total,
+        "leaf count {} != ManifestPDA.total_chunks {}",
+        leaves.len(),
+        total
+    );
+
+    // 1. Verify domain-separated binary SHA-256 Merkle root over the cloaked on-chain chunks
+    let tree = MerkleTree::from_leaves(leaves)?;
+    let computed_root = tree.root();
+    if computed_root != manifest.merkle_root() {
+        bail!(
+            "Merkle root mismatch: on-chain ManifestPDA={}, computed={}",
+            hex::encode(manifest.merkle_root()),
+            hex::encode(computed_root)
+        );
+    }
+
+    // 2. Verify uncloaked archive file byte length
+    let file_len = std::fs::metadata(archive_path)?.len();
+    ensure!(
+        file_len == manifest.archive_bytes(),
+        "archive byte length {} != ManifestPDA.archive_bytes {}",
+        file_len,
+        manifest.archive_bytes()
+    );
+
+    // 3. Streaming zstd decompression + inverse byte-plane transposition + SHA-256 verification
+    let expected_sha = manifest.gguf_sha256();
+    let (gguf_bytes, actual_sha) = unbound_common::unpack_archive_file_to_gguf_file(
+        archive_path,
+        out_path,
+        Some(&expected_sha),
+    )?;
+    Ok((gguf_bytes, actual_sha))
+}

@@ -19,7 +19,7 @@ pub mod receipt;
 pub use archive::{
     chacha20_xor_rfc8439, cloak_chunk_in_place, pack_gguf_to_archive, parse_gguf_tensor_entries,
     plane_block_size, split_and_cloak_chunks, split_into_chunks, transpose_planes_forward,
-    transpose_planes_inverse, uncloak_chunks_in_place, unpack_archive_to_gguf, TensorPlaneEntry,
+    transpose_planes_inverse, uncloak_chunks_in_place, unpack_archive_file_to_gguf_file, unpack_archive_to_gguf, TensorPlaneEntry,
     ARCHIVE_MAGIC, DEFAULT_SEGMENT_SIZE, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, TPRT_MAGIC,
 };
@@ -402,5 +402,25 @@ mod tests {
         let last = tampered_env.len() - 1;
         tampered_env[last] ^= 0xFF;
         assert!(decrypt_dead_drop(&alice_sec, &tampered_env).is_err());
+    }
+
+    #[test]
+    fn gguf_streaming_file_unpack_bit_exact_roundtrip() {
+        let gguf = build_synthetic_gguf();
+        let (archive, orig_sha) = pack_gguf_to_archive(&gguf, 1024, 3).unwrap();
+        let tmp_dir = std::env::temp_dir();
+        let arch_path = tmp_dir.join(format!("dauntless_test_arch_{}.unb1", std::process::id()));
+        let out_path = tmp_dir.join(format!("dauntless_test_out_{}.gguf", std::process::id()));
+        std::fs::write(&arch_path, &archive).unwrap();
+
+        let (out_len, out_sha) =
+            unpack_archive_file_to_gguf_file(&arch_path, &out_path, Some(&orig_sha)).unwrap();
+        let out_bytes = std::fs::read(&out_path).unwrap();
+        let _ = std::fs::remove_file(&arch_path);
+        let _ = std::fs::remove_file(&out_path);
+
+        assert_eq!(out_len as usize, gguf.len());
+        assert_eq!(out_sha, orig_sha);
+        assert_eq!(out_bytes, gguf);
     }
 }

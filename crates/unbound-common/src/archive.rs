@@ -641,6 +641,240 @@ pub fn unpack_archive_to_gguf(
     Ok((gguf, actual_sha256))
 }
 
+
+/// Streaming, low-RAM `UNB1` archive unpacker for multi-gigabyte models (e.g. 21.43 GB ARK #0001).
+///
+/// Decompresses zstd segments in bounded parallel batches directly into `out_path`,
+/// inverts super-block byte planes from Segment 0 metadata in bounded memory batches
+/// in ascending file-offset order, and verifies streaming SHA-256 against both the
+/// embedded Segment 0 digest and `expected_gguf_sha256` (if provided).
+pub fn unpack_archive_file_to_gguf_file(
+    archive_path: &std::path::Path,
+    out_path: &std::path::Path,
+    expected_gguf_sha256: Option<&[u8; 32]>,
+) -> Result<(u64, [u8; 32]), CommonError> {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut af = File::open(archive_path)
+        .map_err(|e| CommonError::InvalidArchive(format!("failed to open archive: {e}")))?;
+    let file_len = af
+        .metadata()
+        .map_err(|e| CommonError::InvalidArchive(format!("failed to stat archive: {e}")))?
+        .len();
+    if file_len < 24 {
+        return Err(CommonError::InvalidArchive("archive header too short".into()));
+    }
+
+    let mut hdr = [0u8; 24];
+    af.read_exact(&mut hdr)
+        .map_err(|e| CommonError::InvalidArchive(format!("failed to read archive header: {e}")))?;
+    if hdr[0..4] != ARCHIVE_MAGIC {
+        return Err(CommonError::InvalidArchive(format!(
+            "invalid archive magic: {:?}",
+            &hdr[0..4]
+        )));
+    }
+    let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+    if version != ARCHIVE_VERSION {
+        return Err(CommonError::InvalidArchive(format!(
+            "unsupported archive version {version}"
+        )));
+    }
+    let original_gguf_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    let _segment_uncompressed_size = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    let num_segments = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+    if num_segments < 2 {
+        return Err(CommonError::InvalidArchive(format!(
+            "archive must have at least 2 segments, got {num_segments}"
+        )));
+    }
+
+    let table_bytes_len = num_segments
+        .checked_mul(4)
+        .ok_or_else(|| CommonError::InvalidArchive("segment table overflow".into()))?;
+    let table_end = 24u64
+        .checked_add(table_bytes_len as u64)
+        .ok_or_else(|| CommonError::InvalidArchive("segment table offset overflow".into()))?;
+    if file_len < table_end {
+        return Err(CommonError::InvalidArchive(
+            "truncated segment length table".into(),
+        ));
+    }
+
+    let mut table_buf = vec![0u8; table_bytes_len];
+    af.read_exact(&mut table_buf)
+        .map_err(|e| CommonError::InvalidArchive(format!("failed to read segment table: {e}")))?;
+
+    let mut seg_lens: Vec<usize> = Vec::with_capacity(num_segments);
+    let mut offset = table_end;
+    for i in 0..num_segments {
+        let seg_len =
+            u32::from_le_bytes(table_buf[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+        offset = offset
+            .checked_add(seg_len as u64)
+            .ok_or_else(|| CommonError::InvalidArchive("segment offset overflow".into()))?;
+        if offset > file_len {
+            return Err(CommonError::InvalidArchive(format!(
+                "segment {i} end {offset} exceeds archive length {file_len}"
+            )));
+        }
+        seg_lens.push(seg_len);
+    }
+    if offset != file_len {
+        return Err(CommonError::InvalidArchive(format!(
+            "trailing garbage bytes in archive: {} extra bytes",
+            file_len - offset
+        )));
+    }
+
+    // 1. Read and decompress Segment 0 (embedded SHA-256 + tensor byte-plane table)
+    let mut seg0_comp = vec![0u8; seg_lens[0]];
+    af.read_exact(&mut seg0_comp)
+        .map_err(|e| CommonError::InvalidArchive(format!("failed to read segment 0: {e}")))?;
+    let seg0_raw = zstd::stream::decode_all(&seg0_comp[..])
+        .map_err(|e| CommonError::Zstd(format!("segment 0 decompress failed: {e}")))?;
+    let (embedded_sha256, entries) = decode_segment0(&seg0_raw)?;
+
+    // 2. Stream-decompress data segments 1..num_segments in parallel batches of 8 (~128 MiB RAM)
+    let mut out_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(out_path)
+        .map_err(|e| CommonError::InvalidArchive(format!("failed to create output file: {e}")))?;
+
+    let mut written: u64 = 0;
+    const SEG_BATCH: usize = 8;
+    let mut idx = 1usize;
+    while idx < num_segments {
+        let end = (idx + SEG_BATCH).min(num_segments);
+        let mut comp_batch: Vec<(usize, Vec<u8>)> = Vec::with_capacity(end - idx);
+        for s in idx..end {
+            let mut buf = vec![0u8; seg_lens[s]];
+            af.read_exact(&mut buf).map_err(|e| {
+                CommonError::InvalidArchive(format!("failed to read segment {s}: {e}"))
+            })?;
+            comp_batch.push((s, buf));
+        }
+        let decomp_batch: Result<Vec<Vec<u8>>, CommonError> = comp_batch
+            .into_par_iter()
+            .map(|(s, c)| {
+                zstd::stream::decode_all(&c[..])
+                    .map_err(|e| CommonError::Zstd(format!("segment {s} decompress failed: {e}")))
+            })
+            .collect();
+        for seg in decomp_batch? {
+            out_file
+                .write_all(&seg)
+                .map_err(|e| CommonError::InvalidArchive(format!("failed to write output: {e}")))?;
+            written += seg.len() as u64;
+        }
+        idx = end;
+    }
+
+    if written != original_gguf_len {
+        return Err(CommonError::InvalidArchive(format!(
+            "reconstructed GGUF length {written} != declared {original_gguf_len}"
+        )));
+    }
+
+    // 3. Invert super-block byte planes in ascending offset order in bounded RAM batches (~256 MiB)
+    let mut active_entries: Vec<(u64, u64, usize)> = Vec::new();
+    for entry in &entries {
+        let end = entry
+            .data_offset
+            .checked_add(entry.n_bytes)
+            .ok_or_else(|| CommonError::InvalidArchive("tensor entry range overflow".into()))?;
+        if end > original_gguf_len {
+            return Err(CommonError::InvalidArchive(format!(
+                "tensor range {}..{} exceeds GGUF length {}",
+                entry.data_offset, end, original_gguf_len
+            )));
+        }
+        let bs = plane_block_size(entry.ggml_type);
+        if bs > 1 && entry.n_bytes >= bs as u64 {
+            active_entries.push((entry.data_offset, entry.n_bytes, bs));
+        }
+    }
+    active_entries.sort_unstable_by_key(|e| e.0);
+
+    const MAX_BATCH_BYTES: u64 = 256 * 1024 * 1024;
+    let mut i = 0usize;
+    while i < active_entries.len() {
+        let mut batch_items: Vec<(u64, usize, Vec<u8>)> = Vec::new();
+        let mut batch_bytes: u64 = 0;
+        while i < active_entries.len() {
+            let (off, n_bytes, bs) = active_entries[i];
+            if !batch_items.is_empty() && batch_bytes + n_bytes > MAX_BATCH_BYTES {
+                break;
+            }
+            let mut buf = vec![0u8; n_bytes as usize];
+            out_file.seek(SeekFrom::Start(off)).map_err(|e| {
+                CommonError::InvalidArchive(format!("seek failed at {off}: {e}"))
+            })?;
+            out_file.read_exact(&mut buf).map_err(|e| {
+                CommonError::InvalidArchive(format!("read tensor at {off} failed: {e}"))
+            })?;
+            batch_items.push((off, bs, buf));
+            batch_bytes += n_bytes;
+            i += 1;
+        }
+
+        batch_items.par_iter_mut().for_each(|(_off, bs, buf)| {
+            transpose_planes_inverse(buf, *bs);
+        });
+
+        for (off, _bs, buf) in batch_items {
+            out_file.seek(SeekFrom::Start(off)).map_err(|e| {
+                CommonError::InvalidArchive(format!("seek write failed at {off}: {e}"))
+            })?;
+            out_file.write_all(&buf).map_err(|e| {
+                CommonError::InvalidArchive(format!("write tensor at {off} failed: {e}"))
+            })?;
+        }
+    }
+
+    out_file
+        .flush()
+        .map_err(|e| CommonError::InvalidArchive(format!("flush output failed: {e}")))?;
+
+    // 4. Stream-compute SHA-256 over the finalized GGUF file
+    out_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| CommonError::InvalidArchive(format!("seek for sha256 failed: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut read_buf = vec![0u8; 16 * 1024 * 1024];
+    loop {
+        let n = out_file
+            .read(&mut read_buf)
+            .map_err(|e| CommonError::InvalidArchive(format!("read for sha256 failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&read_buf[..n]);
+    }
+    let actual_sha256: [u8; 32] = hasher.finalize().into();
+
+    if actual_sha256 != embedded_sha256 {
+        return Err(CommonError::Sha256Mismatch {
+            expected: hex::encode(embedded_sha256),
+            actual: hex::encode(actual_sha256),
+        });
+    }
+    if let Some(expected) = expected_gguf_sha256 {
+        if &actual_sha256 != expected {
+            return Err(CommonError::Sha256Mismatch {
+                expected: hex::encode(expected),
+                actual: hex::encode(actual_sha256),
+            });
+        }
+    }
+
+    Ok((original_gguf_len, actual_sha256))
+}
+
 /// Splits an archive byte slice into chunks of at most `chunk_size` bytes.
 pub fn split_into_chunks(archive: &[u8], chunk_size: usize) -> Vec<Vec<u8>> {
     archive.chunks(chunk_size).map(|c| c.to_vec()).collect()
