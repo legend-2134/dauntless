@@ -389,3 +389,24 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
   - sell 7,960.598698 → 0.019587957 SOL (`5GHT2vZK…`), fee 23 bps, SPL Burn 5.492813 $DAUNTLESS (30% of fee), supply down by exactly that.
 - `/swap` live on dauntless.rip via the site relay `/api/rpc` (now also relays getMultipleAccounts/getSlot/getLatestBlockhash/getSignatureStatuses and PropAMM-only sendTransaction; branch `swap-live` of the site repo); card confirms by polling.
 - Gotchas: `spl-token wrap N` puts N minus ATA rent into the token account; the private RPC needs `maxSupportedTransactionVersion: 1` (V1 transactions).
+
+## 2026-12-16 Recenter to 18 SOL + live-ops hardening
+
+- Wrapped 16 SOL (transfer + sync-native into WSOL ATA `GVJtuKza…H17`): `4N5duLfD…`, `4oSqzgMV…`.
+- DepositAndRecenter `4dPdk4dqx6cDuUCGAteSPS2CJ2xTNbF11832JoHXY3YNUcJX5hEE3U8Wv3SiKYn3M9uWwmagNu1wZ8zWBtiNz3r9` (slot 482365483),
+  sized at the live Jupiter mid 2.271134657688477e-06 SOL (the market had fallen ~6.9% since the smoke test):
+  +16 SOL, +1,603,017.711044 $DAUNTLESS → 18.000283043 SOL / 1,788,081.438605 real, virtual 6,137,597.024389,
+  floor 89,404.071930 (22.56% real, ceiling x1.62). Post-recenter spot vs Jupiter: 0.0000000005 bps.
+- **Pool `DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN`; brain signer `DjBTUXyJTNguLuHAH6Xjm9txL49z6UB8YcRxeJEEngyb`**
+  (32-byte seed `~/.dauntless-keys/propamm-brain-signer.seed`, mode 600, dir 700). Brain slot 1 = gen0001 `58fcabf4…`.
+- Keeper RPC: new `--propamm-rpc-env-file` reads `MAINNET_RPC` (URL never on the command line, in the unit, or in logs);
+  RPC transport errors now use `reqwest::Error::without_url`. Commit dbac02f.
+- dauntless-node now runs as systemd user unit `dauntless-node.service` (enabled, linger on, Restart=on-failure,
+  StartLimitBurst=3), binary `~/.local/opt/dauntless-node-dbac02f`, keeper flags `--enable-propamm-keeper
+  --keeper-heartbeat-slots 600 --propamm-shift-bps 30 --propamm-rpc-env-file …`, log appended to logs/dauntless-node.log.
+- `/api/rpc` send gate verified live: a wallet-style tx (ComputeBudget x2, ATA create-idempotent x2, System transfer,
+  SyncNative, PropAMM ix, CloseAccount) is forwarded; the same tx without the PropAMM ix gets 403. The gate is a
+  "transaction references the program" check, so companion instructions are never filtered.
+- Markouts (`/mnt/archive/dauntless-forge/propamm_markouts.sqlite`, table `propamm_fills`): both smoke fills recorded
+  with 2s/10s/60s marks, generation 1. Marks are the Jupiter USD cross-rate at each keeper tick, so identical marks
+  mean either a flat Jupiter feed or a fill discovered after its horizons (the sell row).
