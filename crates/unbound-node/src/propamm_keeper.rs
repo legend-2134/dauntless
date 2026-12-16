@@ -277,8 +277,40 @@ impl PropammKeeper {
     }
 }
 
+/// Reads `key` from a shell-style env file (`KEY=value`, optional `export `, optional quotes).
+/// The value is a secret: errors name the file and key, never the value.
+pub fn rpc_from_env_file(path: &std::path::Path, key: &str) -> Result<String> {
+    let text = std::fs::read_to_string(path).map_err(|e| anyhow!("read {}: {e}", path.display()))?;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        if let Some(v) = line.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
+            let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+            if v.starts_with("http://") || v.starts_with("https://") {
+                return Ok(v.to_string());
+            }
+            return Err(anyhow!("{key} in {} is not an http(s) URL", path.display()));
+        }
+    }
+    Err(anyhow!("{key} not found in {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rpc_env_file_parsing() {
+        let dir = std::env::temp_dir().join(format!("propamm-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("rpc.env");
+        std::fs::write(&f, "# c\nMAINNET_RPCS=https://a,https://b\nexport MAINNET_RPC=\"https://rpc.example/?k=1\"\n").unwrap();
+        assert_eq!(super::rpc_from_env_file(&f, "MAINNET_RPC").unwrap(), "https://rpc.example/?k=1");
+        std::fs::write(&f, "MAINNET_RPC=ftp://x\n").unwrap();
+        let e = super::rpc_from_env_file(&f, "MAINNET_RPC").unwrap_err().to_string();
+        assert!(!e.contains("ftp://x"));
+        std::fs::write(&f, "OTHER=1\n").unwrap();
+        assert!(super::rpc_from_env_file(&f, "MAINNET_RPC").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use super::*;
 
     #[test]

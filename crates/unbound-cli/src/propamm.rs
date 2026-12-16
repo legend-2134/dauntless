@@ -668,7 +668,17 @@ impl Client {
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let resp: Value = self.http.post(&self.rpc).json(&body).send().await?.json().await?;
+        // `without_url`: the RPC URL may carry an API key and must not reach logs.
+        let resp: Value = self
+            .http
+            .post(&self.rpc)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("RPC {method} transport error: {}", e.without_url()))?
+            .json()
+            .await
+            .map_err(|e| anyhow!("RPC {method} bad response: {}", e.without_url()))?;
         if let Some(e) = resp.get("error") {
             bail!("RPC {method} error: {e}");
         }

@@ -98,6 +98,10 @@ struct Args {
     propamm_heartbeat_slots: u64,
     #[arg(long, default_value = "https://lite-api.jup.ag/price/v3?ids={ids}")]
     propamm_price_url: String,
+    /// Env file holding `MAINNET_RPC=<url>` (e.g. ~/.dauntless-keys/mainnet-rpc.env). When set, every keeper
+    /// read and write goes to that RPC instead of --rpc; the URL never appears on the command line or in logs.
+    #[arg(long)]
+    propamm_rpc_env_file: Option<PathBuf>,
     #[arg(long, help = "Optional path to boot-attested ARK #0002 image GGUF (RealVisXL V5.0 Lightning)")]
     image_gguf: Option<PathBuf>,
     #[arg(long, help = "Frozen Solana Mainnet ManifestPDA for --image-gguf")]
@@ -258,7 +262,10 @@ async fn main() -> Result<()> {
         )?;
         let k = PropammKeeper::new(
             PropammKeeperConfig {
-                rpc_url: args.rpc.clone(),
+                rpc_url: match &args.propamm_rpc_env_file {
+                    Some(path) => unbound_node::propamm_keeper::rpc_from_env_file(path, "MAINNET_RPC")?,
+                    None => args.rpc.clone(),
+                },
                 program_id,
                 pools: pools.clone(),
                 db_path: args.propamm_db.clone(),
@@ -270,7 +277,7 @@ async fn main() -> Result<()> {
             keeper,
         )?;
         tokio::spawn(k.run_forever());
-        info!(program = %program_id, pools = pools.len(), "started opt-in PROPAMM keeper");
+        info!(program = %program_id, pools = pools.len(), rpc = if args.propamm_rpc_env_file.is_some() { "env file (MAINNET_RPC)" } else { "--rpc" }, "started opt-in PROPAMM keeper");
     }
 
     if args.enable_oracle_worker {
