@@ -374,3 +374,18 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
   there (even an unused const) moves the `.so` hash off `6c866713…`.
 - WSOL pool (not initialised): PoolState `DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN`,
   brains `8ZxBYEZyArCELEPSUv1fTEZRwDjM8PsCLtBxAQ4bAvmo` / `ASwANdf3AYGpXHWLjY7J6ULWkYkwUYgT35285L2RFppQ`.
+
+## 2026-12-16 Smoke-test launch (2 SOL WSOL pool live)
+
+- Keeper `E5e8…LR6d` funded 0.08 SOL (`GbepwccRT7Nyaq6Q9A8CzTqpzYqpy52n4ZWG8DFjph3YiMjveRFTXmdj99qhcEgiwJwky8ey4YG4rgE2RRPL2Tn`).
+- 2,200,000 $DAUNTLESS from the Gemini LP session (pulled from the $157.5K–$306.7K ask position only).
+- InitPool + Deposit `24rRnACcdgbGBhKjNy3n3VBsi4oyNdbs6yV5kCmGdTMNYpAFjpjPaAgVoNK71k5Rr2fHzV9KHDnHxJejP19ySBQ2`:
+  2 SOL / 185,069.220374 $DAUNTLESS real, virtual 635,250.873786, floor 9,253.461018, staleness 900, clip 1000.
+- Brain signer `DjBTUXyJTNguLuHAH6Xjm9txL49z6UB8YcRxeJEEngyb` (dedicated seed, kept with the other keys; NOT the ARK PDA the old dry-run script used as a placeholder).
+- gen0001 (`58fcabf4…`) on brain slot 1: stage `23je9Z4k…`, activate `5Ey4kEFB…` (early activation rejected by the timelock as designed).
+- Node restarted with the keeper (binary `~/.local/opt/dauntless-node-cc444c7`, heartbeat 600, shift 30 bps); first UpdateMicroprice `nF8q7TBt…`.
+- Smoke swaps, both bit-exact against the Python re-quote at the landed slot:
+  - buy 0.02 SOL → 7,960.598698 $DAUNTLESS (`2L7oqgsn…`), fee 215 bps, 129,000 lamports (30%) to the quote burn accumulator; replayed post-state equals on-chain byte for byte.
+  - sell 7,960.598698 → 0.019587957 SOL (`5GHT2vZK…`), fee 23 bps, SPL Burn 5.492813 $DAUNTLESS (30% of fee), supply down by exactly that.
+- `/swap` live on dauntless.rip via the site relay `/api/rpc` (now also relays getMultipleAccounts/getSlot/getLatestBlockhash/getSignatureStatuses and PropAMM-only sendTransaction; branch `swap-live` of the site repo); card confirms by polling.
+- Gotchas: `spl-token wrap N` puts N minus ATA rent into the token account; the private RPC needs `maxSupportedTransactionVersion: 1` (V1 transactions).
