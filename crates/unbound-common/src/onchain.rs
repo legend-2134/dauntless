@@ -632,6 +632,134 @@ pub fn eval_reflex_bitnet(
     Ok(eval_reflex_layer3(weights_blob, &h2_pos, &h2_neg))
 }
 
+// ---------------------------------------------------------------------------
+// Aligned fast path (bit-identical to `eval_reflex_bitnet`)
+// ---------------------------------------------------------------------------
+
+/// Same forward pass as [`eval_reflex_bitnet`], reading weights as aligned `u64` words
+/// (one `ldxdw` each instead of eight bounds-checked byte loads). Used when the blob starts on
+/// an 8-byte boundary, which holds for account data at offset 128 in the SVM input region;
+/// any other alignment falls back to the reference kernel. Results are identical bit for bit
+/// (`fast_kernel_matches_reference` checks this over random brains and inputs).
+#[inline(never)]
+pub fn eval_reflex_bitnet_fast(
+    weights_blob: &[u8],
+    features_i8: &[i8; REFLEX_IN_DIM],
+) -> Result<[i32; REFLEX_OUT_DIM], ReflexError> {
+    if weights_blob.len() < REFLEX_WEIGHTS_BLOB_SIZE {
+        return Err(ReflexError::InvalidWeightsLength);
+    }
+    if (weights_blob.as_ptr() as usize) & 7 != 0 {
+        return eval_reflex_bitnet(weights_blob, features_i8);
+    }
+    // SAFETY: length >= REFLEX_WEIGHTS_BLOB_SIZE (a multiple of 8) and the pointer is 8-aligned,
+    // so the first REFLEX_WEIGHTS_BLOB_SIZE / 8 words are in bounds and aligned; u64 has no
+    // invalid bit patterns and the slice is only read while `weights_blob` is borrowed.
+    let words: &[u64] = unsafe {
+        core::slice::from_raw_parts(weights_blob.as_ptr() as *const u64, REFLEX_WEIGHTS_BLOB_SIZE / 8)
+    };
+    let mut in_pos = [0u64; REFLEX_IN_WORDS];
+    let mut in_neg = [0u64; REFLEX_IN_WORDS];
+    quantize_features_i8(features_i8, &mut in_pos, &mut in_neg);
+    let mut h1_pos = [0u64; REFLEX_H1_WORDS];
+    let mut h1_neg = [0u64; REFLEX_H1_WORDS];
+    fast_layer1(words, weights_blob, &in_pos, &in_neg, &mut h1_pos, &mut h1_neg);
+    let mut h2_pos = [0u64; REFLEX_H2_WORDS];
+    let mut h2_neg = [0u64; REFLEX_H2_WORDS];
+    fast_layer2(words, weights_blob, &h1_pos, &h1_neg, &mut h2_pos, &mut h2_neg);
+    Ok(eval_reflex_layer3(weights_blob, &h2_pos, &h2_neg))
+}
+
+#[inline(always)]
+fn word(words: &[u64], i: usize) -> u64 {
+    // SAFETY: every caller indexes below REFLEX_WEIGHTS_BLOB_SIZE / 8 (static layout bounds).
+    u64::from_le(unsafe { *words.get_unchecked(i) })
+}
+
+#[inline(never)]
+fn fast_layer1(
+    words: &[u64],
+    blob: &[u8],
+    in_pos: &[u64; REFLEX_IN_WORDS],
+    in_neg: &[u64; REFLEX_IN_WORDS],
+    h1_pos: &mut [u64; REFLEX_H1_WORDS],
+    h1_neg: &mut [u64; REFLEX_H1_WORDS],
+) {
+    *h1_pos = [0u64; REFLEX_H1_WORDS];
+    *h1_neg = [0u64; REFLEX_H1_WORDS];
+    let (ap0, ap1, ap2, ap3) = (in_pos[0], in_pos[1], in_pos[2], in_pos[3]);
+    let (an0, an1, an2, an3) = (in_neg[0], in_neg[1], in_neg[2], in_neg[3]);
+    let mut n = 0usize;
+    while n < REFLEX_H1_DIM {
+        let b = (L1_WEIGHTS_OFFSET >> 3) + (n << 3);
+        let (wp0, wp1, wp2, wp3) = (word(words, b), word(words, b + 1), word(words, b + 2), word(words, b + 3));
+        let (wn0, wn1, wn2, wn3) = (word(words, b + 4), word(words, b + 5), word(words, b + 6), word(words, b + 7));
+        let pos = popcount_4words(
+            (wp0 & ap0) | (wn0 & an0),
+            (wp1 & ap1) | (wn1 & an1),
+            (wp2 & ap2) | (wn2 & an2),
+            (wp3 & ap3) | (wn3 & an3),
+        );
+        let neg = popcount_4words(
+            (wp0 & an0) | (wn0 & ap0),
+            (wp1 & an1) | (wn1 & ap1),
+            (wp2 & an2) | (wn2 & ap2),
+            (wp3 & an3) | (wn3 & ap3),
+        );
+        let acc = pos - neg;
+        let t = L1_THRESH_OFFSET + (n << 1);
+        // SAFETY: t + 1 < REFLEX_WEIGHTS_BLOB_SIZE <= blob.len().
+        let thresh = unsafe { i16::from_le_bytes([*blob.get_unchecked(t), *blob.get_unchecked(t + 1)]) } as i32;
+        let bit = 1u64 << (n & 63);
+        if acc > thresh {
+            h1_pos[n >> 6] |= bit;
+        } else if acc < -thresh {
+            h1_neg[n >> 6] |= bit;
+        }
+        n += 1;
+    }
+}
+
+#[inline(never)]
+fn fast_layer2(
+    words: &[u64],
+    blob: &[u8],
+    a_pos: &[u64; REFLEX_H1_WORDS],
+    a_neg: &[u64; REFLEX_H1_WORDS],
+    h2_pos: &mut [u64; REFLEX_H2_WORDS],
+    h2_neg: &mut [u64; REFLEX_H2_WORDS],
+) {
+    *h2_pos = [0u64; REFLEX_H2_WORDS];
+    *h2_neg = [0u64; REFLEX_H2_WORDS];
+    let mut n = 0usize;
+    while n < REFLEX_H2_DIM {
+        let b = (L2_WEIGHTS_OFFSET >> 3) + (n << 4);
+        let mut pos_w = [0u64; 8];
+        let mut neg_w = [0u64; 8];
+        let mut i = 0usize;
+        while i < 8 {
+            let wp = word(words, b + i);
+            let wn = word(words, b + 8 + i);
+            pos_w[i] = (wp & a_pos[i]) | (wn & a_neg[i]);
+            neg_w[i] = (wp & a_neg[i]) | (wn & a_pos[i]);
+            i += 1;
+        }
+        let pos = popcount_8words(pos_w[0], pos_w[1], pos_w[2], pos_w[3], pos_w[4], pos_w[5], pos_w[6], pos_w[7]);
+        let neg = popcount_8words(neg_w[0], neg_w[1], neg_w[2], neg_w[3], neg_w[4], neg_w[5], neg_w[6], neg_w[7]);
+        let acc = pos - neg;
+        let t = L2_THRESH_OFFSET + (n << 1);
+        // SAFETY: t + 1 < REFLEX_WEIGHTS_BLOB_SIZE <= blob.len().
+        let thresh = unsafe { i16::from_le_bytes([*blob.get_unchecked(t), *blob.get_unchecked(t + 1)]) } as i32;
+        let bit = 1u64 << (n & 63);
+        if acc > thresh {
+            h2_pos[n >> 6] |= bit;
+        } else if acc < -thresh {
+            h2_neg[n >> 6] |= bit;
+        }
+        n += 1;
+    }
+}
+
 /// Encodes `[i32; 8]` logits into canonical 32-byte little-endian return data.
 pub fn encode_reflex_logits(logits: &[i32; REFLEX_OUT_DIM]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -834,5 +962,46 @@ mod tests {
         }
         assert_eq!(got, expected);
         assert_eq!(decode_reflex_logits(&encode_reflex_logits(&got)).unwrap(), got);
+    }
+
+    #[test]
+    fn fast_kernel_matches_reference() {
+        let mut state: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Backing store of u64 guarantees 8-byte alignment; +1 byte gives a misaligned view.
+        let mut store = vec![0u64; REFLEX_WEIGHTS_BLOB_SIZE / 8 + 2];
+        for case in 0..64 {
+            for w in store.iter_mut() {
+                let a = next();
+                *w = if case % 3 == 0 { a } else { a & next() };
+            }
+            let bytes: &mut [u8] = unsafe {
+                core::slice::from_raw_parts_mut(store.as_mut_ptr() as *mut u8, store.len() * 8)
+            };
+            for k in 0..REFLEX_OUT_DIM {
+                let s = ((next() % 64) as i32 - 32).to_le_bytes();
+                bytes[L3_SCALES_OFFSET + k * 4..L3_SCALES_OFFSET + k * 4 + 4].copy_from_slice(&s);
+            }
+            for t in 0..(REFLEX_H1_DIM + REFLEX_H2_DIM) {
+                let v = ((next() % 24) as i16 - 4).to_le_bytes();
+                let off = if t < REFLEX_H1_DIM { L1_THRESH_OFFSET + t * 2 } else { L2_THRESH_OFFSET + (t - REFLEX_H1_DIM) * 2 };
+                bytes[off..off + 2].copy_from_slice(&v);
+            }
+            let mut f = [0i8; REFLEX_IN_DIM];
+            for v in f.iter_mut() {
+                *v = next() as i8;
+            }
+            let aligned = &bytes[..REFLEX_WEIGHTS_BLOB_SIZE];
+            assert_eq!(aligned.as_ptr() as usize % 8, 0);
+            let r = eval_reflex_bitnet(aligned, &f).unwrap();
+            assert_eq!(eval_reflex_bitnet_fast(aligned, &f).unwrap(), r, "case {case}");
+            let mis = &bytes[1..1 + REFLEX_WEIGHTS_BLOB_SIZE];
+            assert_eq!(eval_reflex_bitnet_fast(mis, &f).unwrap(), eval_reflex_bitnet(mis, &f).unwrap());
+        }
     }
 }

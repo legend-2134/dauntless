@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub mod onchain;
+pub mod propamm;
 
 #[cfg(feature = "std")]
 pub mod archive;

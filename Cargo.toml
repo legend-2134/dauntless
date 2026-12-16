@@ -5,6 +5,7 @@ members = [
     "crates/unbound-manifest-prog",
     "crates/unbound-reflex-prog",
     "crates/unbound-oracle-prog",
+    "crates/unbound-propamm-prog",
     "crates/unbound-blaster",
     "crates/unbound-cli",
     "crates/unbound-node",
