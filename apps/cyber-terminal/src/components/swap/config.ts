@@ -19,7 +19,8 @@ export function poolAddressFor(asset: QuoteAsset): string {
 export function clusterLabel(rpc: string): string {
   if (rpc.includes("devnet")) return "devnet";
   if (rpc.includes("testnet")) return "testnet";
-  if (rpc.includes("mainnet")) return "mainnet-beta";
+  // The dauntless.rip relay (/api/rpc) forwards to Solana mainnet-beta.
+  if (rpc.includes("mainnet") || rpc.includes("dauntless.rip/api/rpc")) return "mainnet-beta";
   return "custom";
 }
 
