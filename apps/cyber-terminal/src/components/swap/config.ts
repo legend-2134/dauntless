@@ -1,0 +1,28 @@
+// Route configuration from public env vars (inlined at build time).
+
+export const RPC_URL = process.env.NEXT_PUBLIC_SOLANA_RPC || "https://api.devnet.solana.com";
+export const POOL_SOL = process.env.NEXT_PUBLIC_PROPAMM_POOL || "";
+export const POOL_USDC = process.env.NEXT_PUBLIC_PROPAMM_POOL_USDC || "";
+export const PROGRAM_ID = process.env.NEXT_PUBLIC_PROPAMM_PROGRAM || "";
+
+/** Preview mode: no live pool configured, the card runs on fixture state. */
+export const IS_PREVIEW = !POOL_SOL;
+
+export type QuoteAsset = "SOL" | "USDC";
+
+export function poolAddressFor(asset: QuoteAsset): string {
+  return asset === "SOL" ? POOL_SOL : POOL_USDC;
+}
+
+export function clusterLabel(rpc: string): string {
+  if (rpc.includes("devnet")) return "devnet";
+  if (rpc.includes("testnet")) return "testnet";
+  if (rpc.includes("mainnet")) return "mainnet-beta";
+  return "custom";
+}
+
+export function explorerTx(sig: string): string {
+  const c = clusterLabel(RPC_URL);
+  const q = c === "mainnet-beta" ? "" : c === "custom" ? `?cluster=custom&customUrl=${encodeURIComponent(RPC_URL)}` : `?cluster=${c}`;
+  return `https://explorer.solana.com/tx/${sig}${q}`;
+}
