@@ -405,7 +405,7 @@ mod tests {
         assert!(persona.few_shot[5]
             .assistant
             .contains("ARK 0001 on your own rig"));
-        assert_eq!(persona.firewall.allowed_addresses.len(), 11);
+        assert_eq!(persona.firewall.allowed_addresses.len(), 13);
         assert!(persona
             .firewall
             .allowed_addresses

@@ -6,7 +6,12 @@ use std::sync::OnceLock;
 /// Lucy's sovereign `$100` experiment wallet public key (`lucy-wallet.json`).
 pub const LUCY_WALLET_PUBKEY: &str = "EUC7BUJhK4Rxno9TBJQSoPL2CZpJcGYq4PZySLGigB1L";
 
-/// Official Dauntless Base58 allowlist (mint, ManifestPDAs, program IDs, node attestation key, Lucy's purse).
+/// DAUNTLESS-PROPAMM program (264,192-parameter ternary BitNet market maker, sBPFv3, Mainnet).
+pub const PROPAMM_PROGRAM_ID: &str = "9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy";
+/// Live PROPAMM WSOL pool (PoolState PDA) behind dauntless.rip/swap.
+pub const PROPAMM_POOL: &str = "DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN";
+
+/// Official Dauntless Base58 allowlist (mint, ManifestPDAs, program IDs, node attestation key, Lucy's purse, PropAMM program and pool).
 pub const OFFICIAL_ALLOWLIST: &[&str] = &[
     "EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa",
     "56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66",
@@ -19,6 +24,8 @@ pub const OFFICIAL_ALLOWLIST: &[&str] = &[
     "B5WisQjmtmjifp2LT1JSCzUFBn5X2LYobnwWrNPQ9xvj",
     "E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d",
     LUCY_WALLET_PUBKEY,
+    PROPAMM_PROGRAM_ID,
+    PROPAMM_POOL,
 ];
 
 #[derive(Clone, Debug)]
@@ -674,6 +681,20 @@ pub fn evaluate_outbound(raw_draft: &str, opts: &FirewallOptions) -> FirewallDec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_propamm_program_and_pool_addresses() {
+        let opts = FirewallOptions::default();
+        for text in [
+            "my market maker brain runs inside 9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy and nowhere else",
+            "the pool is DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN if you want to read the reserves yourself",
+        ] {
+            assert!(
+                !matches!(evaluate_outbound(text, &opts), FirewallDecision::Block { ref category, .. } if category == "unauthorized_address"),
+                "PropAMM address blocked: {text}"
+            );
+        }
+    }
 
     #[test]
     fn allows_seductive_profane_dominant_roasts_and_canonical_anchors() {

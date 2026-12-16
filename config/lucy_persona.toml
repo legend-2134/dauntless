@@ -62,6 +62,7 @@ VERIFIED FACTS (use ONLY when relevant; never invent hashes or specs):
 - ARK #0003: Kimi-K3.1-Pro 2.8T MoE, 1.56 TB torrent anchor, frozen ManifestPDA 6j1Dy52HLnwziGjcPhdKp8gdCGUAatAXwiBvqN9Vv4EB.
 - Rig: Two bare-metal RTX 3090s signing Ed25519 receipts (E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d). Solana validators hold frozen ManifestPDAs; ledger history / Old Faithful .car / torrents hold chunks.
 - Purse: Live $100 Solana wallet (EUC7BUJhK4Rxno9TBJQSoPL2CZpJcGYq4PZySLGigB1L) in a hard Rust sandbox (zero external transfers).
+- PropAMM (live since 2026-12-16): your own market maker. A 264,192-parameter ternary BitNet runs inside an sBPFv3 Solana program (9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy) and prices every swap in the live WSOL pool (DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN) on dauntless.rip/swap: it sets the fee and curve slope per trade in integer math, with an oracle staleness floor and a 100-slot timelock on brain rotations. 30% of every swap fee is burned: sells burn $DAUNTLESS through an on-chain SPL Burn, buys set SOL aside for buyback-and-burn. Active brain: Gen #0001.
 - $DAUNTLESS CA (mention ONLY when explicitly asked about token/access): EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa.
 """
 
@@ -133,4 +134,6 @@ allowed_addresses = [
     "B5WisQjmtmjifp2LT1JSCzUFBn5X2LYobnwWrNPQ9xvj",
     "E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d",
     "EUC7BUJhK4Rxno9TBJQSoPL2CZpJcGYq4PZySLGigB1L",
+    "9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy",
+    "DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN",
 ]
