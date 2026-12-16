@@ -45,6 +45,14 @@ pinocchio::no_allocator!();
 pinocchio::nostd_panic_handler!();
 
 #[inline(always)]
+fn cu_mark() {
+    #[cfg(all(feature = "cu-trace", any(target_os = "solana", target_arch = "bpf")))]
+    unsafe {
+        pinocchio::syscalls::sol_log_compute_units_();
+    }
+}
+
+#[inline(always)]
 fn err(e: PropError) -> ProgramError {
     ProgramError::Custom(e as u32)
 }
@@ -361,9 +369,12 @@ fn process_swap(program_id: &Address, accounts: &mut [AccountView], data: &[u8])
     }
     precheck(&pool, in_amount, quote_to_base).map_err(err)?;
     let slot = Clock::get()?.slot;
+    cu_mark();
 
     let (logits, pre) = eval_active_brain(program_id, &accounts[2], &pool, slot, in_amount, quote_to_base)?;
+    cu_mark();
     let q = price_with_logits(&pool, &logits, pre, in_amount, quote_to_base).map_err(err)?;
+    cu_mark();
     if q.out_amount < min_out {
         return Err(err(PropError::SlippageExceeded));
     }
@@ -377,8 +388,10 @@ fn process_swap(program_id: &Address, accounts: &mut [AccountView], data: &[u8])
         token_burn(&accounts[8], &accounts[5], &accounts[7], &accounts[1], q.burn_amount, &seeds)?;
     }
 
+    cu_mark();
     apply_swap(&mut pool, slot, &q).map_err(err)?;
     store_pool(&mut accounts[1], &pool)?;
+    cu_mark();
 
     let mut ret = [0u8; 60];
     ret[0..8].copy_from_slice(&q.out_amount.to_le_bytes());
@@ -413,7 +426,9 @@ fn eval_active_brain(
         return Err(err(PropError::BrainNotReady));
     }
     let mut features = [0i8; 256];
+    cu_mark();
     let pre = unbound_common::propamm::build_features(pool, slot, in_amount, quote_to_base, &mut features).map_err(err)?;
+    cu_mark();
     let logits = unbound_common::onchain::eval_reflex_bitnet_fast(&d[BRAIN_HEADER_SIZE..], &features)
         .map_err(|_| err(PropError::BrainNotReady))?;
     Ok((logits, pre))

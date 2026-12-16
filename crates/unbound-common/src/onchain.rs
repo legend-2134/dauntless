@@ -660,7 +660,7 @@ pub fn eval_reflex_bitnet_fast(
     };
     let mut in_pos = [0u64; REFLEX_IN_WORDS];
     let mut in_neg = [0u64; REFLEX_IN_WORDS];
-    quantize_features_i8(features_i8, &mut in_pos, &mut in_neg);
+    quantize_features_swar(features_i8, &mut in_pos, &mut in_neg);
     let mut h1_pos = [0u64; REFLEX_H1_WORDS];
     let mut h1_neg = [0u64; REFLEX_H1_WORDS];
     fast_layer1(words, weights_blob, &in_pos, &in_neg, &mut h1_pos, &mut h1_neg);
@@ -668,6 +668,52 @@ pub fn eval_reflex_bitnet_fast(
     let mut h2_neg = [0u64; REFLEX_H2_WORDS];
     fast_layer2(words, weights_blob, &h1_pos, &h1_neg, &mut h2_pos, &mut h2_neg);
     Ok(eval_reflex_layer3(weights_blob, &h2_pos, &h2_neg))
+}
+
+const BYTE_HI: u64 = 0x8080_8080_8080_8080;
+const BYTE_LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+/// Gathers bit 7 of each byte of `m` into bits 0..8 (byte k -> bit k). The partial products
+/// land on distinct bit positions, so there are no carries.
+#[inline(always)]
+fn gather_byte_flags(m: u64) -> u64 {
+    ((m >> 7).wrapping_mul(0x0102_0408_1020_4080)) >> 56
+}
+
+/// Same bitplanes as [`quantize_features_i8`], eight features per step: with `b = x ^ 0x80`
+/// (signed order -> unsigned), `x > 16` iff `b >= 0x91` and `x < -16` iff `b < 0x70`.
+#[inline(never)]
+fn quantize_features_swar(
+    features: &[i8; REFLEX_IN_DIM],
+    in_pos: &mut [u64; REFLEX_IN_WORDS],
+    in_neg: &mut [u64; REFLEX_IN_WORDS],
+) {
+    let mut w = 0usize;
+    while w < REFLEX_IN_WORDS {
+        let mut pos = 0u64;
+        let mut neg = 0u64;
+        let mut c = 0usize;
+        while c < 8 {
+            let o = w * 64 + c * 8;
+            let mut raw = [0u8; 8];
+            let mut k = 0usize;
+            while k < 8 {
+                raw[k] = features[o + k] as u8;
+                k += 1;
+            }
+            let b = u64::from_le_bytes(raw) ^ BYTE_HI;
+            let hb = b & BYTE_HI;
+            let lo = b & BYTE_LO7;
+            let p = hb & ((lo + 0x6F6F_6F6F_6F6F_6F6F) & BYTE_HI);
+            let n = !(hb | ((lo + 0x1010_1010_1010_1010) & BYTE_HI)) & BYTE_HI;
+            pos |= gather_byte_flags(p) << (c * 8);
+            neg |= gather_byte_flags(n) << (c * 8);
+            c += 1;
+        }
+        in_pos[w] = pos;
+        in_neg[w] = neg;
+        w += 1;
+    }
 }
 
 #[inline(always)]
@@ -962,6 +1008,21 @@ mod tests {
         }
         assert_eq!(got, expected);
         assert_eq!(decode_reflex_logits(&encode_reflex_logits(&got)).unwrap(), got);
+    }
+
+    #[test]
+    fn swar_quantize_matches_reference() {
+        let mut f = [0i8; REFLEX_IN_DIM];
+        // Every byte value at every lane position.
+        for round in 0..256usize {
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = (round.wrapping_add(i * 37) & 0xFF) as u8 as i8;
+            }
+            let (mut a, mut b, mut c, mut d) = ([0u64; 4], [0u64; 4], [0u64; 4], [0u64; 4]);
+            quantize_features_i8(&f, &mut a, &mut b);
+            quantize_features_swar(&f, &mut c, &mut d);
+            assert_eq!((a, b), (c, d), "round {round}");
+        }
     }
 
     #[test]

@@ -250,3 +250,19 @@ fn cu_probe_set_paused() {
     let m = env.send(&[ix], &[&auth]).unwrap();
     println!("[PROPAMM] SetPaused CU={}", m.compute_units_consumed);
 }
+
+#[test]
+fn cu_probe_fx_sell_trace() {
+    let mut env = live_pool(9, 6);
+    let keeper = env.keeper.insecure_clone();
+    let m = env.swap(5_000_000_000, 1, true).unwrap();
+    let got = u64::from_le_bytes(m.return_data.data[0..8].try_into().unwrap());
+    let spot = env.pool_state().spot_q64().unwrap();
+    env.send(&[env.ix_update_microprice(spot + spot / 50)], &[&keeper]).unwrap();
+    let amt = (got / 2).min(env.pool_state().reserve_base / 20);
+    let m = env.swap(amt, 1, false).unwrap();
+    for l in m.logs.iter().filter(|l| l.contains("consumption") || l.contains("units")) {
+        println!("[TRACE] {l}");
+    }
+    println!("[PROPAMM] fx sell CU={}", m.compute_units_consumed);
+}

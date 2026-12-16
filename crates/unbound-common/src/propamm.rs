@@ -417,34 +417,83 @@ pub fn spot_q64(eff_quote: u64, eff_token: u64) -> Result<u128, PropError> {
     if eff_token == 0 {
         return Err(PropError::EmptyReserves);
     }
-    let p = ((eff_quote as u128) << 64) / (eff_token as u128);
+    let p = if eff_token <= MAX_EFFECTIVE_RESERVE {
+        q64_div_small(eff_quote, eff_token)
+    } else {
+        ((eff_quote as u128) << 64) / (eff_token as u128)
+    };
     Ok(core::cmp::min(p, 1u128 << 126))
 }
 
+/// Exact `floor(a * 2^64 / t)` for `0 < t <= 2^62` using 64-bit hardware division only:
+/// integer part `a / t`, then 32 radix-4 long-division steps (the remainder stays below
+/// `t <= 2^62`, so `r << 2` never overflows).
+#[inline(always)]
+fn q64_div_small(a: u64, t: u64) -> u128 {
+    let int = a / t;
+    let mut r = a % t;
+    let mut frac = 0u64;
+    let mut i = 0;
+    while i < 32 {
+        r <<= 2;
+        let d = r / t;
+        r -= d * t;
+        frac = (frac << 2) | d;
+        i += 1;
+    }
+    ((int as u128) << 64) | frac as u128
+}
+
+/// Significant bits kept by [`div_bps`] after normalising both prices.
+pub const DIV_BPS_BITS: u32 = 40;
+
 /// Signed divergence of `price` from `reference` in bps, clamped to `+-1,000,000`.
+///
+/// Both values are shifted right by the same amount so the larger fits in 40 bits, then
+/// `floor(|p - r| * 10_000 / r)` is taken in `u64` (one hardware division on sBPF instead of a
+/// software `u128` loop). Relative precision 2^-40 is far below one bps; the definition is
+/// shared by the program, the SDK, Python and TypeScript, so all sides agree bit for bit.
 pub fn div_bps(price: u128, reference: u128) -> i64 {
     if reference == 0 {
         return 0;
     }
-    let (d, neg) = if price >= reference { (price - reference, false) } else { (reference - price, true) };
-    let whole = d / reference;
-    let mag: u128 = if whole >= 100 {
-        1_000_000
-    } else {
-        let rem = d % reference;
-        // rem < reference; rem * 10_000 may overflow only for references above ~2^114.
-        let frac = match rem.checked_mul(BPS as u128) {
-            Some(v) => v / reference,
-            None => rem / (reference / BPS as u128),
-        };
-        whole * BPS as u128 + frac
-    };
-    let m = core::cmp::min(mag, 1_000_000) as i64;
+    let top = if price > reference { price } else { reference };
+    let bits = 128 - top.leading_zeros();
+    let shift = bits.saturating_sub(DIV_BPS_BITS);
+    let p = (price >> shift) as u64;
+    let r = (reference >> shift) as u64;
+    if r == 0 {
+        return if price >= reference { 1_000_000 } else { -1_000_000 };
+    }
+    let (d, neg) = if p >= r { (p - r, false) } else { (r - p, true) };
+    // d < 2^40, so d * 10_000 < 2^54: no overflow.
+    let m = core::cmp::min(d * BPS / r, 1_000_000) as i64;
     if neg {
         -m
     } else {
         m
     }
+}
+
+/// `x * bps / 10_000` (floor) for `x < 2^64`, `bps <= 10_000`, in u64 arithmetic only.
+#[inline(always)]
+fn bps_floor(x: u64, bps: u64) -> u64 {
+    (x / BPS) * bps + (x % BPS) * bps / BPS
+}
+
+/// Inventory skew `(reserve - anchor) * 10_000 / anchor` clamped to `+-1,000,000`.
+#[inline(always)]
+fn skew_bps(reserve: u64, anchor: u64) -> i64 {
+    if anchor == 0 {
+        return 0;
+    }
+    let d = reserve as i128 - anchor as i128;
+    let v = if d.unsigned_abs() < (1u128 << 49) && anchor <= i64::MAX as u64 {
+        (d as i64 * BPS as i64 / anchor as i64) as i128
+    } else {
+        d * BPS as i128 / anchor as i128
+    };
+    v.clamp(-1_000_000, 1_000_000) as i64
 }
 
 // ---------------------------------------------------------------------------
@@ -484,25 +533,17 @@ pub fn pre_trade(pool: &PoolState, slot: u64, in_amount: u64, quote_to_base: boo
     let size_bps = if real_in == 0 {
         u32::MAX
     } else {
-        core::cmp::min(mul_div_u64(in_amount, BPS, real_in)?, u32::MAX as u128) as u32
+        let v = match in_amount.checked_mul(BPS) {
+            Some(x) => (x / real_in) as u128,
+            None => mul_div_u64(in_amount, BPS, real_in)?,
+        };
+        core::cmp::min(v, u32::MAX as u128) as u32
     };
     let oracle = pool.oracle_price();
     let staleness = slot.saturating_sub(pool.oracle_updated_slot);
     let oracle_stale = oracle == 0 || staleness > pool.max_oracle_staleness_slots as u64;
     let twap = pool.twap();
-    let skew_bps = if pool.inventory_anchor_base == 0 {
-        0
-    } else {
-        let d = pool.reserve_base as i128 - pool.inventory_anchor_base as i128;
-        let v = d * BPS as i128 / pool.inventory_anchor_base as i128;
-        if v > 1_000_000 {
-            1_000_000
-        } else if v < -1_000_000 {
-            -1_000_000
-        } else {
-            v as i64
-        }
-    };
+    let skew_bps = skew_bps(pool.reserve_base, pool.inventory_anchor_base);
     let slot_delta = if pool.swap_count == 0 { u64::MAX } else { slot.saturating_sub(pool.last_swap_slot) };
     Ok(PreTrade {
         slot_delta,
@@ -584,11 +625,7 @@ pub fn build_features(
     while k < 16 {
         let idx = (pool.ring_head as usize + 15 - k) & 15;
         let e = &pool.ring[idx];
-        let mut j = 0usize;
-        while j < 8 {
-            out[128 + k * 8 + j] = e[j];
-            j += 1;
-        }
+        out[128 + k * 8..136 + k * 8].copy_from_slice(e);
         k += 1;
     }
     Ok(pt)
@@ -744,8 +781,10 @@ pub fn price_with_logits(
     }
     let fee_bps = core::cmp::min(fee_bps, MAX_FEE_BPS);
 
-    let fee_amount = ((in_amount as u128 * fee_bps as u128 + (BPS as u128 - 1)) / BPS as u128) as u64;
-    let burn_amount = (fee_amount as u128 * BURN_SHARE_BPS as u128 / BPS as u128) as u64;
+    // ceil(in * fee_bps / 10_000) without u128 division.
+    let fee_floor = bps_floor(in_amount, fee_bps as u64);
+    let fee_amount = if (in_amount % BPS) * fee_bps as u64 % BPS != 0 { fee_floor + 1 } else { fee_floor };
+    let burn_amount = bps_floor(fee_amount, BURN_SHARE_BPS);
     let retained_fee = fee_amount - burn_amount;
     let net = in_amount - fee_amount;
 
@@ -798,11 +837,16 @@ pub fn price_with_logits(
 // State transition after a successful swap
 // ---------------------------------------------------------------------------
 
+/// `ema - trunc(ema * min(gap, n) / n)`; i64 fast path when the product cannot overflow.
 #[inline(always)]
 fn decay(ema: i64, gap: u64, n: u64) -> i64 {
-    let g = core::cmp::min(gap, n) as i128;
-    let e = ema as i128;
-    (e - e * g / n as i128) as i64
+    let g = core::cmp::min(gap, n) as i64;
+    if ema.unsigned_abs() < (1u64 << 56) {
+        ema - ema * g / n as i64
+    } else {
+        let e = ema as i128;
+        (e - e * g as i128 / n as i128) as i64
+    }
 }
 
 /// Applies a quoted swap to the pool. The program calls this after the token CPIs succeed; the
@@ -864,22 +908,19 @@ pub fn apply_swap(pool: &mut PoolState, slot: u64, q: &SwapQuote) -> Result<(), 
     if twap == 0 || pool.swap_count == 0 {
         pool.set_twap(spot);
     } else {
-        let w = core::cmp::min(gap.saturating_add(1), 32) as i128;
-        let t = twap as i128 + (spot as i128 - twap as i128) * w / 32;
-        pool.set_twap(t as u128);
+        // twap + trunc((spot - twap) * w / 32), written with unsigned shifts (no i128 division).
+        let w = core::cmp::min(gap.saturating_add(1), 32) as u128;
+        // floor(d * w / 32) == (d >> 5) * w + ((d & 31) * w >> 5), overflow-free for d < 2^126.
+        let step = |d: u128| (d >> 5) * w + (((d & 31) * w) >> 5);
+        let t = if spot >= twap { twap + step(spot - twap) } else { twap - step(twap - spot) };
+        pool.set_twap(t);
     }
 
     // Ring entry.
     let post_spot = pool.spot_q64()?;
     let impact = div_bps(post_spot, spot);
     let post_div = div_bps(post_spot, pool.oracle_price());
-    let skew = if pool.inventory_anchor_base == 0 {
-        0
-    } else {
-        ((pool.reserve_base as i128 - pool.inventory_anchor_base as i128) * BPS as i128
-            / pool.inventory_anchor_base as i128)
-            .clamp(-1_000_000, 1_000_000) as i64
-    };
+    let skew = skew_bps(pool.reserve_base, pool.inventory_anchor_base);
     let slot_gap = if gap == 0 {
         -127
     } else if gap == u64::MAX {
@@ -941,6 +982,20 @@ mod tests {
         assert_eq!(core::mem::offset_of!(PoolState, median_size_bps), 472);
         assert_eq!(core::mem::offset_of!(PoolState, version), 496);
         assert_eq!(core::mem::offset_of!(PoolState, ring), 512);
+    }
+
+    #[test]
+    fn q64_div_matches_u128() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let a = x >> (x % 40);
+            let t = ((x.rotate_left(17) >> 2) >> (x % 50)).max(1);
+            assert_eq!(q64_div_small(a, t), ((a as u128) << 64) / t as u128, "a={a} t={t}");
+        }
+        assert_eq!(q64_div_small(u64::MAX, 1 << 62), ((u64::MAX as u128) << 64) / (1u128 << 62));
     }
 
     #[test]
