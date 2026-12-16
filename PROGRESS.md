@@ -28,6 +28,7 @@
 | **M8** | Native On-Chain Dual-Brain (`sBPFv3` Ternary Reflex + Attested 35B CPI Oracle) | DONE | 22 Rust + 4 Py + 4 Vitest + 7 Next.js routes passed; 0 warnings |
 | **M9** | Local Multi-GPU Rig Auto-Tuner, 3-Tier Queue Preemption & Cloudflare Tunnel | DONE | 25 Rust + 4 Py + 4 Vitest + 7 Next.js routes + 5 `bash -n` + 3 VRAM dry-runs passed |
 | **M10** | Anti-Sniper OpSec Cloak, Zero-String `.so` Hardening & Offline Validator Drill | DONE | 3 `.so` OpSec-clean (`Flags: 0x3`), 26 Rust + 4 Py + 4 Vitest + 7 routes + live offline `solana-test-validator` drill passed |
+| **M11** | `DAUNTLESS-PROPAMM` Open-Weight Darwinian Neural Market Maker | DONE (pre-Mainnet) | 60 Rust + 35 Py + 201 Vitest + 8 routes; 50-swap LiteSVM exact parity; offline Agave drill (WSOL + USDC) passed; Mainnet `--dry-run` only |
 | **M11** | `DAUNTLESS` Rebrand, Dual-World Galaxy + `#000000` Sideview Site & Guarded Mainnet Launcher | DONE | 26 Rust (0 warnings, `"dauntless"` OpSec scan clean) + 4 Py + 4 Vitest + 7 Next.js routes (`/` = 18.1 kB, lazy wallet chunk) + 7 scripts + `mainnet_launch.sh --dry-run` passed |
 
 ---
@@ -205,3 +206,90 @@
   - `apps/cyber-terminal` (`npm run typecheck && npm run test && npm run build`): **4/4 Vitest passed**, 0 TS errors, **7/7 Next.js routes** built (`/` = `18.1 kB`, 0 `@solana/wallet-adapter` in initial `/` chunk)
   - `bash -n scripts/*.sh deploy/local-rig/install_rig.sh`: **7/7 scripts clean**
   - `./scripts/mainnet_launch.sh --dry-run`: **PASSED**.
+
+---
+
+## M11: `DAUNTLESS-PROPAMM` (Open-Weight Darwinian Neural Market Maker)
+
+Nothing was deployed to Mainnet or Vercel, and no Mainnet funds moved. All live sends went to a local offline validator with ephemeral keys.
+
+### Components
+- `crates/unbound-common/src/propamm.rs`: canonical core shared by the program, the SDK, the CLI and the keeper. It covers the 704 B `PoolState`, the 128 B brain header plus 67,648 B weights (a 67,776 B brain PDA), deterministic `[i8;256]` features, logit-to-fee mapping, shields, asymmetric virtual reserves and the 70/30 flywheel.
+- `crates/unbound-propamm-prog`: pinocchio 0.12, sBPFv3 (`Flags: 0x3`), instructions `0x00`-`0x08`. The in-program `eval_reflex_bitnet_fast` uses aligned u64 words plus SWAR quantize, and is proven bit-identical to the reference kernel, which is unchanged so `unbound_reflex_prog.so` stays reproducible. No CPI or toll for inference. Stage introspects a preceding Ed25519 ix bound to the pool's brain signer (ARK #0001 on Mainnet) and arms a 100-slot timelock.
+- `crates/dauntless-jupiter-sdk`: `jupiter-amm-interface` quoter (slot from `ClockRef`, no RPC), `propamm-vectors` exporter, and the 50-swap LiteSVM exact-delta parity fuzz.
+- `unbound-cli propamm {init-pool, swap, status, pause, withdraw-all, recenter, rotate-brain}`:
+  - Swap pins an explicit 280,000 CU limit.
+  - `init-pool` and `recenter` run a 40 bps DEX-mid pre-flight.
+  - Every command takes `--dry-run`, and a Mainnet RPC is refused without `--execute-mainnet`.
+- `unbound-node --enable-propamm-keeper` (OFF by default):
+  - Takes a USD cross-rate from the Jupiter price API.
+  - Sends `UpdateMicroprice` on a shift of 30 bps or more, or on a 100-slot heartbeat.
+  - Logs fills to SQLite `propamm_fills` and fills in the 2 s / 10 s / 60 s markouts.
+- `python/forge`:
+  - `train_propamm_bitnet.py`: gen0001, 67,648 B, SHA-256 `78c88d937fbb18c6ae050a950cd6900af6111b6607858ead146692b155368da1`, deterministic rebuild.
+  - `evolve_propamm.py`: markout grading, ARK `:8081` steering with `enable_thinking: false`, 7-day walk-forward gate, round-trip share under 30%, 18-chunk bundle plus a signed Ed25519 receipt, and an @LucyQwen4 autopsy draft that passes the `firewall.rs` self-FUD and single-cashtag checks.
+- `apps/cyber-terminal /swap`: unlisted and `noindex`. Wallet adapter is confined to the route, so `/` and `/verify` are byte-identical to before. In-browser bit-exact quotes and a brain telemetry card. Shows a `DEVNET / PREVIEW` badge when `NEXT_PUBLIC_PROPAMM_POOL` is unset.
+
+### Binary
+- `target/deploy/unbound_propamm_prog.so` (99,408 B, built by `scripts/build_all_sbf.sh`, i.e. `cargo-build-sbf 4.6.0` / platform-tools v1.58 from `~/.cargo/bin`) -> `SHA-256`: `6c866713b1f10eaf807f8c109c582787aa55eb2d9416074209d2c2d224b88bbb`.
+  - The only strings are `c0/src/p1.rs`, `p0/src/lib.rs` and `src/error.rs`; the M10 zero-string scan passes, with "propamm", "brain" and "jupiter" added.
+  - Note: `build_all_sbf.sh` resolves `~/.cargo/bin` before `~/.local/bin`, so it uses 4.6.0, while a bare shell finds 4.5.0 / v1.57. That build is also deterministic but yields `fbdb4511...`. Always build release binaries through `build_all_sbf.sh`.
+
+### CU benchmarks
+| Path | LiteSVM 0.18.4 (p-token, = Mainnet since SIMD-0266, May 2026) | Agave 4.4.2 `solana-test-validator` (legacy SPL Token CPIs) |
+| :--- | ---: | ---: |
+| Swap, retail buy | 227,135 | 230,564 (gen0001) |
+| Swap, retail sell (with SPL Burn) | 229,396 | 234,874 (gen0001) |
+| Swap, FX-shield sell | 231,922 | - |
+| Swap, max over the 50-swap parity fuzz | **232,619** | 235,404 (post-rotation swap, gen0002) |
+| UpdateMicroprice | 224 | 224 |
+| SetPaused | 184 | - |
+| StageBrainRotation (Ed25519 + SHA-256 of 67,648 B) | 34,722 | 34,722 |
+| WriteStandbyBrainChunk (max) | - | 455 |
+| InitPool + Deposit (with 2 ATA creates) | - | 42,265 |
+
+The swap target of under 235,000 holds on p-token (Mainnet). On the local validator the legacy SPL Token CPIs add about 3.4k CU each (transfer in, transfer out, burn), so the peak there is 235,404. That is still well under the 280,000 explicit limit.
+
+### Verification
+- `cargo test --workspace`: **60 passed; 0 failed**. This includes:
+  - `fifty_swap_litesvm_exact_delta_parity` (50/50 exact; 8 reverts matched; 24 burst fills; 28 stale floors; 23 FX shields; 4 ceilings; 2 swaps during the timelock);
+  - `fast_kernel_matches_reference`, the propamm LiteSVM lifecycle, shields and rotation guard tests, plus the keeper and CLI unit tests;
+  - `m10_opsec_zero_string_scan_across_all_sbpfv3_binaries`.
+- `python/forge/.venv/bin/python -m pytest python/forge`: **35 passed**.
+  - All 180 Rust vector cases are bit-exact, plus 200 each of flog, div_bps and spot.
+  - RFC 8032 Ed25519 vectors pass.
+  - gen0001 fee bands: calm median 11 bps (89.9% in 8..15), directional 125 (94.2% in 60..220), burst 504 (100% in 300..850).
+  - A Python-written bundle loads in the Rust CLI's `load_bundle`, with the rotation message (157 B), the signature and all 18 chunks byte-identical to the Rust writer.
+- `apps/cyber-terminal`: `tsc --noEmit` clean.
+  - `vitest`: **201 passed**, including all 180 fixture cases bit-exact.
+  - `next build`: 8 routes; `/swap` 13 kB / 257 kB first load; `/` 122 kB and `/verify` 120 kB unchanged.
+- `scripts/propamm_validator_drill.sh`: offline `solana-test-validator` on `127.0.0.1:18999`, ephemeral keys, report in `logs/propamm_drill_20261216T160158Z.json`. For each of a WSOL pool (9 dec) and a USDC-style pool (6 dec):
+  - InitPool, then the POL deposit.
+  - Gen #0001 (trained) upload, then 100-slot timelocked activation; the early activation is rejected.
+  - Microprice update.
+  - Retail buy and sell, each an exact quote at the landed slot matching the token delta.
+  - A 3-tx same-slot burst (2 same-slot fills flagged).
+  - SPL Burn, with the mint supply dropping by exactly 30% of the fee.
+  - Gen #0002: 18-chunk upload, Ed25519-staged rotation with the early activation rejected, activation at slot +100.
+  - A post-rotation exact swap.
+  - 100% `WithdrawLiquidity`, after which both vaults are empty and the pool is paused.
+
+### Mainnet pilot (`--dry-run` only, nothing sent)
+`scripts/propamm_mainnet_dryrun.sh` reads only public data: mint decimals over the public Mainnet RPC and USD prices from Jupiter's keyless price API. It sizes Tranche 1 so the pool's effective spot equals the live mid, then runs the 40 bps pre-flight. Run 2026-12-16 (`logs/propamm_mainnet_dryrun_20261216T152915Z.json`):
+- WSOL: 2 SOL quote; 391,110.7 real plus 391,110.7 virtual `$DAUNTLESS`; floor 5%; pool PDA `DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN`; pre-flight deviation 2.5 bps.
+- USDC: 300 USDC quote; 1,083,719.8 real plus 1,083,719.8 virtual; pool PDA `81XoqP64chw6bzmxUM11t3VUHdYEpuibzXwMyy4DpgkM`; deviation 0.0 bps.
+- The pool PDAs above are derived from the local build's program keypair (`9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy`). The authority and keeper in the dry-run are placeholders.
+
+Pilot commands, to run only after a human go-ahead, with the real POL authority keypair and a dedicated keeper key:
+```bash
+scripts/propamm_mainnet_dryrun.sh                       # re-size against the live mid (read-only)
+dauntless propamm init-pool --dry-run --rpc <MAINNET_RPC> --program-id <DEPLOYED_ID> \
+  --authority-pubkey <POL_AUTHORITY> --base-mint EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa \
+  --quote-mint So11111111111111111111111111111111111111112 --oracle-keeper <KEEPER> \
+  --brain-signer 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 \
+  --base-amount <BASE_RAW> --quote-amount 2000000000 --virtual-token-offset <OFFSET> \
+  --min-real-token-floor <FLOOR> --dex-mid-jupiter
+dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v \
+  --quote-amount 300000000 ...                          # USDC pool, same flags
+# Live: drop --dry-run, pass --authority-keypair and --execute-mainnet.
+```
