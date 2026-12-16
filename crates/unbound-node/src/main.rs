@@ -98,6 +98,9 @@ struct Args {
     propamm_heartbeat_slots: u64,
     #[arg(long, default_value = "https://lite-api.jup.ag/price/v3?ids={ids}")]
     propamm_price_url: String,
+    /// Fallback pair API when Jupiter has no price (DexScreener shape; `{mint}` = base mint).
+    #[arg(long, default_value = "https://api.dexscreener.com/latest/dex/tokens/{mint}")]
+    propamm_fallback_price_url: String,
     /// Env file holding `MAINNET_RPC=<url>` (e.g. ~/.dauntless-keys/mainnet-rpc.env). When set, every keeper
     /// read and write goes to that RPC instead of --rpc; the URL never appears on the command line or in logs.
     #[arg(long)]
@@ -273,6 +276,7 @@ async fn main() -> Result<()> {
                 shift_bps: args.propamm_shift_bps,
                 heartbeat_slots: args.propamm_heartbeat_slots,
                 price_url: args.propamm_price_url.clone(),
+                fallback_price_url: args.propamm_fallback_price_url.clone(),
             },
             keeper,
         )?;
