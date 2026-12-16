@@ -98,7 +98,13 @@ def test_synthetic_weights_port(vectors: dict) -> None:
 
 
 def test_fixture_cases_bit_exact(vectors: dict) -> None:
-    assert len(vectors["cases"]) == 180
+    assert len(vectors["cases"]) == 216  # 180 rolling cases + 36 oracle-age sweep cases
+    ages = set()
+    for c in vectors["cases"]:
+        p = pc.PoolState.load(bytes.fromhex(c["pool_hex"]))
+        if p.oracle_price():
+            ages.add(int(c["slot"]) - p.oracle_updated_slot)
+    assert {639, 640, 900, 901} <= ages  # healthy edge, thermometer step, floor edge, past floor
     ok = check_vectors(vectors)
     assert ok == sum(1 for c in vectors["cases"] if "ok" in c["result"])
 
@@ -173,16 +179,40 @@ def test_gen0001_rust_vectors_bit_exact(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_gen0001_calibration_bands() -> None:
-    from train_propamm_bitnet import BANDS, class_report, heldout_samples
+@pytest.fixture(scope="module")
+def gen0001_heldout():
+    from train_propamm_bitnet import heldout_samples
 
-    rep = class_report(heldout_samples(GEN0001.read_bytes()))
+    return heldout_samples(GEN0001.read_bytes())
+
+
+def test_gen0001_calibration_bands(gen0001_heldout) -> None:
+    """Bands hold on healthy heartbeat ages (oracle age 0..=600)."""
+    from train_propamm_bitnet import BANDS, HEALTHY_AGE_MAX, class_report
+
+    rep = class_report([s for s in gen0001_heldout if s.oracle_age <= HEALTHY_AGE_MAX])
     for cls, (lo, hi) in BANDS.items():
         r = rep[cls]
         print(cls, r)
         assert r["n"] >= 100, cls
         assert lo <= r["median"] <= hi, (cls, r)
         assert r["in_band_share"] >= 0.8, (cls, r)
+
+
+def test_gen0001_oracle_age_step(gen0001_heldout) -> None:
+    """No age penalty below the 640-slot thermometer step; +125 bps surge (calm ~136,
+    directional ~250) at ages 640..=900."""
+    from train_propamm_bitnet import STALE_STEP_AGE, age_report
+
+    rep = age_report(gen0001_heldout)
+    print(rep)
+    for cls in ("calm", "directional"):
+        assert abs(rep[cls]["601-639"] - rep[cls]["0-600"]) <= 3, (cls, rep[cls])
+    assert 120 <= rep["calm"]["640-900"] <= 150, rep["calm"]
+    assert 235 <= rep["directional"]["640-900"] <= 265, rep["directional"]
+    assert rep["burst"]["640-900"] >= rep["burst"]["0-600"], rep["burst"]
+    assert all(s.oracle_age <= 900 for s in gen0001_heldout)
+    assert any(s.oracle_age >= STALE_STEP_AGE for s in gen0001_heldout)
 
 
 # ---------------------------------------------------------------------------

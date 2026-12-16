@@ -11,7 +11,12 @@ is what the program would build on chain:
 - same-slot bursts: sandwiches (front-run, victims, back-run) and same-side sweeps; every fill
   after the first in its slot is labelled burst.
 
-The oracle is refreshed to the pre-trade spot before every fill (fresh, never stale).
+The oracle price is set to the pre-trade spot before every fill, but its age is sampled per fill
+over 0..=900 slots: 70% healthy heartbeat ages (0..=600), 30% degraded (601..=900). The staleness
+thermometer only resolves one boundary in 600..900 (bit 6 of block C, age >= 640), so the
+"ramp toward the 250 bps stale shield" is realised as one step: ages >= 640 add a +125 bps surge
+(calm ~136, directional ~250 bps), younger ages add nothing. Past `max_oracle_staleness_slots`
+the program's own 250 bps floor takes over.
 
 Model: L1/L2 are fixed sparse ternary random projections over the 128 state features (the ring
 block [128, 256) is ignored by L1, so the training data does not depend on the brain that
@@ -62,6 +67,14 @@ TARGETS = {
 }
 SURGE_OFF_LOGIT = -2400  # anything <= -2048 maps to zero surge
 
+# Oracle age sampling and the stale step.
+HEALTHY_AGE_MAX = 600
+STALE_AGE_MAX = 900
+DEGRADED_SHARE = 0.30
+STALE_BIT_FEATURE = 110  # block C staleness thermometer bit 6: stale_q > 40 <=> age >= 640
+STALE_STEP_AGE = 640
+STALE_SURGE_BPS = 125.0
+
 
 # ---------------------------------------------------------------------------
 # Logit <-> term helpers
@@ -83,9 +96,11 @@ def slope_to_logit(mult: float) -> float:
     return (q32 - pc.SLOPE_MIN_Q32) / (pc.SLOPE_MAX_Q32 - pc.SLOPE_MIN_Q32) * 4096 - 2048
 
 
-def target_logits(label: str, quote_to_base: bool, skew_bps: int) -> List[int]:
+def target_logits(label: str, quote_to_base: bool, skew_bps: int, stale: bool = False) -> List[int]:
     """Logits that realise the class target exactly (used to drive the simulator)."""
     base, surge, slope, conf = TARGETS.get(label, TARGETS["calm"])
+    if stale:
+        surge = max(surge, STALE_SURGE_BPS)
     fl = int(round(fee_to_logit(base)))
     sl = int(round(slope_to_logit(slope)))
     su = int(round(surge_to_logit(surge)))
@@ -108,6 +123,7 @@ class Sample:
     neural_fee_bps: int = 0
     fee_bps: int = 0
     flags: int = 0
+    oracle_age: int = 0
 
 
 LogitFn = Callable[[List[int], "pc.PreTrade", str, bool], List[int]]
@@ -125,16 +141,23 @@ class Sim:
         self.held_base = 0
         self.samples: List[Sample] = []
 
-    def refresh_oracle(self) -> None:
+    def sample_age(self) -> int:
+        if self.rng.random() < DEGRADED_SHARE:
+            return int(self.rng.integers(HEALTHY_AGE_MAX + 1, STALE_AGE_MAX + 1))
+        return int(self.rng.integers(0, HEALTHY_AGE_MAX + 1))
+
+    def refresh_oracle(self) -> int:
+        age = self.sample_age()
         self.pool.set_oracle_price(self.pool.spot_q64())
-        self.pool.oracle_updated_slot = self.slot
+        self.pool.oracle_updated_slot = max(0, self.slot - age)
+        return age
 
     def advance(self, lo: int, hi: int) -> None:
         self.slot += int(self.rng.integers(lo, hi + 1))
 
     def trade(self, quote_to_base: bool, size_bps: float, label: str, kind: str = "") -> Optional["pc.SwapQuote"]:
         pool = self.pool
-        self.refresh_oracle()
+        age = self.refresh_oracle()
         real_in = pool.reserve_quote if quote_to_base else pool.reserve_base
         amount = max(1, int(real_in * size_bps / 10_000))
         try:
@@ -146,14 +169,14 @@ class Sim:
             logits = self.logit_fn(feats)
         else:
             tl = label if label in TARGETS else "calm"
-            logits = target_logits(tl, quote_to_base, pre.skew_bps)
+            logits = target_logits(tl, quote_to_base, pre.skew_bps, stale=feats[STALE_BIT_FEATURE] > 0)
         try:
             q = pc.price_with_logits(pool, logits, pre, amount, quote_to_base)
             pc.apply_swap(pool, self.slot, q)
         except pc.PropError:
             return None
         self.samples.append(Sample(feats, quote_to_base, label, kind, pre.skew_bps,
-                                   q.neural_fee_bps, q.fee_bps, q.flags))
+                                   q.neural_fee_bps, q.fee_bps, q.flags, age))
         return q
 
     # -- episode building blocks -------------------------------------------
@@ -240,6 +263,8 @@ N_SAMESLOT_L1 = 4  # L1 units: +1 unless the fill shares its slot with the previ
 N_SAMESLOT_L2 = 8  # L2 copies of the same-slot detector
 N_FLAG_L1 = 2  # L1 units each for "same-slot reversal" (feature 80) and "same-slot burst" (88)
 N_FLAG_L2 = 8  # L2 copies of each
+N_STALE_L1 = 2  # L1 units on the age >= 640 staleness bit
+N_STALE_L2 = 3  # L2 copies; 3 lets one surge logit carry both reversal (440) and stale (125) exactly
 N_DIR_L2 = 96  # L2 bagged "aligned one-sided flow" detectors
 MAX_DETECTOR_ROWS = 24_000
 DIR_POS_WEIGHT = 0.2  # class weight of positives when fitting them (calm errors cost more)
@@ -272,6 +297,10 @@ def make_hidden(X_state: np.ndarray, labels: np.ndarray, seed: int) -> Tuple[np.
             w1[n, feat] = 1
             w1[n, feat + 1] = 1
             n += 1
+    stale_l1 = n
+    for _ in range(N_STALE_L1):
+        w1[n, STALE_BIT_FEATURE] = 1  # +-127 -> +-1 exactly (threshold 0)
+        n += 1
     first_random = n
     for n in range(first_random, pc.H1_DIM):
         blocks = rng.choice(n_blocks, size=int(rng.integers(1, 4)), replace=False)
@@ -297,6 +326,9 @@ def make_hidden(X_state: np.ndarray, labels: np.ndarray, seed: int) -> Tuple[np.
         for i in range(N_FLAG_L2):
             w2[m, N_BIAS_L1 + N_SAMESLOT_L1 + f * N_FLAG_L1 + (i % N_FLAG_L1)] = 1
             m += 1
+    for i in range(N_STALE_L2):
+        w2[m, stale_l1 + (i % N_STALE_L1)] = 1
+        m += 1
 
     # Bagged directional detectors. One weighted Gram matrix over all L1 units; each detector
     # solves a ridge on its own random half of the units (no per-detector n x d temporaries).
@@ -479,6 +511,9 @@ def build_targets(ds: Dataset) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         if key == "burst":
             Y[i, 2] = surge_to_logit(surge)
             Y[i, 3] = surge_to_logit(surge)
+        elif ds.X[i, STALE_BIT_FEATURE] > 0:
+            Y[i, 2] = SURGE_OFF_LOGIT
+            Y[i, 3] = surge_to_logit(STALE_SURGE_BPS)
         else:
             Y[i, 2] = Y[i, 3] = SURGE_OFF_LOGIT
         M[i, 2] = M[i, 3] = 1
@@ -507,7 +542,8 @@ def train(train_ds: Dataset, seed: int) -> Tuple[bytes, Dict]:
     same0 = 0
     rev0 = same0 + N_SAMESLOT_L2
     burst0 = rev0 + N_FLAG_L2
-    dir0 = burst0 + N_FLAG_L2
+    stale0 = burst0 + N_FLAG_L2
+    dir0 = stale0 + N_STALE_L2
     dir1 = dir0 + N_DIR_L2
 
     # Base fee logits [0] buy / [1] sell: sum of the directional detectors, mapped so the median
@@ -524,13 +560,24 @@ def train(train_ds: Dataset, seed: int) -> Tuple[bytes, Dict]:
         s3[k] = max(1, int(round(sc)))
         b3[k] = int(round(y_calm - s3[k] * a_calm))
 
-    # Surge logits: [2] same-side burst copies, [3] same-slot reversal copies (exact detectors).
+    # Surge logits: [2] same-side burst copies, [3] same-slot reversal copies plus the stale copies
+    # (all exact +-1 detectors).
     on, off = surge_to_logit(TARGETS["burst"][1]), SURGE_OFF_LOGIT
-    for k, lo_i in ((2, burst0), (3, rev0)):
-        w3[k, lo_i:lo_i + N_FLAG_L2] = 1
-        sc = int(np.ceil((on - off) / (2 * N_FLAG_L2)))
-        s3[k] = sc
-        b3[k] = int(round(on - sc * N_FLAG_L2))
+    w3[2, burst0:burst0 + N_FLAG_L2] = 1
+    sc = int(np.ceil((on - off) / (2 * N_FLAG_L2)))
+    s3[2] = sc
+    b3[2] = int(round(on - sc * N_FLAG_L2))
+    # [3]: sum = rev (+-8) + stale (+-3). Pin "reversal, not stale" to `on` and "stale, not
+    # reversal" to the stale surge exactly; check "neither" maps to zero surge.
+    w3[3, rev0:rev0 + N_FLAG_L2] = 1
+    w3[3, stale0:stale0 + N_STALE_L2] = 1
+    st = surge_to_logit(STALE_SURGE_BPS)
+    r, k3 = N_FLAG_L2, N_STALE_L2
+    s3[3] = int(round((on - st) / (2 * (r - k3))))
+    b3[3] = int(round(st + s3[3] * (r - k3)))
+    assert s3[3] * (-r - k3) + b3[3] <= -2048, "neither reversal nor stale must map to zero surge"
+    assert s3[3] * (k3 - r) + b3[3] == round(st), "stale alone must hit the stale surge exactly"
+    assert abs(s3[3] * (r - k3) + b3[3] - on) < 1.0, "reversal alone must keep the burst surge"
 
     losses = {}
     # Slopes and telemetry: generic ternary fit over all L2 units.
@@ -590,6 +637,23 @@ def class_report(samples: Sequence[Sample]) -> Dict[str, Dict]:
     return rep
 
 
+def age_report(samples: Sequence[Sample]) -> Dict[str, Dict[str, float]]:
+    """Median neural fee per class and oracle-age bucket (healthy 0..600, the unresolved
+    601..639 slice, and the stale step 640..900)."""
+    buckets = (("0-600", 0, HEALTHY_AGE_MAX), ("601-639", HEALTHY_AGE_MAX + 1, STALE_STEP_AGE - 1),
+               ("640-900", STALE_STEP_AGE, STALE_AGE_MAX))
+    out: Dict[str, Dict[str, float]] = {}
+    for cls in CLASSES:
+        row = {}
+        for name, lo, hi in buckets:
+            v = [s.neural_fee_bps for s in samples if s.label == cls and lo <= s.oracle_age <= hi]
+            if v:
+                row[name] = float(np.median(v))
+                row[name + "_n"] = len(v)
+        out[cls] = row
+    return out
+
+
 def bands_ok(rep: Dict[str, Dict], min_share: float = 0.8) -> bool:
     for cls in CLASSES:
         r = rep.get(cls)
@@ -629,6 +693,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for cls, r in rep.items():
         print(f"  {cls:12s} n={r['n']:5d} p5={r['p5']:6.1f} median={r['median']:6.1f} p95={r['p95']:6.1f} "
               f"in_band={r.get('in_band_share', '-')} fx_shield={r['fx_shield_share']}")
+    healthy = [s for s in held if s.oracle_age <= HEALTHY_AGE_MAX]
+    rep = class_report(healthy)
+    print(f"[heldout] calibration on healthy-age fills (0..{HEALTHY_AGE_MAX}): {len(healthy)}")
+    for cls, r in rep.items():
+        print(f"  {cls:12s} n={r['n']:5d} median={r['median']:6.1f} in_band={r.get('in_band_share', '-')}")
+    ages = age_report(held)
+    print("[heldout] median neural fee by oracle age:")
+    for cls, row in ages.items():
+        print(f"  {cls:12s} " + "  ".join(f"{k}: {v:6.1f} (n={row[k + '_n']})" for k, v in row.items() if not k.endswith("_n")))
     ok = bands_ok(rep)
     print(f"[heldout] bands {'OK' if ok else 'MISSED'}")
 
@@ -637,7 +710,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sha = hashlib.sha256(blob).hexdigest()
     print(f"[export] {args.out} {len(blob)} bytes sha256={sha}")
     if args.report_json:
-        args.report_json.write_text(json.dumps({"sha256": sha, "report": rep, "fit": info}, indent=2))
+        args.report_json.write_text(json.dumps({"sha256": sha, "report": rep, "by_oracle_age": ages, "fit": info}, indent=2))
     return 0 if ok else 1
 
 

@@ -143,7 +143,7 @@ describe("propamm constants and layout", () => {
 
   it("preview pools are the fixture pools", () => {
     expect(hex(previewPoolBytes("SOL"))).toBe(V.cases[0].pool_hex);
-    expect(hex(previewPoolBytes("USDC"))).toBe(V.cases[90].pool_hex);
+    expect(hex(previewPoolBytes("USDC"))).toBe(V.cases[108].pool_hex); // pool 1 starts after pool 0 + its 18 age-sweep cases
   });
 });
 

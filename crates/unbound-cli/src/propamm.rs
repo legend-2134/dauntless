@@ -79,16 +79,24 @@ pub enum PropammCmd {
         /// (Deposit/Recenter do not change it). Pair with the keeper heartbeat: <= 2/3 of this.
         #[arg(long, default_value_t = DEFAULT_MAX_ORACLE_STALENESS_SLOTS)]
         max_oracle_staleness_slots: u32,
-        /// Raw base units to deposit (Tranche 1 POL).
-        #[arg(long)]
-        base_amount: u64,
+        /// Raw base units to deposit (Tranche 1 POL). Derived when --ceiling-multiple is given.
+        #[arg(long, required_unless_present = "ceiling_multiple")]
+        base_amount: Option<u64>,
         /// Raw quote units to deposit.
         #[arg(long)]
         quote_amount: u64,
-        #[arg(long)]
-        virtual_token_offset: u64,
-        #[arg(long)]
-        min_real_token_floor: u64,
+        #[arg(long, required_unless_present = "ceiling_multiple")]
+        virtual_token_offset: Option<u64>,
+        #[arg(long, required_unless_present = "ceiling_multiple")]
+        min_real_token_floor: Option<u64>,
+        /// Size the pool from --quote-amount and the live mid instead: the constant-product price
+        /// at which real $DAUNTLESS reaches the floor is `ceiling_multiple` x spot (a lower bound;
+        /// fees only raise it). 1.62 -> ~22.6% real / ~77.4% virtual base.
+        #[arg(long, conflicts_with_all = ["base_amount", "virtual_token_offset", "min_real_token_floor"])]
+        ceiling_multiple: Option<f64>,
+        /// With --ceiling-multiple: the real-token floor as a share of the real base deposit.
+        #[arg(long, default_value_t = 500)]
+        real_floor_bps: u16,
         #[command(flatten)]
         mid: MidArgs,
         /// Allow quote mints other than WSOL/USDC (local drills only).
@@ -216,6 +224,8 @@ pub async fn run(cmd: PropammCmd) -> Result<()> {
             quote_amount,
             virtual_token_offset,
             min_real_token_floor,
+            ceiling_multiple,
+            real_floor_bps,
             mid,
             allow_any_quote_mint,
             src_base,
@@ -227,10 +237,20 @@ pub async fn run(cmd: PropammCmd) -> Result<()> {
                 bail!("quote mint must be WSOL or USDC (pass --allow-any-quote-mint for local drills)");
             }
             let (auth_kp, authority) = signer_or_pubkey(authority_keypair.as_deref(), authority_pubkey.as_deref(), common.dry_run)?;
+            let base_mint_a = addr(&base_mint)?;
+            let decimals = c.mint_decimals_pair(&base_mint_a, &quote, common.dry_run).await?;
+            let (base_amount, virtual_token_offset, min_real_token_floor, sizing) = match ceiling_multiple {
+                Some(m) => {
+                    let mid_ui = resolve_mid(&c, &mid, &base_mint_a, &quote).await?;
+                    let z = size_for_ceiling(quote_amount, mid_ui, decimals, m, real_floor_bps)?;
+                    (z.base_raw, z.virtual_token_offset, z.min_real_token_floor, Some(z.to_json()))
+                }
+                None => (base_amount.unwrap(), virtual_token_offset.unwrap(), min_real_token_floor.unwrap(), None),
+            };
             let p = InitPlan {
                 program_id: c.program_id,
                 authority,
-                base_mint: addr(&base_mint)?,
+                base_mint: base_mint_a,
                 quote_mint: quote,
                 oracle_keeper: addr(&oracle_keeper)?,
                 brain_signer: addr(&brain_signer)?,
@@ -243,7 +263,6 @@ pub async fn run(cmd: PropammCmd) -> Result<()> {
                 src_base: src_base.as_deref().map(addr).transpose()?,
                 src_quote: src_quote.as_deref().map(addr).transpose()?,
             };
-            let decimals = c.mint_decimals_pair(&p.base_mint, &p.quote_mint, common.dry_run).await?;
             let preflight = spot_preflight(
                 &c,
                 &mid,
@@ -256,7 +275,7 @@ pub async fn run(cmd: PropammCmd) -> Result<()> {
             )
             .await?;
             let ixs = p.instructions();
-            c.execute("init-pool", ixs, auth_kp.as_ref().map(|k| vec![k]), ADMIN_CU_LIMIT, json!({ "preflight": preflight, "pool": p.pool().0.to_string(), "brains": [p.brain(0).0.to_string(), p.brain(1).0.to_string()], "base_vault": p.vaults().0.to_string(), "quote_vault": p.vaults().1.to_string() })).await?
+            c.execute("init-pool", ixs, auth_kp.as_ref().map(|k| vec![k]), ADMIN_CU_LIMIT, json!({ "preflight": preflight, "sizing": sizing, "max_oracle_staleness_slots": p.max_oracle_staleness_slots, "max_clip_bps": p.max_clip_bps, "pool": p.pool().0.to_string(), "brains": [p.brain(0).0.to_string(), p.brain(1).0.to_string()], "base_vault": p.vaults().0.to_string(), "quote_vault": p.vaults().1.to_string() })).await?
         }
         PropammCmd::Swap { common, pool, user_keypair, side, in_amount, slippage_bps, wrap_sol } => {
             let c = Client::new(&common)?;
@@ -835,12 +854,114 @@ async fn spot_preflight(
     Ok(report)
 }
 
+/// Quote per 1 base token (UI units) from `--dex-mid` or the Jupiter price API.
+async fn resolve_mid(c: &Client, mid: &MidArgs, base: &Address, quote: &Address) -> Result<f64> {
+    match (mid.dex_mid, mid.dex_mid_jupiter) {
+        (Some(m), _) => Ok(m),
+        (None, true) => jupiter_cross_mid(&c.http, base, quote).await,
+        (None, false) => bail!("--ceiling-multiple needs a mid: pass --dex-mid <quote per base> or --dex-mid-jupiter"),
+    }
+}
+
+/// Virtual-reserve sizing for a target price ceiling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CeilingSizing {
+    pub ceiling_multiple: f64,
+    pub mid_ui: f64,
+    pub quote_raw: u64,
+    pub effective_base_raw: u64,
+    pub base_raw: u64,
+    pub virtual_token_offset: u64,
+    pub min_real_token_floor: u64,
+    pub real_share: f64,
+    /// Constant-product price (UI) when real base reaches the floor: >= mid * multiple.
+    pub ceiling_price_ui: f64,
+}
+
+impl CeilingSizing {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ceiling_multiple": self.ceiling_multiple, "mid_ui": self.mid_ui, "quote_raw": self.quote_raw.to_string(),
+            "effective_base_raw": self.effective_base_raw.to_string(), "base_raw": self.base_raw.to_string(),
+            "virtual_token_offset": self.virtual_token_offset.to_string(), "min_real_token_floor": self.min_real_token_floor.to_string(),
+            "real_share": self.real_share, "virtual_share": 1.0 - self.real_share, "ceiling_price_ui": self.ceiling_price_ui,
+            "realised_multiple": self.ceiling_price_ui / self.mid_ui,
+        })
+    }
+}
+
+/// Sizes `(real base R, virtual offset V, floor F)` from the quote deposit and the mid so that the
+/// effective base `E = R + V` prices at the mid and the constant-product price at the floor,
+/// `spot * (E / (F + V))^2`, equals `ceiling_multiple * spot`:
+/// `s = sqrt(m)`, `f = floor share`, `R = E (s - 1) / (s (1 - f))`, `V = E - R`, `F = f R`.
+pub fn size_for_ceiling(quote_raw: u64, mid_ui: f64, decimals: (u8, u8), ceiling_multiple: f64, real_floor_bps: u16) -> Result<CeilingSizing> {
+    if !(ceiling_multiple.is_finite() && ceiling_multiple > 1.0) {
+        bail!("--ceiling-multiple must be > 1");
+    }
+    if !(mid_ui.is_finite() && mid_ui > 0.0) {
+        bail!("mid must be positive");
+    }
+    if real_floor_bps >= 10_000 {
+        bail!("--real-floor-bps must be < 10000");
+    }
+    let f = real_floor_bps as f64 / 10_000.0;
+    let s = ceiling_multiple.sqrt();
+    let e = quote_raw as f64 / 10f64.powi(decimals.1 as i32) / mid_ui * 10f64.powi(decimals.0 as i32);
+    if !(e >= 1.0 && e < (1u64 << 62) as f64) {
+        bail!("effective base {e} out of range");
+    }
+    let eff = e.round() as u64;
+    let base_raw = (e * (s - 1.0) / (s * (1.0 - f))).round() as u64;
+    if base_raw == 0 || base_raw > eff {
+        bail!("ceiling multiple {ceiling_multiple} gives real base {base_raw} outside (0, {eff}]");
+    }
+    let virtual_token_offset = eff - base_raw;
+    let min_real_token_floor = (base_raw as u128 * real_floor_bps as u128 / 10_000) as u64;
+    let at_floor = (min_real_token_floor + virtual_token_offset) as f64;
+    let spot_ui = effective_spot_ui(base_raw, quote_raw, virtual_token_offset, decimals);
+    let ceiling_price_ui = spot_ui * (eff as f64 / at_floor).powi(2);
+    Ok(CeilingSizing {
+        ceiling_multiple,
+        mid_ui,
+        quote_raw,
+        effective_base_raw: eff,
+        base_raw,
+        virtual_token_offset,
+        min_real_token_floor,
+        real_share: base_raw as f64 / eff as f64,
+        ceiling_price_ui,
+    })
+}
+
 /// `base_usd / quote_usd` from Jupiter's public price API.
 pub async fn jupiter_cross_mid(http: &reqwest::Client, base: &Address, quote: &Address) -> Result<f64> {
     let url = format!("https://lite-api.jup.ag/price/v3?ids={base},{quote}");
-    let v: Value = http.get(&url).timeout(Duration::from_secs(10)).send().await?.json().await?;
-    let px = |m: &Address| v[m.to_string()]["usdPrice"].as_f64().ok_or_else(|| anyhow!("no Jupiter price for {m}"));
-    Ok(px(base)? / px(quote)?)
+    let mut last = anyhow!("no attempt");
+    // The keyless API rate-limits (HTTP 429): back off and retry.
+    for attempt in 0..6u32 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(5 * attempt as u64)).await;
+        }
+        let v: Value = match http.get(&url).timeout(Duration::from_secs(10)).send().await {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last = e.into();
+                    continue;
+                }
+            },
+            Err(e) => {
+                last = e.into();
+                continue;
+            }
+        };
+        let px = |m: &Address| v[m.to_string()]["usdPrice"].as_f64();
+        match (px(base), px(quote)) {
+            (Some(b), Some(q)) if q > 0.0 => return Ok(b / q),
+            _ => last = anyhow!("no Jupiter price for {base}/{quote}: {}", v.to_string().chars().take(160).collect::<String>()),
+        }
+    }
+    Err(last)
 }
 
 pub async fn status(c: &Client, pool: &Address) -> Result<Value> {
@@ -1188,6 +1309,24 @@ mod tests {
         assert_eq!(ixs[2].data.len(), INIT_POOL_DATA_LEN);
         assert_eq!(ixs[3].data.len(), DEPOSIT_DATA_LEN);
         assert_eq!(ixs[0].accounts[1].pubkey, p.vaults().0);
+    }
+
+    #[test]
+    fn ceiling_sizing_matches_the_closed_form() {
+        // $DAUNTLESS at $0.0001384, SOL at $54.17: mid = 2.5549e-6 SOL per token; 18 SOL.
+        let mid = 0.0001384 / 54.17;
+        let z = size_for_ceiling(18_000_000_000, mid, (6, 9), 1.62, 500).unwrap();
+        assert!((z.real_share - 0.2256).abs() < 0.001, "{z:?}");
+        assert!((z.ceiling_price_ui / mid - 1.62).abs() < 1e-3, "{z:?}");
+        // Pool prices at the mid.
+        let spot = effective_spot_ui(z.base_raw, z.quote_raw, z.virtual_token_offset, (6, 9));
+        assert!((spot / mid - 1.0).abs() < 1e-9);
+        assert_eq!(z.min_real_token_floor, z.base_raw / 20);
+        // 1:1 (50/50) with a 5% floor stretches to ~3.63x.
+        let s = (1.0f64 / (0.05 * 0.5 + 0.5)).powi(2);
+        assert!((s - 3.628).abs() < 0.01);
+        assert!(size_for_ceiling(18_000_000_000, mid, (6, 9), 1.0, 500).is_err());
+        assert!(size_for_ceiling(18_000_000_000, mid, (6, 9), 1.62, 10_000).is_err());
     }
 
     #[test]

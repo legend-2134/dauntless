@@ -104,6 +104,41 @@ fn layout() -> Value {
     })
 }
 
+/// One standalone case (no state carried forward): features, logits, quote or error, post-pool.
+fn case_json(pool: &PoolState, weights: &[u8], brain: &BrainBlob, slot: u64, amount: u64, buy: bool) -> Value {
+    let mut f = [0i8; 256];
+    let feats_ok = build_features(pool, slot, amount, buy, &mut f).is_ok();
+    let logits = if feats_ok { eval_reflex_bitnet(weights, &f).unwrap().to_vec() } else { vec![] };
+    let (result, post) = match quote_exact_in(pool, brain, slot, amount, buy) {
+        Ok(q) => {
+            let mut after = *pool;
+            apply_swap(&mut after, slot, &q).unwrap();
+            (
+                json!({ "ok": {
+                    "out_amount": q.out_amount.to_string(),
+                    "fee_amount": q.fee_amount.to_string(),
+                    "burn_amount": q.burn_amount.to_string(),
+                    "retained_fee": q.retained_fee.to_string(),
+                    "fee_bps": q.fee_bps,
+                    "neural_fee_bps": q.neural_fee_bps,
+                    "base_fee_bps": q.terms.base_fee_bps,
+                    "surge_bps": q.terms.surge_bps,
+                    "slope_q32": q.terms.slope_q32.to_string(),
+                    "adverse_oracle_div_bps": q.adverse_oracle_div_bps,
+                    "flags": q.flags,
+                }}),
+                Value::String(pool_bytes(&after)),
+            )
+        }
+        Err(e) => (json!({ "err": format!("{e:?}") }), Value::Null),
+    };
+    json!({
+        "pool_hex": pool_bytes(pool), "slot": slot.to_string(), "in_amount": amount.to_string(),
+        "quote_to_base": buy, "features": if feats_ok { Value::from(f.to_vec()) } else { Value::Null },
+        "logits": logits, "result": result, "post_pool_hex": post,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = args.get(1).expect("usage: propamm-vectors <out.json> [weights.bin]");
@@ -218,6 +253,19 @@ fn main() {
                 "quote_to_base": buy, "features": if feats_ok { Value::from(f.to_vec()) } else { Value::Null },
                 "logits": logits, "result": result, "post_pool_hex": post,
             }));
+        }
+        // Oracle-age sweep (no RNG use, so every case above is unchanged): fresh price, staleness
+        // floor 900, ages across the healthy range, the 640-slot thermometer step, and past the floor.
+        for age in [0u64, 300, 600, 639, 640, 700, 900, 901, 1_500] {
+            for buy in [true, false] {
+                let mut p = pool;
+                p.max_oracle_staleness_slots = 900;
+                p.set_oracle_price(p.spot_q64().unwrap());
+                let s = slot + 2_000;
+                p.oracle_updated_slot = s - age;
+                let amount = if buy { p.reserve_quote / 400 } else { (p.reserve_base / 400).max(1) };
+                cases.push(case_json(&p, &weights, &brain, s, amount, buy));
+            }
         }
     }
 

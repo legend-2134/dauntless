@@ -27,6 +27,9 @@ done
 if [[ -z "${GEN1}" && -f "${ROOT}/python/forge/artifacts/gen0001_propamm_weights.bin" ]]; then
   GEN1="${ROOT}/python/forge/artifacts/gen0001_propamm_weights.bin"
 fi
+if [[ -z "${GEN2}" && -f "${ROOT}/python/forge/artifacts/gen0002_propamm_weights.bin" ]]; then
+  GEN2="${ROOT}/python/forge/artifacts/gen0002_propamm_weights.bin"
+fi
 
 for bin in solana-test-validator solana solana-keygen readelf curl sha256sum; do
   command -v "${bin}" >/dev/null 2>&1 || { echo "FATAL: ${bin} not on PATH" >&2; exit 1; }

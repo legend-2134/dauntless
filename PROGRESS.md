@@ -226,7 +226,7 @@ Nothing was deployed to Mainnet or Vercel, and no Mainnet funds moved. All live 
   - Sends `UpdateMicroprice` on a shift of 30 bps or more, or on a 100-slot heartbeat.
   - Logs fills to SQLite `propamm_fills` and fills in the 2 s / 10 s / 60 s markouts.
 - `python/forge`:
-  - `train_propamm_bitnet.py`: gen0001, 67,648 B, SHA-256 `78c88d937fbb18c6ae050a950cd6900af6111b6607858ead146692b155368da1`, deterministic rebuild.
+  - `train_propamm_bitnet.py`: gen0001, 67,648 B, SHA-256 `58fcabf4b4553d575a265ef69801759c45f21bfc8890ca0aa578acb4c31d9b1c` (retrained 2026-12-16 with oracle age 0..=900; superseded `78c88d93...`), deterministic rebuild.
   - `evolve_propamm.py`: markout grading, ARK `:8081` steering with `enable_thinking: false`, 7-day walk-forward gate, round-trip share under 30%, 18-chunk bundle plus a signed Ed25519 receipt, and an @LucyQwen4 autopsy draft that passes the `firewall.rs` self-FUD and single-cashtag checks.
 - `apps/cyber-terminal /swap`: unlisted and `noindex`. Wallet adapter is confined to the route, so `/` and `/verify` are byte-identical to before. In-browser bit-exact quotes and a brain telemetry card. Shows a `DEVNET / PREVIEW` badge when `NEXT_PUBLIC_PROPAMM_POOL` is unset.
 
@@ -301,3 +301,62 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
 - Brain caveat: oracle age is also a feature (`stale_q`). gen0001 was trained only on a fresh oracle, and its neural fee moves up to about 34 bps between age 0 and any age.
   - The difference between 100 and 600 slots is small: mean +2 bps, 95th percentile 23 bps, measured over 154 fixture states.
   - The next generation should sample oracle age from 0 up to the pool's staleness during training.
+
+### 2026-12-16 pre-Mainnet prep (zero Mainnet transactions)
+
+**1. gen0001 / gen0002 retrained with oracle age sampled over 0..=900 slots**
+- Sampling: 70% healthy ages 0..=600 and 30% degraded ages 601..=900; the oracle price is still the pre-trade spot.
+- Encoding limit: the on-chain staleness thermometer (`stale_q = flog(age)*2-32` against thresholds `-56..56`) has exactly one boundary inside 600..900, at **age >= 640**. A smooth 600-to-900 ramp would need a program change, which would break the frozen `6c866713...` binary. The ramp is therefore one step:
+  - an exact L2 detector on that bit adds **+125 bps** of surge, giving calm ~136 and directional ~250 bps;
+  - burst is unchanged or higher, because surge is the max of the two surge logits;
+  - past `max_oracle_staleness_slots` the program's own 250 bps floor applies.
+- gen0001 `58fcabf4b4553d575a265ef69801759c45f21bfc8890ca0aa578acb4c31d9b1c`; gen0002 (seed 2, used by the drill) `40b1be626e30e732e7d7b2b67b06203b001bee360990a53dab28190ef6e1a197`. Both are deterministic.
+- Held-out medians at healthy ages: calm 11 bps (90.6% in 8..15), directional 126 (96.1% in 60..220), burst 475 (100% in 300..850).
+- Median neural fee by oracle age:
+
+| Class | 0..600 | 601..639 | 640..900 |
+| :--- | ---: | ---: | ---: |
+| Calm | 11 | 11 | 136 |
+| Directional | 126 | 126 | 251 |
+| Burst | 475 | 477 | 504 |
+
+- Fixed-state sweep over 154 fixture states (fee change vs a fresh oracle):
+  - ages 0..639: median 0, max 5 bps (old gen0001: max 34-35 bps);
+  - ages 640..900: +124 bps.
+- Parity:
+  - `propamm-vectors` now appends a 36-case oracle-age sweep (ages 0, 300, 600, 639, 640, 700, 900, 901, 1500 x buy/sell x 2 pools, staleness 900), bringing the total to 216 cases. The original 180 cases are byte-identical.
+  - Python <-> Rust bit-exact on the synthetic fixture and on fresh gen0001 vectors.
+  - TS 239/239.
+  - pytest 36 passed (new `test_gen0001_oracle_age_step`).
+- Drill `logs/propamm_drill_20261216T171929Z.json` passed on `6c866713...` with the trained gen0001 and gen0002 (WSOL + USDC): every swap exact, Gen #0002 active after the timelock, 100% withdraw.
+
+**2. `init-pool --ceiling-multiple M [--real-floor-bps 500]`**
+- From the quote deposit and the live mid: `s = sqrt(M)`, `E = quote/mid`, `R = E (s-1)/(s (1-f))`, `V = E - R`, `F = f R`. The constant-product price when real base reaches the floor is `M x spot`. That is a lower bound: retained fees grow k.
+- M = 1.62 gives 22.6% real / 77.4% virtual. The old 1:1 sizing (50/50, 5% floor) stretches to x3.63.
+- `scripts/propamm_mainnet_dryrun.sh` (2026-12-16T17:22Z, `logs/propamm_mainnet_dryrun_20261216T172204Z.json`), staleness 900, live $DAUNTLESS $0.00010906, supply 999,834,856, spot mcap $109,040, SOL $53.60:
+
+| Config | Quote | Real $DAUNTLESS | Virtual | Floor | Ceiling x (CP / gen0001 sim) | Ceiling mcap (CP / sim) | Pre-flight | Pool PDA |
+| :--- | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :--- |
+| WSOL smoke | 2 SOL ($107) | 221,979 ($24) | 761,944 | 11,099 | 1.620 / 1.702 | $176,481 / $185,363 | 1.61 bps | `DSS6oCrC...R4eeN` |
+| WSOL Day-1 | 18 SOL ($965) | 1,995,983 ($218) | 6,851,219 | 99,799 | 1.620 / 1.701 | $176,643 / $185,476 | 0.00 bps | `DSS6oCrC...R4eeN` |
+| USDC Day-1 | 1,000 USDC | 2,067,735 ($226) | 7,097,510 | 103,387 | 1.620 / 1.702 | $176,644 / $185,534 | 0.00 bps | `81XoqP64...DpgkM` |
+
+- The two WSOL rows share one pool PDA (one pool per mint pair): the 18 SOL Day-1 row is the size after a `recenter` top-up of the smoke-test pool.
+- With gen0001 trading, retained fees lift the realised ceiling to about x1.70. Use about `--ceiling-multiple 1.54` if the realised ceiling, rather than the constant-product bound, should land at x1.62.
+
+**3. Binary and rent**
+- `./scripts/build_all_sbf.sh`: `unbound_propamm_prog.so` 99,408 B, `Flags: 0x3`, SHA-256 `6c866713b1f10eaf807f8c109c582787aa55eb2d9416074209d2c2d224b88bbb` (cargo-build-sbf 4.6.0); zero forbidden strings.
+- Mainnet rent (`getMinimumBalanceForRentExemption`, 2026-12-16):
+
+| Account | Bytes | SOL |
+| :--- | ---: | ---: |
+| ProgramData (ELF + 45 B, max-len exact) | 99,453 | 0.256421075 |
+| Program account | 36 | 0.000422300 |
+| PoolState PDA | 704 | 0.002142400 |
+| BrainSlot A PDA (full) | 67,776 | 0.174852800 |
+| BrainSlot B PDA (full) | 67,776 | 0.174852800 |
+| Base + quote vault ATAs | 2 x 165 | 0.001508950 |
+| **Total (program + one pool)** | | **0.610200325** |
+| Temporary deploy buffer (refunded) | 99,445 | 0.256400475 |
+
+- Deployer `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` holds 1.399218291 SOL and no SPL / Token-2022 accounts.
