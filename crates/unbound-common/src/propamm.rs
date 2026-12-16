@@ -966,7 +966,7 @@ pub fn synthetic_weights(seed: u64, blob: &mut [u8]) {
         state ^= state << 17;
         state
     };
-    let mut put = |blob: &mut [u8], off: usize, v: &[u8]| blob[off..off + v.len()].copy_from_slice(v);
+    let put = |blob: &mut [u8], off: usize, v: &[u8]| blob[off..off + v.len()].copy_from_slice(v);
     for n in 0..REFLEX_H1_DIM {
         let base = L1_WEIGHTS_OFFSET + n * 64;
         for w in 0..4 {

@@ -13,6 +13,10 @@ name = "unbound"
 path = "src/main.rs"
 
 [[bin]]
+name = "unbound-propamm-drill"
+path = "src/bin/unbound_propamm_drill.rs"
+
+[[bin]]
 name = "unbound-native-drill"
 path = "src/bin/unbound_native_drill.rs"
 
@@ -40,6 +44,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 unbound-blaster = { path = "../unbound-blaster" }
 unbound-common = { path = "../unbound-common" }
+dauntless-jupiter-sdk = { path = "../dauntless-jupiter-sdk" }
 wincode.workspace = true
 
 [dev-dependencies]

@@ -74,6 +74,26 @@ struct Args {
     oracle_payer_keypair: Option<PathBuf>,
     #[arg(long, default_value_t = 1500)]
     oracle_poll_ms: u64,
+    /// Opt-in DAUNTLESS-PROPAMM keeper: USD cross-rate microprice updates (>= 30 bps shift or
+    /// heartbeat) and 2 s / 10 s / 60 s fill markouts into SQLite. OFF by default.
+    #[arg(long, default_value_t = false)]
+    enable_propamm_keeper: bool,
+    #[arg(long)]
+    propamm_program_id: Option<String>,
+    #[arg(long, value_delimiter = ',', help = "Comma-separated PROPAMM pool PDAs to keep")]
+    propamm_pools: Vec<String>,
+    #[arg(long, help = "Dedicated oracle-keeper keypair (never deployer/treasury keys)")]
+    propamm_keeper_keypair: Option<PathBuf>,
+    #[arg(long, default_value = "propamm_markouts.sqlite")]
+    propamm_db: PathBuf,
+    #[arg(long, default_value_t = 2000)]
+    propamm_poll_ms: u64,
+    #[arg(long, default_value_t = unbound_node::propamm_keeper::DEFAULT_SHIFT_BPS)]
+    propamm_shift_bps: u64,
+    #[arg(long, default_value_t = unbound_node::propamm_keeper::DEFAULT_HEARTBEAT_SLOTS)]
+    propamm_heartbeat_slots: u64,
+    #[arg(long, default_value = "https://lite-api.jup.ag/price/v3?ids={ids}")]
+    propamm_price_url: String,
     #[arg(long, help = "Optional path to boot-attested ARK #0002 image GGUF (RealVisXL V5.0 Lightning)")]
     image_gguf: Option<PathBuf>,
     #[arg(long, help = "Frozen Solana Mainnet ManifestPDA for --image-gguf")]
@@ -175,6 +195,37 @@ async fn main() -> Result<()> {
     });
 
     let scheduler = GpuScheduler::new(args.max_gpu_slots, args.max_queue_depth);
+
+    if args.enable_propamm_keeper {
+        use unbound_node::propamm_keeper::{PropammKeeper, PropammKeeperConfig};
+        let program_id = Address::from_str(
+            args.propamm_program_id
+                .as_deref()
+                .expect("--propamm-program-id required with --enable-propamm-keeper"),
+        )?;
+        let pools = args.propamm_pools.iter().map(|p| Address::from_str(p)).collect::<Result<Vec<_>, _>>()?;
+        assert!(!pools.is_empty(), "--propamm-pools required with --enable-propamm-keeper");
+        let keeper = load_keypair_file(
+            args.propamm_keeper_keypair
+                .as_ref()
+                .expect("--propamm-keeper-keypair required with --enable-propamm-keeper"),
+        )?;
+        let k = PropammKeeper::new(
+            PropammKeeperConfig {
+                rpc_url: args.rpc.clone(),
+                program_id,
+                pools: pools.clone(),
+                db_path: args.propamm_db.clone(),
+                poll_interval: Duration::from_millis(args.propamm_poll_ms),
+                shift_bps: args.propamm_shift_bps,
+                heartbeat_slots: args.propamm_heartbeat_slots,
+                price_url: args.propamm_price_url.clone(),
+            },
+            keeper,
+        )?;
+        tokio::spawn(k.run_forever());
+        info!(program = %program_id, pools = pools.len(), "started opt-in PROPAMM keeper");
+    }
 
     if args.enable_oracle_worker {
         let oracle_prog = Address::from_str(

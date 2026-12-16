@@ -124,6 +124,12 @@ enum Command {
         #[arg(long)]
         payer_keypair: Option<PathBuf>,
     },
+    /// DAUNTLESS-PROPAMM neural market maker operations (init-pool, swap, status, pause,
+    /// withdraw-all, recenter, rotate-brain). All mutating commands accept --dry-run.
+    Propamm {
+        #[command(subcommand)]
+        sub: unbound_cli::propamm::PropammCmd,
+    },
     /// Submit an async 35B smart-contract oracle prompt request (`0x01 RequestInference`) via txv1.
     OracleAsk {
         #[arg(long)]
@@ -219,6 +225,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.cmd {
+        Command::Propamm { sub } => unbound_cli::propamm::run(sub).await?,
         Command::Pull {
             manifest,
             model,
