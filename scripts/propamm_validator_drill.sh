@@ -47,7 +47,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "[1/5] Building sBPFv3 program + drill binary..."
-cargo build-sbf --manifest-path "${ROOT}/crates/unbound-propamm-prog/Cargo.toml" --sbf-out-dir "${ROOT}/target/deploy" --arch v3 >/dev/null 2>&1
+# Same toolchain resolution as the canonical build (scripts/build_all_sbf.sh), so the drilled
+# binary is byte-identical to the one reported in PROGRESS.md.
+"${ROOT}/scripts/build_all_sbf.sh" >/dev/null 2>&1
 readelf -h "${SO}" | grep -q "Flags:.*0x3" || { echo "FATAL: not sBPFv3" >&2; exit 1; }
 if grep -aqiE 'unbound|dauntless|qwen|gguf|reflex|enclave|obliterat|propamm|brain|jupiter' "${SO}"; then
   echo "FATAL: OpSec string leak in ${SO}" >&2; exit 1
