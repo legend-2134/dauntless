@@ -360,3 +360,17 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
 | Temporary deploy buffer (refunded) | 99,445 | 0.256400475 |
 
 - Deployer `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` holds 1.399218291 SOL and no SPL / Token-2022 accounts.
+
+## 2026-12-16 Phase 1 — Mainnet program deploy (no pool yet)
+
+- Program **`9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy`**, ProgramData `5VFDQohZhnTffA3zuZqwSG6fcqH3m5FCnsB4pk5eaRSE`, slot 482344939.
+- Deploy tx `38HnckaEZ6afB4k4RnSFPpSBiqDwgbqQENwrofJzLAZQfiUXccUDJwTw4kuZFSiUMdokwY5LujtapP3tjg9Kjjao` (finalized).
+- Upgrade authority `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5` (not `--final`), `--max-len 115800`, rent 0.298630475 SOL.
+- On-chain dump: first 99,408 B hash to `6c866713b1f10eaf807f8c109c582787aa55eb2d9416074209d2c2d224b88bbb`, rest zero. Buffer closed; no open buffers.
+- Deployer after: 1.099611291 SOL (spent 0.299607 SOL). Keeper `E5e8MAYLeWucnECAZXysRNCc9NSKdEFeDu6BLxnxLR6d`: 0 SOL, needs funding.
+- Program keypair backed up outside the build folder (600).
+- Default program id now set in CLI `--program-id`, node `--propamm-program-id`, `dauntless_jupiter_sdk::PROGRAM_ID`, `/swap` `config.ts`.
+  The constant is deliberately NOT in `unbound-common`: that crate is compiled into the program and any edit
+  there (even an unused const) moves the `.so` hash off `6c866713…`.
+- WSOL pool (not initialised): PoolState `DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN`,
+  brains `8ZxBYEZyArCELEPSUv1fTEZRwDjM8PsCLtBxAQ4bAvmo` / `ASwANdf3AYGpXHWLjY7J6ULWkYkwUYgT35285L2RFppQ`.

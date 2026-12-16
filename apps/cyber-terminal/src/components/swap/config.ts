@@ -3,7 +3,9 @@
 export const RPC_URL = process.env.NEXT_PUBLIC_SOLANA_RPC || "https://api.devnet.solana.com";
 export const POOL_SOL = process.env.NEXT_PUBLIC_PROPAMM_POOL || "";
 export const POOL_USDC = process.env.NEXT_PUBLIC_PROPAMM_POOL_USDC || "";
-export const PROGRAM_ID = process.env.NEXT_PUBLIC_PROPAMM_PROGRAM || "";
+/** Deployed Solana Mainnet PROPAMM program (2026-12-16); override with NEXT_PUBLIC_PROPAMM_PROGRAM. */
+export const MAINNET_PROGRAM_ID = "9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy";
+export const PROGRAM_ID = process.env.NEXT_PUBLIC_PROPAMM_PROGRAM || MAINNET_PROGRAM_ID;
 
 /** Preview mode: no live pool configured, the card runs on fixture state. */
 export const IS_PREVIEW = !POOL_SOL;

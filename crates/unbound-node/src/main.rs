@@ -79,7 +79,8 @@ struct Args {
     /// heartbeat) and 2 s / 10 s / 60 s fill markouts into SQLite. OFF by default.
     #[arg(long, default_value_t = false)]
     enable_propamm_keeper: bool,
-    #[arg(long)]
+    /// Defaults to the deployed Mainnet program (same id as `dauntless_jupiter_sdk::PROGRAM_ID_STR`).
+    #[arg(long, default_value = "9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy")]
     propamm_program_id: Option<String>,
     #[arg(long, value_delimiter = ',', help = "Comma-separated PROPAMM pool PDAs to keep")]
     propamm_pools: Vec<String>,

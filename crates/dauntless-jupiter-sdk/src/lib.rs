@@ -23,6 +23,16 @@ use unbound_common::propamm::{
 pub use unbound_common::propamm;
 
 pub const LABEL: &str = "DAUNTLESS-PROPAMM";
+/// Deployed Solana Mainnet PROPAMM program (2026-12-16, slot 482344939, upgrade authority
+/// `95AJgLVTrJEWRTW8XeuRTj4v6EyCy4F3NEfWoeBH4QQ5`, `--max-len 115800`). Kept out of
+/// `unbound-common` on purpose: that crate is compiled into the program, and editing it shifts
+/// the reproducible `.so` hash away from the deployed `6c866713...`.
+pub const PROGRAM_ID_STR: &str = "9hdUfAVfN1qJJ5RLaoa2TjK48CkXAsHYjnPn2btoLbpy";
+/// [`PROGRAM_ID_STR`] as an address.
+pub const PROGRAM_ID: Address = Address::new_from_array([
+    0x81, 0x45, 0xf8, 0xe8, 0x34, 0x2a, 0x37, 0xc5, 0x31, 0x5c, 0xed, 0x05, 0x8e, 0x7e, 0xa3, 0xac,
+    0xf9, 0x26, 0xd7, 0x51, 0x0b, 0xd2, 0x2d, 0x6b, 0xaa, 0x7e, 0x26, 0x27, 0x38, 0x37, 0xfe, 0x5e,
+]);
 pub const SWAP_ACCOUNTS_LEN: usize = 9;
 
 /// Jupiter assigns a `Swap` variant when it lists a new venue; until then the router-facing
@@ -245,5 +255,16 @@ impl Amm for PropAmm {
 
     fn is_active(&self) -> bool {
         self.pool.paused == 0 && self.pool.active_generation > 0
+    }
+}
+
+#[cfg(test)]
+mod program_id_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn program_id_is_the_mainnet_deploy() {
+        assert_eq!(PROGRAM_ID, Address::from_str(PROGRAM_ID_STR).unwrap());
     }
 }

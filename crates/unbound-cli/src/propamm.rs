@@ -43,8 +43,8 @@ pub struct Common {
     /// Solana JSON-RPC URL.
     #[arg(long, default_value = "http://127.0.0.1:8899")]
     pub rpc: String,
-    /// PROPAMM program id (base58).
-    #[arg(long)]
+    /// PROPAMM program id (base58). Defaults to the deployed Mainnet program.
+    #[arg(long, default_value = dauntless_jupiter_sdk::PROGRAM_ID_STR)]
     pub program_id: String,
     /// Build, pre-flight and print the plan without sending anything.
     #[arg(long)]
@@ -1249,6 +1249,13 @@ pub fn ix_mint_to(mint: &Address, dst: &Address, authority: &Address, amount: u6
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mainnet_program_id_constants_agree() {
+        use std::str::FromStr;
+        let a = Address::from_str(dauntless_jupiter_sdk::PROGRAM_ID_STR).unwrap();
+        assert_eq!(a, dauntless_jupiter_sdk::PROGRAM_ID);
+    }
     use super::*;
 
     #[test]
