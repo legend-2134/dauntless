@@ -67,7 +67,7 @@ export const ARK_PROOFS: ArkProof[] = [
     key: "ark0001",
     label: "ARK #0001",
     modelId: 1,
-    model: "Qwen4-35B Obliterated (DAUNTLESS-35B)",
+    model: "DAUNTLESS-35B",
     manifestPda: "56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66",
     freezeTx:
       "4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3",
@@ -80,7 +80,7 @@ export const ARK_PROOFS: ArkProof[] = [
     ggufBytes: 21_428_825_280,
     sha256: "9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0",
     merkleRoot: "22bace2389578ff96291d87964c37bc1795bbfe6d29401d77c6a36174cd684b8",
-    outFile: "ark0001-qwen4-35b-obliterated.gguf",
+    outFile: "dauntless-35b.gguf",
     status: "in_progress",
     statusLabel: "FULL PULL IN PROGRESS",
     statusNote:

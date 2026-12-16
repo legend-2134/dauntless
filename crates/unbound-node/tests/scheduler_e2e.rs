@@ -25,6 +25,7 @@ use unbound_node::oracle_worker::{OracleWorker, OracleWorkerConfig, ORACLE_MAX_T
 use unbound_node::scheduler::{GpuScheduler, PriorityLane};
 use unbound_node::server::{build_router, NodeState};
 use unbound_node::tools::SandboxCapabilities;
+use unbound_node::x_receipts::{PublicReadRateLimiter, XReceiptStore};
 
 #[tokio::test]
 async fn m9_3tier_priority_lane_preemption_order() {
@@ -156,6 +157,9 @@ async fn m9_http_429_backpressure_and_v1_health_telemetry() {
         oracle_worker_enabled: true,
         seeder: None,
         sandbox_caps: SandboxCapabilities::detect(),
+        x_internal_token: None,
+        x_receipts: Arc::new(XReceiptStore::open(Path::new(":memory:")).unwrap()),
+        x_receipts_rate_limiter: Arc::new(PublicReadRateLimiter::new(60, Duration::from_secs(60))),
     });
 
     let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

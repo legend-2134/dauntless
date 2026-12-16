@@ -89,7 +89,7 @@ describe("UNBOUND-L1 Browser Ed25519 Receipt Verifier", () => {
     expect(badOutput.outputHashValid).toBe(false);
   });
 
-  it("enforces valid Qwen4 reasoning_effort values and rejects medium", () => {
+  it("enforces valid DAUNTLESS-35B reasoning_effort values and rejects medium", () => {
     expect(assertValidReasoningEffort("off")).toBe("off");
     expect(assertValidReasoningEffort("low")).toBe("low");
     expect(assertValidReasoningEffort("high")).toBe("high");

@@ -19,6 +19,7 @@ use unbound_node::oracle_worker::{OracleWorker, OracleWorkerConfig};
 use unbound_node::scheduler::GpuScheduler;
 use unbound_node::server::{build_router_with_cors, ImageRuntime, NodeState, DEFAULT_CORS_ORIGINS};
 use unbound_node::tools::{HydraArchiveSeeder, SandboxCapabilities};
+use unbound_node::x_receipts::{PublicReadRateLimiter, XReceiptStore};
 
 #[derive(Parser)]
 #[command(
@@ -102,6 +103,48 @@ struct Args {
     sd_server: String,
     #[arg(long, default_value = "ARK #0002 // RealVisXL V5.0 Lightning")]
     image_model_name: String,
+    #[arg(
+        long,
+        help = "Optional path to x-agent.env containing DAUNTLESS_X_INTERNAL_TOKEN (defaults to ~/.dauntless-keys/x-agent.env if env var unset)"
+    )]
+    x_agent_env: Option<PathBuf>,
+}
+
+/// Loads `DAUNTLESS_X_INTERNAL_TOKEN` from process env or from `x-agent.env` without ever logging it.
+fn load_x_internal_token(env_path_opt: Option<&std::path::Path>) -> Option<String> {
+    if let Ok(val) = std::env::var("DAUNTLESS_X_INTERNAL_TOKEN") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let path = env_path_opt.map(PathBuf::from).or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".dauntless-keys/x-agent.env"))
+    })?;
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "DAUNTLESS_X_INTERNAL_TOKEN" {
+                let mut val = v.trim();
+                if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                    || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+                {
+                    val = &val[1..val.len() - 1];
+                }
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[tokio::main]
@@ -264,6 +307,11 @@ async fn main() -> Result<()> {
         info!(oracle_program = %oracle_prog, enclave_pda = %enclave_pda, "started background OracleWorker (Lane 0 priority)");
     }
 
+    let x_internal_token = load_x_internal_token(args.x_agent_env.as_deref());
+    let x_receipts = Arc::new(XReceiptStore::open(&args.ledger_db)?);
+    let x_receipts_rate_limiter = Arc::new(PublicReadRateLimiter::new(60, Duration::from_secs(60)));
+    let x_internal_enabled = x_internal_token.is_some();
+
     let state = Arc::new(NodeState {
         boot,
         image,
@@ -274,12 +322,16 @@ async fn main() -> Result<()> {
         oracle_worker_enabled: args.enable_oracle_worker,
         seeder,
         sandbox_caps: SandboxCapabilities::detect(),
+        x_internal_token,
+        x_receipts,
+        x_receipts_rate_limiter,
     });
 
     info!(
         listen = %args.listen,
         manifest_pda = %manifest_pda,
         node_pubkey = %node_pubkey_b58,
+        x_internal_lane_enabled = x_internal_enabled,
         "dauntless-node boot gate verified; serving attested agent daemon"
     );
 
