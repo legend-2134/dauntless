@@ -133,7 +133,7 @@ export function AgentConsole({
               &gt; UNBOUND-35B SOVEREIGN CONSOLE READY
             </div>
             <p className="mt-2 leading-relaxed">
-              Native Qwen4-35B-A3B tools armed:{" "}
+              Native DAUNTLESS-35B tools armed:{" "}
               <span className="text-[#e4ebf1]">solana_program_auditor</span>,{" "}
               <span className="text-[#e4ebf1]">airgapped_code_sandbox</span>,{" "}
               <span className="text-[#e4ebf1]">solana_dead_drop</span>,{" "}

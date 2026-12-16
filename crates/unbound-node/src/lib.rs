@@ -5,3 +5,4 @@ pub mod oracle_worker;
 pub mod scheduler;
 pub mod server;
 pub mod tools;
+pub mod x_receipts;

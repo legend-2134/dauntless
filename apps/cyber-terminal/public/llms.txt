@@ -59,7 +59,7 @@ sha256sum ark0002-realvisxl-v5-lightning.gguf   # 36e544130374b4144f4abaabb678a8
   --gguf ark0002-realvisxl-v5-lightning.gguf    # {"frozen":true,...,"verified":true}
 ```
 
-### ARK #0001 (`model_id = 1`, Qwen4-35B Obliterated): STATUS FULL PULL IN PROGRESS
+### ARK #0001 (`model_id = 1`, DAUNTLESS-35B): STATUS FULL PULL IN PROGRESS
 - ManifestPDA `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66`, freeze tx `4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3`
 - `5,235,387` chunks across slots `481302900..481332862` (`26,713` blocks), `21,428,825,280`-byte GGUF, SHA-256 `9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0`
 - Manifest decode and sample chunk checks pass; the full public reconstruction run is underway and this status changes to VERIFIED only after `sha256sum` and `dauntless verify` both match.
@@ -67,21 +67,21 @@ sha256sum ark0002-realvisxl-v5-lightning.gguf   # 36e544130374b4144f4abaabb678a8
 Option A, target-slot RPC (downloads only the 26,713 blocks holding its chunks; keyless public RPC works but is rate limited, so expect hours; repeat `--rpc` to add endpoints; streams to disk with low RAM):
 ```bash
 ./target/release/dauntless pull --model 1 --rpc https://api.mainnet-beta.solana.com --concurrency 4 \
-  --out ark0001-qwen4-35b-obliterated.gguf
+  --out dauntless-35b.gguf
 ```
 
 Option B, Old Faithful epoch 1114 `.car` (fully offline and RPC-independent for chunks, but downloads the whole ~432 GB epoch, about 20x the model, and the `.car` path currently buffers chunks in RAM: budget about 64 GB):
 ```bash
 curl -L -C - -o epoch-1114.car https://files.old-faithful.net/1114/epoch-1114.car
 ./target/release/dauntless pull --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 \
-  --rpc https://api.mainnet-beta.solana.com --car epoch-1114.car --out ark0001-qwen4-35b-obliterated.gguf
+  --rpc https://api.mainnet-beta.solana.com --car epoch-1114.car --out dauntless-35b.gguf
 ```
 
 Then:
 ```bash
-sha256sum ark0001-qwen4-35b-obliterated.gguf   # 9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0
+sha256sum dauntless-35b.gguf   # 9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0
 ./target/release/dauntless verify --manifest 56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66 \
-  --gguf ark0001-qwen4-35b-obliterated.gguf
+  --gguf dauntless-35b.gguf
 ```
 
 ### ARK #0003 (`model_id = 3`, Kimi-K3.1-Pro torrent anchor): STATUS TORRENT ANCHOR
@@ -98,7 +98,7 @@ sha256sum ark0003-kimi-k3.1-pro.torrent   # cb19805cfd6e29ec8322acb26890b56f4503
 
 All programs are deployed on Solana Mainnet as sBPFv3 (`Flags: 0x3`) binaries:
 
-- Model: `DAUNTLESS-35B` (`Qwen4-35B-A3B` TableFree x OBLITERATUS, custom imatrix Q4_K_M, 128K context)
+- Model: `DAUNTLESS-35B` (TableFree x OBLITERATUS, custom imatrix Q4_K_M, 128K context)
 - `$DAUNTLESS` Token Mint (CA): `EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa`
 - Frozen `ManifestPDA` (`model_id = 1`): `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66`
 - `FinalizeManifest` Freeze Tx: `4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3`

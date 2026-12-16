@@ -320,7 +320,7 @@ export default function DocsPage() {
         </h1>
         <p className="mb-4 leading-relaxed text-[#94a3b8]">
           The entire 21.43 GB <code className="text-white">DAUNTLESS-35B</code>{" "}
-          model (<code className="text-white">Qwen4-35B-A3B</code> TableFree x
+          model (TableFree x
           OBLITERATUS, custom imatrix Q4_K_M) is cryptographically anchored in consensus state and inscribed across{" "}
           <strong className="text-white">5,235,387</strong> ChaCha20-cloaked{" "}
           <code className="text-white">txv1</code> chunks in Solana Mainnet

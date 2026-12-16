@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { ReproduceWalkthrough } from "@/components/verify/ReproduceWalkthrough";
+import { XPostReceiptVerifier } from "@/components/verify/XPostReceiptVerifier";
 import {
   verifyInferenceReceipt,
   type InferenceReceipt,
@@ -64,6 +65,12 @@ export default function VerifyPage() {
           <Link href="/" className="text-[#7f8d9c] hover:text-[#00ff66]">
             HOME
           </Link>
+          <Link href="/lucy" className="text-cyan-300 hover:text-[#00ff66]">
+            LUCY PURSE
+          </Link>
+          <a href="#x-post-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
+            X POST RECEIPT
+          </a>
           <a href="#receipt-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
             RECEIPT VERIFIER
           </a>
@@ -77,6 +84,8 @@ export default function VerifyPage() {
       </div>
 
       <ReproduceWalkthrough />
+
+      <XPostReceiptVerifier />
 
       <h2
         id="receipt-verifier"

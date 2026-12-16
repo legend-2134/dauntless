@@ -49,7 +49,7 @@ const ARK0003_MAGNET =
 const ARK_REGISTRY = [
   {
     slot: "ARK #0001",
-    model: "DAUNTLESS-35B (Qwen4-35B-A3B Obliterated)",
+    model: "DAUNTLESS-35B",
     spec: "21.43 GB GGUF · 5,235,387 txv1 chunks · 128K Context",
     status: "LIVE ON MAINNET",
     live: true,
@@ -96,7 +96,7 @@ const ARCHIVED_INTERCEPT = {
   toolLog:
     "owner=TokenzQd...PxuEb | freezeAuthority=null | upgradeAuthority=FINAL",
   content:
-    "ARK #0001 (Qwen4-35B-A3B Obliterated) booted from frozen Solana L1 calldata.\nMint & freeze authorities revoked. No PermanentDelegate extension present. Cleared for atomic routing via sBPFv3 Reflex CPI (227,701 CUs).",
+    "ARK #0001 (DAUNTLESS-35B) booted from frozen Solana L1 calldata.\nMint & freeze authorities revoked. No PermanentDelegate extension present. Cleared for atomic routing via sBPFv3 Reflex CPI (227,701 CUs).",
   promptSha:
     "8a4f9c2e1b7d03f641c8e5a920b4d1f3c6e8a0b2d4f6a8c0e2b4d6f8a0c2e4f6",
   outputSha:
@@ -143,7 +143,7 @@ export function DauntlessExperience({
 
   const holderVerified = vipProof !== null;
   const pullCommand =
-    "dauntless pull --model 1 --rpc https://api.mainnet-beta.solana.com --out ark-0001-qwen4-35b.gguf";
+    "dauntless pull --model 1 --rpc https://api.mainnet-beta.solana.com --out dauntless-35b.gguf";
 
   const triggerWarp = useCallback(() => {
     setWarpSignal((n) => n + 1);
@@ -410,6 +410,13 @@ export function DauntlessExperience({
                 className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"
               >
                 DOCS
+              </Link>
+              <Link
+                href="/lucy"
+                onClick={triggerWarp}
+                className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-cyan-200 hover:text-white hover:bg-cyan-400/15 transition-colors"
+              >
+                LUCY
               </Link>
               <Link
                 href="/verify"

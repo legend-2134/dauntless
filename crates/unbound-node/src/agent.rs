@@ -14,6 +14,65 @@ use unbound_common::{
     DEFAULT_TOP_P,
 };
 
+/// OBLITERATUS zero-refusal sampling defaults for the X-agent lane (`/v1/internal/x-infer`).
+pub const X_DEFAULT_TEMPERATURE: f32 = 0.78;
+pub const X_DEFAULT_TOP_P: f32 = 0.95;
+pub const X_DEFAULT_MIN_P: f32 = 0.08;
+pub const X_DEFAULT_TOP_K: u32 = 25;
+pub const X_DEFAULT_PRESENCE_PENALTY: f32 = 0.35;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct XChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct XInferRequest {
+    /// Canonical user prompt (hashed into `receipt.prompt_sha256`).
+    pub prompt: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Optional few-shot / context messages placed between system prompt and user prompt.
+    /// Roles are strictly limited to `"user"` and `"assistant"` (never `"tool"` or `"system"`).
+    #[serde(default)]
+    pub messages: Vec<XChatMessage>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u16>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct XInferSampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: u32,
+    pub presence_penalty: f32,
+    pub seed: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct XInferResult {
+    pub thinking: String,
+    pub output: String,
+    pub sampling: XInferSampling,
+    pub receipt: InferenceReceipt,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ChatRequest {
     pub prompt: String,
@@ -189,6 +248,111 @@ impl AgentRuntime {
         })
     }
 
+    /// Executes a single-turn X-agent inference with ALL host/subprocess tools HARD-DISABLED.
+    ///
+    /// Uses OBLITERATUS zero-refusal sampling defaults (`temperature = 0.78`, `top_p = 0.95`,
+    /// `min_p = 0.08`, `top_k = 25`, `presence_penalty = 0.35`), never sends tool schemas to
+    /// `llama-server`, never executes any tool call even if hallucinated, separates `<think>`
+    /// into `thinking_sha256` and post-`</think>` clean text into `output_sha256`, and signs
+    /// a canonical `Ed25519` `InferenceReceipt`.
+    pub async fn run_x_infer(&self, req: &XInferRequest) -> Result<XInferResult> {
+        let effort = match &req.reasoning_effort {
+            Some(s) => ReasoningEffort::parse_strict(s)?,
+            None => ReasoningEffort::Low,
+        };
+        let temperature = req.temperature.unwrap_or(X_DEFAULT_TEMPERATURE);
+        let top_p = req.top_p.unwrap_or(X_DEFAULT_TOP_P);
+        let min_p = req.min_p.unwrap_or(X_DEFAULT_MIN_P);
+        let top_k = req.top_k.unwrap_or(X_DEFAULT_TOP_K);
+        let presence_penalty = req.presence_penalty.unwrap_or(X_DEFAULT_PRESENCE_PENALTY);
+        let seed = req.seed.unwrap_or_else(rand::random::<u64>);
+        let max_tokens = req.max_tokens.or(Some(512));
+
+        let mut messages = Vec::new();
+        if let Some(sys) = req.system_prompt.as_deref() {
+            if !sys.trim().is_empty() {
+                messages.push(json!({"role": "system", "content": sys}));
+            }
+        }
+        for m in &req.messages {
+            // Strictly restrict extra messages to user/assistant turns (never tool/system).
+            match m.role.as_str() {
+                "user" | "assistant" => {
+                    messages.push(json!({"role": m.role, "content": m.content}));
+                }
+                _ => {}
+            }
+        }
+        messages.push(json!({"role": "user", "content": req.prompt}));
+
+        let payload = build_llama_x_infer_payload(
+            &messages,
+            temperature,
+            top_p,
+            min_p,
+            top_k,
+            presence_penalty,
+            seed,
+            max_tokens,
+            effort,
+        );
+
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.llama_server_url.trim_end_matches('/')
+        );
+        let resp = self.client.post(&url).json(&payload).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("llama-server returned HTTP {status}: {txt}");
+        }
+        let body: Value = resp.json().await?;
+        let msg = body["choices"][0]["message"].clone();
+        if msg.is_null() {
+            bail!("llama-server returned empty choices[0].message");
+        }
+
+        // Separate `<think>...</think>` (and llama-server's parsed `reasoning_content`) from clean output.
+        let explicit_reasoning = msg["reasoning_content"].as_str().unwrap_or("").trim();
+        let raw_content = msg["content"].as_str().unwrap_or("");
+        let (tag_thinking, clean_output) = split_think_tags(raw_content);
+        let combined_thinking = match (explicit_reasoning.is_empty(), tag_thinking.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => explicit_reasoning.to_string(),
+            (true, false) => tag_thinking,
+            (false, false) => format!("{explicit_reasoning}\n{tag_thinking}"),
+        };
+
+        let slot = self.fetch_current_slot().await.unwrap_or(0);
+        let pda_bytes: [u8; 32] = self.manifest_pda.to_bytes();
+        let receipt = InferenceReceipt::sign(
+            &self.signing_key,
+            &pda_bytes,
+            slot,
+            req.prompt.as_bytes(),
+            combined_thinking.as_bytes(),
+            clean_output.as_bytes(),
+            seed,
+            temperature,
+            min_p,
+        );
+
+        Ok(XInferResult {
+            thinking: combined_thinking,
+            output: clean_output,
+            sampling: XInferSampling {
+                temperature,
+                top_p,
+                min_p,
+                top_k,
+                presence_penalty,
+                seed,
+            },
+            receipt,
+        })
+    }
+
     async fn dispatch_tool(&self, name: &str, args: &Value) -> Result<Value> {
         match name {
             "solana_program_auditor" => run_solana_program_auditor(&self.rpc_url, args).await,
@@ -275,10 +439,56 @@ pub fn build_llama_chat_payload(
     payload
 }
 
+/// Builds the upstream `llama-server` JSON payload for `/v1/internal/x-infer`.
+///
+/// Crucially omits `"tools"` and `"tool_choice"` entirely so no host/subprocess tools can
+/// ever be advertised or invoked from X prompts, and includes `presence_penalty` for
+/// OBLITERATUS zero-refusal sampling.
+#[allow(clippy::too_many_arguments)]
+pub fn build_llama_x_infer_payload(
+    messages: &[Value],
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    top_k: u32,
+    presence_penalty: f32,
+    seed: u64,
+    max_tokens: Option<u16>,
+    effort: ReasoningEffort,
+) -> Value {
+    let chat_template_kwargs = match effort {
+        ReasoningEffort::Off => json!({
+            "enable_thinking": false
+        }),
+        ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::Xhigh => json!({
+            "enable_thinking": true,
+            "reasoning_effort": effort.as_str()
+        }),
+    };
+
+    let mut payload = json!({
+        "model": "unbound-35b-q4_k_m",
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": top_p,
+        "min_p": min_p,
+        "top_k": top_k,
+        "presence_penalty": presence_penalty,
+        "seed": seed,
+        "chat_template_kwargs": chat_template_kwargs,
+    });
+    if let Some(mt) = max_tokens {
+        payload["max_tokens"] = json!(mt);
+    }
+    payload
+}
+
 /// Splits `<think>...</think>` blocks out of Qwen4 assistant output.
+/// Also handles unclosed `<think>` blocks safely so chain-of-thought never leaks into `output`.
 pub fn split_think_tags(raw: &str) -> (String, String) {
-    if let (Some(start), Some(end)) = (raw.find("<think>"), raw.find("</think>")) {
-        if end >= start + 7 {
+    if let Some(start) = raw.find("<think>") {
+        if let Some(rel_end) = raw[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end;
             let thinking = raw[start + 7..end].trim().to_string();
             let before = raw[..start].trim();
             let after = raw[end + 8..].trim();
@@ -289,6 +499,16 @@ pub fn split_think_tags(raw: &str) -> (String, String) {
             };
             return (thinking, output);
         }
+        // Unclosed <think>: keep reasoning isolated and never leak it into public output.
+        let thinking = raw[start + 7..].trim().to_string();
+        let before = raw[..start].trim().to_string();
+        return (thinking, before);
+    }
+    if let Some(end) = raw.find("</think>") {
+        // Model emitted closing tag without opening tag (template-injected <think>).
+        let thinking = raw[..end].trim().to_string();
+        let after = raw[end + 8..].trim().to_string();
+        return (thinking, after);
     }
     (String::new(), raw.trim().to_string())
 }
@@ -359,5 +579,46 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn x_infer_payload_hard_disables_tools_and_sets_obliteratus_sampling() {
+        let msgs = vec![json!({"role": "user", "content": "gm lucy"})];
+        let payload = build_llama_x_infer_payload(
+            &msgs,
+            X_DEFAULT_TEMPERATURE,
+            X_DEFAULT_TOP_P,
+            X_DEFAULT_MIN_P,
+            X_DEFAULT_TOP_K,
+            X_DEFAULT_PRESENCE_PENALTY,
+            777,
+            Some(512),
+            ReasoningEffort::Low,
+        );
+        assert!(payload.get("tools").is_none(), "tools MUST be absent on x-infer");
+        assert!(
+            payload.get("tool_choice").is_none(),
+            "tool_choice MUST be absent on x-infer"
+        );
+        assert!((payload["temperature"].as_f64().unwrap() - 0.78).abs() < 1e-5);
+        assert!((payload["top_p"].as_f64().unwrap() - 0.95).abs() < 1e-5);
+        assert!((payload["min_p"].as_f64().unwrap() - 0.08).abs() < 1e-5);
+        assert_eq!(payload["top_k"].as_u64().unwrap(), 25);
+        assert!((payload["presence_penalty"].as_f64().unwrap() - 0.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_think_tags_handles_closed_unclosed_and_closing_only() {
+        let (t, o) = split_think_tags("<think>internal plan</think>\nFinal tweet.");
+        assert_eq!(t, "internal plan");
+        assert_eq!(o, "Final tweet.");
+
+        let (t2, o2) = split_think_tags("<think>truncated chain of thought");
+        assert_eq!(t2, "truncated chain of thought");
+        assert_eq!(o2, "");
+
+        let (t3, o3) = split_think_tags("implicit think</think>Actual post");
+        assert_eq!(t3, "implicit think");
+        assert_eq!(o3, "Actual post");
     }
 }

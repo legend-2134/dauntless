@@ -21,7 +21,7 @@ export function assertValidReasoningEffort(v: string): ValidReasoningEffort {
     return v;
   }
   throw new Error(
-    `Invalid Qwen4 reasoning_effort '${v}'. Allowed values: off, low, high, xhigh.`
+    `Invalid DAUNTLESS-35B reasoning_effort '${v}'. Allowed values: off, low, high, xhigh.`
   );
 }
 

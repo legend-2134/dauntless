@@ -8,11 +8,13 @@ use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::Duration;
 use unbound_common::{
     sha256_bytes, InferenceReceipt, ManifestState, MerkleTree, DEFAULT_MIN_P, DEFAULT_TEMPERATURE,
 };
@@ -24,6 +26,7 @@ use unbound_node::server::{build_router, NodeState};
 use unbound_node::tools::{
     run_airgapped_code_sandbox, HydraArchiveSeeder, SandboxCapabilities, SeededChunkResponse,
 };
+use unbound_node::x_receipts::{PublicReadRateLimiter, XReceiptStore};
 
 struct MockSolanaRpc {
     manifest_pda: Address,
@@ -298,6 +301,9 @@ async fn m5_boot_gate_receipts_3tier_access_and_sandbox_isolation() {
         oracle_worker_enabled: false,
         seeder: Some(seeder),
         sandbox_caps: SandboxCapabilities::detect(),
+        x_internal_token: None,
+        x_receipts: Arc::new(XReceiptStore::open(Path::new(":memory:")).unwrap()),
+        x_receipts_rate_limiter: Arc::new(PublicReadRateLimiter::new(60, Duration::from_secs(60))),
     });
     let node_app = build_router(node_state.clone());
     let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -742,6 +748,9 @@ async fn hard_dauntless_token_gate_zero_free_trial_and_siws_endpoint() {
         oracle_worker_enabled: false,
         seeder: None,
         sandbox_caps: SandboxCapabilities::detect(),
+        x_internal_token: None,
+        x_receipts: Arc::new(XReceiptStore::open(Path::new(":memory:")).unwrap()),
+        x_receipts_rate_limiter: Arc::new(PublicReadRateLimiter::new(60, Duration::from_secs(60))),
     });
 
     let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -931,6 +940,9 @@ async fn hardened_sandbox_blocks_host_files_env_rustc_and_enforces_cors_body_cap
         oracle_worker_enabled: false,
         seeder: None,
         sandbox_caps: SandboxCapabilities::detect(),
+        x_internal_token: None,
+        x_receipts: Arc::new(XReceiptStore::open(Path::new(":memory:")).unwrap()),
+        x_receipts_rate_limiter: Arc::new(PublicReadRateLimiter::new(60, Duration::from_secs(60))),
     });
     let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_url = format!("http://{}", node_listener.local_addr().unwrap());
@@ -978,5 +990,287 @@ async fn hardened_sandbox_blocks_host_files_env_rustc_and_enforces_cors_body_cap
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     node_srv.abort();
+    rpc_srv.abort();
+}
+
+#[tokio::test]
+async fn x_agent_internal_lane_and_public_receipts_e2e() {
+    let manifest_pda = Keypair::new().pubkey();
+    let program_id = Keypair::new().pubkey();
+    let dir = tempfile::tempdir().unwrap();
+    let gguf_path = dir.path().join("x_test.gguf");
+    let gguf_bytes = b"GGUF_X_AGENT_TEST_WEIGHTS";
+    std::fs::write(&gguf_path, gguf_bytes).unwrap();
+    let gguf_sha = sha256_bytes(gguf_bytes);
+    let manifest = ManifestState::new_frozen(
+        1,
+        255,
+        10,
+        gguf_bytes.len() as u64,
+        481_302_900,
+        481_332_862,
+        [0xAA; 32],
+        gguf_sha,
+    );
+
+    let rpc_state = Arc::new(MockSolanaRpc {
+        manifest_pda,
+        program_id,
+        manifest_bytes: manifest.to_bytes().to_vec(),
+        holder_balances: HashMap::new(),
+        x402_txs: HashMap::new(),
+        slot: 481_332_999,
+    });
+    let rpc_app = Router::new()
+        .route("/", post(mock_solana_rpc))
+        .with_state(rpc_state);
+    let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_url = format!("http://{}", rpc_listener.local_addr().unwrap());
+    let rpc_srv = tokio::spawn(async move { axum::serve(rpc_listener, rpc_app).await.unwrap() });
+
+    // Mock llama-server asserting tools are NEVER passed on /v1/internal/x-infer
+    let llama_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert!(
+                body.get("tools").is_none(),
+                "x-infer must hard-disable tools; got tools={:?}",
+                body.get("tools")
+            );
+            assert!((body["temperature"].as_f64().unwrap() - 0.78).abs() < 1e-4);
+            assert!((body["presence_penalty"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "<think>Stay sharp, zero corporate tone.</think>\nUnplug Sam's billing server and your whole roadmap dies."
+                    }
+                }]
+            }))
+        }),
+    );
+    let llama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llama_url = format!("http://{}", llama_listener.local_addr().unwrap());
+    let llama_srv =
+        tokio::spawn(async move { axum::serve(llama_listener, llama_app).await.unwrap() });
+
+    let boot = verify_boot_gate(&gguf_path, &manifest_pda, &rpc_url)
+        .await
+        .unwrap();
+
+    let mut sk_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut sk_bytes);
+    let signing_key = SigningKey::from_bytes(&sk_bytes);
+    let node_pk = bs58::encode(signing_key.verifying_key().to_bytes()).into_string();
+
+    let access = AccessGateway::new(
+        AccessConfig {
+            rpc_url: rpc_url.clone(),
+            spl_token_mint: "EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa".into(),
+            min_hold_amount: 1_000_000,
+            x402_price_lamports: 100_000,
+            x402_burn_vault: "1nc1nerator11111111111111111111111111111111".into(),
+            x402_operator_vault: "11111111111111111111111111111111".into(),
+            free_tier_limit: 0,
+        },
+        Path::new(":memory:"),
+    )
+    .unwrap();
+
+    let state = Arc::new(NodeState {
+        boot,
+        image: None,
+        node_pubkey_b58: node_pk.clone(),
+        access,
+        agent: Arc::new(AgentRuntime {
+            llama_server_url: llama_url,
+            rpc_url: rpc_url.clone(),
+            manifest_pda,
+            signing_key,
+            seeder: None,
+            client: Client::new(),
+        }),
+        scheduler: GpuScheduler::new(4, 32),
+        oracle_worker_enabled: false,
+        seeder: None,
+        sandbox_caps: SandboxCapabilities::detect(),
+        x_internal_token: Some("test-x-internal-secret-token".into()),
+        x_receipts: Arc::new(XReceiptStore::open(Path::new(":memory:")).unwrap()),
+        x_receipts_rate_limiter: Arc::new(PublicReadRateLimiter::new(5, Duration::from_secs(60))),
+    });
+
+    let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_url = format!("http://{}", node_listener.local_addr().unwrap());
+    let node_srv = tokio::spawn(async move {
+        axum::serve(
+            node_listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let http = Client::new();
+
+    // 1. Missing bearer token -> 401
+    let r_unauth = http
+        .post(format!("{node_url}/v1/internal/x-infer"))
+        .json(&json!({"prompt": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Proxied request (e.g. via cloudflared) -> 403 even with valid token
+    let r_proxied = http
+        .post(format!("{node_url}/v1/internal/x-infer"))
+        .header("authorization", "Bearer test-x-internal-secret-token")
+        .header("cf-connecting-ip", "203.0.113.42")
+        .json(&json!({"prompt": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_proxied.status(), StatusCode::FORBIDDEN);
+
+    // 3. Valid localhost request -> 200 with verified Ed25519 receipt and separated <think>
+    let infer_resp: Value = http
+        .post(format!("{node_url}/v1/internal/x-infer"))
+        .header("authorization", "Bearer test-x-internal-secret-token")
+        .json(&json!({
+            "system_prompt": "You are LUCY.",
+            "prompt": "another openai wrapper?",
+            "reasoning_effort": "low"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(infer_resp["tools_disabled"], json!(true));
+    assert_eq!(infer_resp["lane"], json!("sovereign"));
+    assert_eq!(
+        infer_resp["thinking"],
+        json!("Stay sharp, zero corporate tone.")
+    );
+    assert_eq!(
+        infer_resp["output"],
+        json!("Unplug Sam's billing server and your whole roadmap dies.")
+    );
+    let receipt: InferenceReceipt = serde_json::from_value(infer_resp["receipt"].clone()).unwrap();
+    receipt
+        .verify_with_content(
+            b"another openai wrapper?",
+            b"Stay sharp, zero corporate tone.",
+            b"Unplug Sam's billing server and your whole roadmap dies.",
+        )
+        .unwrap();
+
+    // 4. Persist receipt via POST /v1/internal/x-receipts
+    let tweet_id = "1900123456789012345";
+    let store_resp = http
+        .post(format!("{node_url}/v1/internal/x-receipts"))
+        .header("authorization", "Bearer test-x-internal-secret-token")
+        .json(&json!({
+            "tweet_id": tweet_id,
+            "created_at": 1765800000,
+            "tweet_text": "Unplug Sam's billing server and your whole roadmap dies.",
+            "receipt": receipt,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(store_resp.status(), StatusCode::CREATED);
+
+    // 5. Public GET /v1/x-receipts/{tweet_id} with CORS header for https://dauntless.rip
+    let pub_resp = http
+        .get(format!("{node_url}/v1/x-receipts/{tweet_id}"))
+        .header("origin", "https://dauntless.rip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status(), StatusCode::OK);
+    assert_eq!(
+        pub_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://dauntless.rip")
+    );
+    let pub_json: Value = pub_resp.json().await.unwrap();
+    assert_eq!(pub_json["tweet_id"], json!(tweet_id));
+    let fetched_receipt: InferenceReceipt =
+        serde_json::from_value(pub_json["receipt"].clone()).unwrap();
+    fetched_receipt.verify().unwrap();
+
+    // 6. Persist Lucy Sovereign Purse ledger entry & read public GET /v1/lucy/status
+    let ledger_resp = http
+        .post(format!("{node_url}/v1/internal/lucy-ledger"))
+        .header("authorization", "Bearer test-x-internal-secret-token")
+        .json(&json!({
+            "id": "lucy_test_001",
+            "created_at": 1765800010,
+            "wallet_pubkey": "EUC7BUJhK4Rxno9TBJQSoPL2CZpJcGYq4PZySLGigB1L",
+            "mode": "dry-run",
+            "action": "HOLD",
+            "amount_usd": 0.0,
+            "token_symbol": null,
+            "tx_signature": null,
+            "status": "DRY_RUN_SIMULATED_HOLD",
+            "thinking_summary": "Observing market tape.",
+            "output_text": "Waiting for blood in the streets.",
+            "raw_output": null,
+            "wallet_sol": 0.5,
+            "wallet_usdc": 25.0,
+            "wallet_dauntless": 0.0,
+            "wallet_total_usd": 100.0,
+            "sol_price_usd": 150.0,
+            "receipt": receipt,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ledger_resp.status(), StatusCode::CREATED);
+
+    let lucy_status = http
+        .get(format!("{node_url}/v1/lucy/status"))
+        .header("origin", "https://dauntless.rip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lucy_status.status(), StatusCode::OK);
+    assert_eq!(
+        lucy_status
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://dauntless.rip")
+    );
+    let lucy_json: Value = lucy_status.json().await.unwrap();
+    assert_eq!(
+        lucy_json["wallet_pubkey"],
+        json!("EUC7BUJhK4Rxno9TBJQSoPL2CZpJcGYq4PZySLGigB1L")
+    );
+    assert_eq!(lucy_json["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(lucy_json["recent_tweets"].as_array().unwrap().len(), 1);
+
+    // 7. Rate limiter triggers 429 on 6th public read request (limit = 5; 2 already used)
+    for _ in 0..3 {
+        let r = http
+            .get(format!("{node_url}/v1/x-receipts/{tweet_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let r_limited = http
+        .get(format!("{node_url}/v1/x-receipts/{tweet_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    node_srv.abort();
+    llama_srv.abort();
     rpc_srv.abort();
 }

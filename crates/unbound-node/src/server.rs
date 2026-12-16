@@ -1,8 +1,12 @@
 use crate::access::{AccessGateway, AccessTier};
-use crate::agent::{AgentRuntime, ChatRequest};
+use crate::agent::{AgentRuntime, ChatRequest, XInferRequest};
 use crate::boot::BootAttestation;
 use crate::scheduler::{GpuScheduler, PriorityLane};
 use crate::tools::{HydraArchiveSeeder, SandboxCapabilities};
+use crate::x_receipts::{
+    is_valid_tweet_id, unix_now_secs, LucyLedgerRecord, PublicReadRateLimiter, XReceiptRecord,
+    XReceiptStore, DEFAULT_LUCY_WALLET_PUBKEY,
+};
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
@@ -12,9 +16,11 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
+use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::warn;
@@ -62,6 +68,12 @@ pub struct NodeState {
     pub oracle_worker_enabled: bool,
     pub seeder: Option<Arc<HydraArchiveSeeder>>,
     pub sandbox_caps: SandboxCapabilities,
+    /// Constant-time bearer secret for localhost-only `/v1/internal/x-*` endpoints.
+    pub x_internal_token: Option<String>,
+    /// SQLite store for `@LucyQwen4` tweet_id -> signed `InferenceReceipt` mappings.
+    pub x_receipts: Arc<XReceiptStore>,
+    /// Per-IP rate limiter for public `GET /v1/x-receipts/{tweet_id}`.
+    pub x_receipts_rate_limiter: Arc<PublicReadRateLimiter>,
 }
 
 pub fn build_router(state: Arc<NodeState>) -> Router {
@@ -97,6 +109,11 @@ pub fn build_router_with_cors(state: Arc<NodeState>, allowed_origins: &[String])
         .route("/v1/chat", post(chat_handler))
         .route("/v1/images", post(image_handler))
         .route("/v1/chunks/{idx}", get(chunk_seeder_handler))
+        .route("/v1/internal/x-infer", post(internal_x_infer_handler))
+        .route("/v1/internal/x-receipts", post(internal_x_receipts_handler))
+        .route("/v1/internal/lucy-ledger", post(internal_lucy_ledger_handler))
+        .route("/v1/x-receipts/{tweet_id}", get(public_x_receipt_handler))
+        .route("/v1/lucy/status", get(public_lucy_status_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(cors)
         .with_state(state)
@@ -605,6 +622,424 @@ async fn image_handler(
             "model": img.model_name,
             "receipt": receipt,
             "access_tier": tier,
+        })),
+    )
+        .into_response()
+}
+
+/// Constant-time, length-hiding bearer token comparison using SHA-256 digests + `subtle::ConstantTimeEq`.
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    bool::from(a.ct_eq(&b))
+}
+
+/// Enforces strict localhost-only (`127.0.0.1` / `::1`), non-proxied, constant-time bearer auth
+/// for `/v1/internal/x-*` endpoints.
+///
+/// Crucially rejects requests carrying reverse-proxy headers (`cf-connecting-ip`, `cf-ray`,
+/// `x-forwarded-for`, `x-real-ip`, `forwarded`) so external traffic arriving via local
+/// `cloudflared` tunnel can NEVER reach internal X-agent endpoints.
+fn verify_internal_x_auth(
+    headers: &HeaderMap,
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    expected_token: Option<&str>,
+) -> Result<(), Response> {
+    let Some(Extension(ConnectInfo(addr))) = connect_info else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "internal endpoint requires loopback peer address"})),
+        )
+            .into_response());
+    };
+    if !addr.ip().is_loopback() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "internal endpoint restricted to localhost (127.0.0.1 / ::1)"})),
+        )
+            .into_response());
+    }
+
+    for proxy_hdr in [
+        "cf-connecting-ip",
+        "cf-ray",
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+    ] {
+        if headers.contains_key(proxy_hdr) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "proxied requests are forbidden on internal endpoints"})),
+            )
+                .into_response());
+        }
+    }
+
+    let Some(expected) = expected_token.filter(|t| !t.is_empty()) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "internal x-agent lane not configured"})),
+        )
+            .into_response());
+    };
+
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+
+    match provided {
+        Some(tok) if constant_time_token_eq(tok, expected) => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid or missing bearer token"})),
+        )
+            .into_response()),
+    }
+}
+
+/// `POST /v1/internal/x-infer`: Localhost-only, Lane 1 (`PriorityLane::Sovereign`, preempted by
+/// Lane 0 `OracleWorker`), ALL host/subprocess tools HARD-DISABLED, OBLITERATUS sampling defaults,
+/// returns signed `Ed25519` `InferenceReceipt`.
+async fn internal_x_infer_handler(
+    State(st): State<Arc<NodeState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(req): Json<XInferRequest>,
+) -> Response {
+    if let Err(resp) = verify_internal_x_auth(
+        &headers,
+        connect_info.as_ref(),
+        st.x_internal_token.as_deref(),
+    ) {
+        return resp;
+    }
+
+    if req.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "prompt must not be empty"})),
+        )
+            .into_response();
+    }
+
+    if let Some(ref effort) = req.reasoning_effort {
+        if let Err(e) = ReasoningEffort::parse_strict(effort) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    }
+
+    // Lane 1 (`PriorityLane::Sovereign`) so Lane 0 `OracleWorker` jobs always preempt it.
+    let _gpu_permit = match st.scheduler.acquire(PriorityLane::Sovereign).await {
+        Ok(permit) => permit,
+        Err(overload) => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "GPU inference queue saturated; retry shortly",
+                    "retry_after_secs": overload.retry_after_secs,
+                    "gpu_queue": overload.telemetry,
+                })),
+            )
+                .into_response();
+            if let Ok(v) = HeaderValue::from_str(&overload.retry_after_secs.to_string()) {
+                resp.headers_mut().insert("retry-after", v);
+            }
+            return resp;
+        }
+    };
+
+    match st.agent.run_x_infer(&req).await {
+        Ok(res) => (
+            StatusCode::OK,
+            Json(json!({
+                "thinking": res.thinking,
+                "output": res.output,
+                "tool_calls": [],
+                "tools_disabled": true,
+                "lane": "sovereign",
+                "sampling": res.sampling,
+                "receipt": res.receipt,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!(error = %e, "internal x-infer upstream error");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": sanitize_public_error(&e.to_string())})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StoreXReceiptRequest {
+    tweet_id: String,
+    #[serde(default)]
+    created_at: Option<i64>,
+    tweet_text: String,
+    #[serde(default)]
+    raw_output: Option<String>,
+    #[serde(default)]
+    receipt: Option<InferenceReceipt>,
+    #[serde(default)]
+    receipt_json: Option<String>,
+}
+
+/// `POST /v1/internal/x-receipts`: Localhost-only, persists `(tweet_id, created_at, tweet_text, receipt_json)`
+/// in SQLite after verifying the Ed25519 receipt signature.
+async fn internal_x_receipts_handler(
+    State(st): State<Arc<NodeState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(req): Json<StoreXReceiptRequest>,
+) -> Response {
+    if let Err(resp) = verify_internal_x_auth(
+        &headers,
+        connect_info.as_ref(),
+        st.x_internal_token.as_deref(),
+    ) {
+        return resp;
+    }
+
+    let receipt = match (req.receipt, req.receipt_json) {
+        (Some(r), _) => r,
+        (None, Some(raw)) => match serde_json::from_str::<InferenceReceipt>(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid receipt_json: {e}")})),
+                )
+                    .into_response();
+            }
+        },
+        (None, None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "missing receipt or receipt_json"})),
+            )
+                .into_response();
+        }
+    };
+
+    let record = XReceiptRecord {
+        tweet_id: req.tweet_id,
+        created_at: req.created_at.unwrap_or_else(unix_now_secs),
+        tweet_text: req.tweet_text,
+        raw_output: req.raw_output,
+        receipt,
+    };
+
+    match st.x_receipts.insert(&record) {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "stored": true,
+                "tweet_id": record.tweet_id,
+                "created_at": record.created_at,
+                "manifest_pda": record.receipt.manifest_pda,
+                "node_pubkey": record.receipt.node_pubkey,
+                "output_sha256": record.receipt.output_sha256,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /v1/x-receipts/{tweet_id}`: Public read-only, rate-limited, CORS-enabled receipt lookup
+/// for browser verification on `https://dauntless.rip/verify`.
+async fn public_x_receipt_handler(
+    State(st): State<Arc<NodeState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    AxumPath(tweet_id): AxumPath<String>,
+) -> Response {
+    let client_ip = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_string())
+        })
+        .or_else(|| connect_info.map(|Extension(ConnectInfo(addr))| addr.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if let Err(retry_after) = st.x_receipts_rate_limiter.check(&client_ip) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "rate limit exceeded; retry shortly",
+                "retry_after_secs": retry_after,
+            })),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert("retry-after", v);
+        }
+        return resp;
+    }
+
+    if !is_valid_tweet_id(&tweet_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "tweet_id must be numeric (1..=32 digits)"})),
+        )
+            .into_response();
+    }
+
+    match st.x_receipts.get(&tweet_id) {
+        Ok(Some(record)) => (StatusCode::OK, Json(record)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no attested receipt found for tweet_id"})),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!(error = %e, "x-receipts sqlite read error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "internal receipt store error"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /v1/internal/lucy-ledger`: Localhost-only bearer-gated persistence for Lucy's
+/// autonomous `$100` Sovereign Purse decisions, tx signatures, and Ed25519 receipts.
+async fn internal_lucy_ledger_handler(
+    State(st): State<Arc<NodeState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(rec): Json<LucyLedgerRecord>,
+) -> Response {
+    if let Err(resp) = verify_internal_x_auth(
+        &headers,
+        connect_info.as_ref(),
+        st.x_internal_token.as_deref(),
+    ) {
+        return resp;
+    }
+
+    match st.x_receipts.insert_lucy_ledger(&rec) {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "stored": true,
+                "id": rec.id,
+                "action": rec.action,
+                "status": rec.status,
+                "tx_signature": rec.tx_signature,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /v1/lucy/status`: Public read-only, rate-limited, CORS-enabled telemetry feed for
+/// `https://dauntless.rip/lucy` returning Lucy's wallet pubkey, latest balance snapshot,
+/// recent autonomous purse actions with Ed25519 receipts, and latest attested tweets.
+async fn public_lucy_status_handler(
+    State(st): State<Arc<NodeState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let client_ip = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_string())
+        })
+        .or_else(|| connect_info.map(|Extension(ConnectInfo(addr))| addr.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if let Err(retry_after) = st.x_receipts_rate_limiter.check(&client_ip) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "rate limit exceeded; retry shortly",
+                "retry_after_secs": retry_after,
+            })),
+        )
+            .into_response();
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert("retry-after", v);
+        }
+        return resp;
+    }
+
+    let actions = st.x_receipts.list_recent_lucy_ledger(30).unwrap_or_default();
+    let recent_tweets = st.x_receipts.list_recent_tweets(15).unwrap_or_default();
+    let latest = actions.first();
+    let wallet_pubkey = latest
+        .map(|a| a.wallet_pubkey.clone())
+        .unwrap_or_else(|| DEFAULT_LUCY_WALLET_PUBKEY.to_string());
+
+    let wallet_snapshot = match latest {
+        Some(a) => json!({
+            "sol": a.wallet_sol,
+            "usdc": a.wallet_usdc,
+            "dauntless": a.wallet_dauntless,
+            "total_usd": a.wallet_total_usd,
+            "sol_price_usd": a.sol_price_usd,
+            "updated_at": a.created_at,
+        }),
+        None => json!({
+            "sol": 0.0,
+            "usdc": 0.0,
+            "dauntless": 0.0,
+            "total_usd": 0.0,
+            "sol_price_usd": 0.0,
+            "updated_at": null,
+        }),
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "handle": "LucyQwen4",
+            "wallet_pubkey": wallet_pubkey,
+            "manifest_pda": st.boot.manifest_pda.to_string(),
+            "node_pubkey": st.node_pubkey_b58,
+            "boot_attested": true,
+            "wallet_snapshot": wallet_snapshot,
+            "policy": {
+                "max_single_trade_usd": 20.0,
+                "max_slippage_bps": 150,
+                "max_trades_per_24h": 4,
+                "min_gas_reserve_sol": 0.08,
+                "external_transfers_allowed": false,
+                "mention_airgapped": true,
+            },
+            "actions": actions,
+            "recent_tweets": recent_tweets,
         })),
     )
         .into_response()
