@@ -15,11 +15,7 @@ use solana_message::{
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::path::PathBuf;
-use unbound_common::onchain::{
-    L1_THRESH_OFFSET, L1_WEIGHTS_OFFSET, L2_THRESH_OFFSET, L2_WEIGHTS_OFFSET, L3_BIASES_OFFSET,
-    L3_SCALES_OFFSET, L3_WEIGHTS_OFFSET, REFLEX_H1_DIM, REFLEX_H2_DIM, REFLEX_OUT_DIM,
-    REFLEX_WEIGHTS_BLOB_SIZE,
-};
+use unbound_common::onchain::REFLEX_WEIGHTS_BLOB_SIZE;
 use unbound_common::propamm::*;
 
 pub const TOKEN_PROGRAM: Address = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
@@ -421,54 +417,10 @@ pub fn ed25519_ix(signer: &Keypair, msg: &[u8]) -> Instruction {
     Instruction::new_with_bytes(ED25519, &d, vec![])
 }
 
-/// Deterministic test brain whose logits land in sensible fee/slope ranges and still react to
-/// the features (biases from the role table in `propamm::map_logits`).
+/// Deterministic synthetic test brain (shared generator in `unbound_common::propamm`).
 pub fn test_weights(seed: u64) -> Vec<u8> {
     let mut blob = vec![0u8; REFLEX_WEIGHTS_BLOB_SIZE];
-    let mut state: u64 = 0xD1B5_4A32_D192_ED03 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    for n in 0..REFLEX_H1_DIM {
-        let base = L1_WEIGHTS_OFFSET + n * 64;
-        for w in 0..4 {
-            let p = next() & next();
-            let q = next() & next() & !p;
-            blob[base + w * 8..base + w * 8 + 8].copy_from_slice(&p.to_le_bytes());
-            blob[base + 32 + w * 8..base + 32 + w * 8 + 8].copy_from_slice(&q.to_le_bytes());
-        }
-        let t = ((next() % 6) as i16).to_le_bytes();
-        blob[L1_THRESH_OFFSET + n * 2..L1_THRESH_OFFSET + n * 2 + 2].copy_from_slice(&t);
-    }
-    for n in 0..REFLEX_H2_DIM {
-        let base = L2_WEIGHTS_OFFSET + n * 128;
-        for w in 0..8 {
-            let p = next() & next();
-            let q = next() & next() & !p;
-            blob[base + w * 8..base + w * 8 + 8].copy_from_slice(&p.to_le_bytes());
-            blob[base + 64 + w * 8..base + 64 + w * 8 + 8].copy_from_slice(&q.to_le_bytes());
-        }
-        let t = ((next() % 8) as i16).to_le_bytes();
-        blob[L2_THRESH_OFFSET + n * 2..L2_THRESH_OFFSET + n * 2 + 2].copy_from_slice(&t);
-    }
-    for k in 0..REFLEX_OUT_DIM {
-        let base = L3_WEIGHTS_OFFSET + k * 64;
-        for w in 0..4 {
-            let p = next() & next();
-            let q = next() & next() & !p;
-            blob[base + w * 8..base + w * 8 + 8].copy_from_slice(&p.to_le_bytes());
-            blob[base + 32 + w * 8..base + 32 + w * 8 + 8].copy_from_slice(&q.to_le_bytes());
-        }
-    }
-    let scales: [i32; 8] = [24, 24, 40, 40, 30, 30, 8, 8];
-    let biases: [i32; 8] = [-1_900, -1_900, -2_300, -2_300, 0, 0, 0, 0];
-    for k in 0..8 {
-        blob[L3_SCALES_OFFSET + k * 4..L3_SCALES_OFFSET + k * 4 + 4].copy_from_slice(&scales[k].to_le_bytes());
-        blob[L3_BIASES_OFFSET + k * 4..L3_BIASES_OFFSET + k * 4 + 4].copy_from_slice(&biases[k].to_le_bytes());
-    }
+    synthetic_weights(seed, &mut blob);
     blob
 }
 

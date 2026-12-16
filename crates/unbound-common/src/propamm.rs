@@ -952,6 +952,58 @@ pub fn apply_swap(pool: &mut PoolState, slot: u64, q: &SwapQuote) -> Result<(), 
     Ok(())
 }
 
+/// Deterministic synthetic brain (tests, parity vectors, drills). Ternary weights from an
+/// xorshift stream; layer-3 scales/biases put the logits in sensible fee/slope ranges while
+/// still reacting to the features. Not a trained model.
+pub fn synthetic_weights(seed: u64, blob: &mut [u8]) {
+    use crate::onchain::*;
+    assert!(blob.len() >= REFLEX_WEIGHTS_BLOB_SIZE);
+    blob[..REFLEX_WEIGHTS_BLOB_SIZE].fill(0);
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut put = |blob: &mut [u8], off: usize, v: &[u8]| blob[off..off + v.len()].copy_from_slice(v);
+    for n in 0..REFLEX_H1_DIM {
+        let base = L1_WEIGHTS_OFFSET + n * 64;
+        for w in 0..4 {
+            let p = next() & next();
+            let q = next() & next() & !p;
+            put(blob, base + w * 8, &p.to_le_bytes());
+            put(blob, base + 32 + w * 8, &q.to_le_bytes());
+        }
+        put(blob, L1_THRESH_OFFSET + n * 2, &((next() % 6) as i16).to_le_bytes());
+    }
+    for n in 0..REFLEX_H2_DIM {
+        let base = L2_WEIGHTS_OFFSET + n * 128;
+        for w in 0..8 {
+            let p = next() & next();
+            let q = next() & next() & !p;
+            put(blob, base + w * 8, &p.to_le_bytes());
+            put(blob, base + 64 + w * 8, &q.to_le_bytes());
+        }
+        put(blob, L2_THRESH_OFFSET + n * 2, &((next() % 8) as i16).to_le_bytes());
+    }
+    for k in 0..REFLEX_OUT_DIM {
+        let base = L3_WEIGHTS_OFFSET + k * 64;
+        for w in 0..4 {
+            let p = next() & next();
+            let q = next() & next() & !p;
+            put(blob, base + w * 8, &p.to_le_bytes());
+            put(blob, base + 32 + w * 8, &q.to_le_bytes());
+        }
+    }
+    let scales: [i32; 8] = [24, 24, 40, 40, 30, 30, 8, 8];
+    let biases: [i32; 8] = [-1_900, -1_900, -2_300, -2_300, 0, 0, 0, 0];
+    for k in 0..8 {
+        put(blob, L3_SCALES_OFFSET + k * 4, &scales[k].to_le_bytes());
+        put(blob, L3_BIASES_OFFSET + k * 4, &biases[k].to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
