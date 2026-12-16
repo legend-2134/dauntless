@@ -72,6 +72,13 @@ pub fn should_update(onchain_q64: u128, onchain_slot: u64, new_q64: u128, slot: 
     div_bps(new_q64, onchain_q64).unsigned_abs() >= shift_bps
 }
 
+/// Idle heartbeat actually used for a pool: the configured value, capped at 2/3 of the pool's
+/// on-chain `max_oracle_staleness_slots` so a quiet market can never trip the stale-oracle fee
+/// floor (e.g. staleness 900 -> heartbeat <= 600; staleness 150 -> <= 100).
+pub fn effective_heartbeat(configured: u64, max_staleness_slots: u32) -> u64 {
+    configured.min((max_staleness_slots as u64 * 2 / 3).max(1))
+}
+
 /// A swap decoded from a confirmed transaction (`getTransaction`, json encoding).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fill {
@@ -191,6 +198,7 @@ pub struct PropammKeeper {
 struct PoolCursor {
     last_signature: Option<String>,
     last_spot: u128,
+    warned_heartbeat: bool,
 }
 
 impl PropammKeeper {
@@ -227,7 +235,12 @@ impl PropammKeeper {
         let (busd, qusd) = self.usd_prices(&bm, &qm).await?;
         let cross = cross_rate_q64(busd, qusd, st.base_decimals, st.quote_decimals).ok_or_else(|| anyhow!("bad cross-rate"))?;
 
-        if st.paused == 0 && should_update(st.oracle_price(), st.oracle_updated_slot, cross, slot, self.cfg.shift_bps, self.cfg.heartbeat_slots) {
+        let heartbeat = effective_heartbeat(self.cfg.heartbeat_slots, st.max_oracle_staleness_slots);
+        if heartbeat < self.cfg.heartbeat_slots && !cur.warned_heartbeat {
+            warn!(pool = %pool, configured = self.cfg.heartbeat_slots, staleness = st.max_oracle_staleness_slots, used = heartbeat, "heartbeat capped below the pool's stale-oracle floor");
+            cur.warned_heartbeat = true;
+        }
+        if st.paused == 0 && should_update(st.oracle_price(), st.oracle_updated_slot, cross, slot, self.cfg.shift_bps, heartbeat) {
             let ix = ix_update_microprice(&self.cfg.program_id, &self.keeper.pubkey(), pool, cross);
             match self.client.send(&[ix], &[&self.keeper], 2_000).await {
                 Ok(s) => info!(pool = %pool, sig = %s.signature, shift_bps = div_bps(cross, st.oracle_price()), "propamm microprice updated"),
@@ -296,6 +309,15 @@ mod tests {
         assert!(should_update(p, 1_000, p, 1_100, 30, 100));
         assert!(!should_update(p, 1_000, p, 1_099, 30, 100));
         assert!(should_update(0, 0, p, 5, 30, 100));
+    }
+
+    #[test]
+    fn heartbeat_is_capped_below_staleness_floor() {
+        assert_eq!(effective_heartbeat(600, 900), 600);
+        assert_eq!(effective_heartbeat(600, 150), 100);
+        assert_eq!(effective_heartbeat(100, 150), 100);
+        assert_eq!(effective_heartbeat(1000, 900), 600);
+        assert_eq!(effective_heartbeat(50, 1), 1);
     }
 
     #[test]

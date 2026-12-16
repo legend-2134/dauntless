@@ -75,6 +75,8 @@ pub enum PropammCmd {
         brain_signer: String,
         #[arg(long, default_value_t = DEFAULT_MAX_CLIP_BPS)]
         max_clip_bps: u16,
+        /// Oracle age (slots) past which swaps pay the 250 bps stale floor. Fixed at InitPool
+        /// (Deposit/Recenter do not change it). Pair with the keeper heartbeat: <= 2/3 of this.
         #[arg(long, default_value_t = DEFAULT_MAX_ORACLE_STALENESS_SLOTS)]
         max_oracle_staleness_slots: u32,
         /// Raw base units to deposit (Tranche 1 POL).

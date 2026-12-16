@@ -91,7 +91,9 @@ struct Args {
     propamm_poll_ms: u64,
     #[arg(long, default_value_t = unbound_node::propamm_keeper::DEFAULT_SHIFT_BPS)]
     propamm_shift_bps: u64,
-    #[arg(long, default_value_t = unbound_node::propamm_keeper::DEFAULT_HEARTBEAT_SLOTS)]
+    /// Idle UpdateMicroprice heartbeat in slots (the 30 bps shift trigger stays instant). Capped
+    /// per pool at 2/3 of its on-chain max_oracle_staleness_slots.
+    #[arg(long, alias = "keeper-heartbeat-slots", default_value_t = unbound_node::propamm_keeper::DEFAULT_HEARTBEAT_SLOTS)]
     propamm_heartbeat_slots: u64,
     #[arg(long, default_value = "https://lite-api.jup.ag/price/v3?ids={ids}")]
     propamm_price_url: String,

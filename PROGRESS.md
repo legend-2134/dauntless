@@ -293,3 +293,11 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
   --quote-amount 300000000 ...                          # USDC pool, same flags
 # Live: drop --dry-run, pass --authority-keypair and --execute-mainnet.
 ```
+
+### Oracle staleness and keeper heartbeat tuning
+- `max_oracle_staleness_slots` is an InitPool parameter (`--max-oracle-staleness-slots`, default 150; must be > 0, no upper bound). It is fixed for the life of the pool: Deposit and Recenter do not change it.
+- The keeper heartbeat is `--propamm-heartbeat-slots` (alias `--keeper-heartbeat-slots`, default 100). It is capped per pool at 2/3 of the pool's on-chain staleness. The 30 bps shift trigger (`--propamm-shift-bps`) stays instant either way.
+- Example for a quiet market: init with staleness 900 and heartbeat 600. That is at most 360 idle UpdateMicroprice tx/day per pool, against 2,160 at 100 slots.
+- Brain caveat: oracle age is also a feature (`stale_q`). gen0001 was trained only on a fresh oracle, and its neural fee moves up to about 34 bps between age 0 and any age.
+  - The difference between 100 and 600 slots is small: mean +2 bps, 95th percentile 23 bps, measured over 154 fixture states.
+  - The next generation should sample oracle age from 0 up to the pool's staleness during training.
