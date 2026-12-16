@@ -410,3 +410,20 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
 - Markouts (`/mnt/archive/dauntless-forge/propamm_markouts.sqlite`, table `propamm_fills`): both smoke fills recorded
   with 2s/10s/60s marks, generation 1. Marks are the Jupiter USD cross-rate at each keeper tick, so identical marks
   mean either a flat Jupiter feed or a fill discovered after its horizons (the sell row).
+
+## 2026-12-16 Keeper price tape, Lucy PropAMM facts, Swap nav
+
+- Keeper (385b572, binary `~/.local/opt/dauntless-node-385b572`, unit updated): per-pool 180 s price tape sampled
+  every 2 s in its own task; Jupiter first, else the most liquid DexScreener pair in the pool's quote token
+  (>= $1K liquidity, rejected if > 10% from the tape). Markouts are read from the tape at `block_time + h`
+  (tolerance 1.5 s / 3 s / 10 s) only after the window closes; a horizon with no nearby sample is stored NULL with a
+  `missed_mask` bit and never filled later. Fill detection no longer needs a price. DB migrates in place.
+- Smoke sell row `5GHT2vZK…`: 2 s / 10 s cleared to NULL (missed_mask 3). Its 60 s mark was written in the same late
+  tick and is probably not genuine either.
+- Mainnet slots measured at ~217 ms: heartbeat 600 slots ≈ 130 s (~660 idle updates/day), staleness 900 ≈ 3.3 min.
+- Jupiter's price flapped ±3.6% between consecutive reads at 22:20Z, triggering three oracle updates in 6 s.
+- Lucy: PropAMM program + pool in `OFFICIAL_ALLOWLIST` and `lucy_persona.toml` (allowlist + verified fact). The
+  persona hot-reloads, so it is live; the compiled allowlist applies at the next x-agent rebuild.
+- Swap link in the site nav (all pages, branch `swap-live` 1c65116) and the app HUD/nav rows (32de9ff).
+  Site prod dpl_G4jnmPLSJwopcPs6cBaVe2CBzYRo (rollback dpl_4X5Vt9aX6ZXWy4fasGYbvSWLChi1); app prod
+  dpl_knnkHxmM1deKj5Be4z9g11eutqX7 (rollback dpl_E9NNZMGkEkCjYvdHed9UFicgGbhm).
