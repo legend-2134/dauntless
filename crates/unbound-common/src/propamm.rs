@@ -102,7 +102,7 @@ pub const MAX_EFFECTIVE_RESERVE: u64 = 1 << 62;
 pub const LOGIT_HALF_RANGE: i64 = 2_048;
 
 pub const BRAIN_CHUNK_COUNT: usize = 18;
-/// `ceil(67,648 / 18)`; the last chunk carries the remaining 3,748 bytes.
+/// `ceil(67,648 / 18)`; the last chunk carries the remaining 3,728 bytes.
 pub const BRAIN_CHUNK_BYTES: usize = 3_760;
 pub const NO_PENDING_SLOT: u8 = 0xFF;
 
