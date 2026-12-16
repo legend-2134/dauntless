@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { BPS, PropAmmError, type PropErrorName } from "@/lib/propamm";
@@ -30,6 +30,23 @@ function errorText(e: PropAmmError | Error): string {
 }
 
 const SLIPPAGE_PRESETS = [50, 100, 200];
+
+/**
+ * Polls getSignatureStatuses instead of web3.js confirmTransaction: that one waits on a WebSocket
+ * subscription, and the dauntless.rip RPC relay is HTTP-only, so a landed swap would otherwise be
+ * reported as expired.
+ */
+async function waitForConfirmation(connection: Connection, sig: string, timeoutMs = 90_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const { value } = await connection.getSignatureStatuses([sig]);
+    const st = value[0];
+    if (st?.err) throw new Error(`Transaction failed: ${JSON.stringify(st.err)}`);
+    if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error("Not confirmed within 90 s. Check the transaction on the explorer before retrying.");
+}
 
 export function SwapCard(props: {
   state: PropAmmState;
@@ -82,8 +99,7 @@ export function SwapCard(props: {
       tx.recentBlockhash = latest.blockhash;
       const sig = await sendTransaction(tx, connection);
       setTxStatus({ ok: true, text: "Submitted. Waiting for confirmation...", sig });
-      const conf = await connection.confirmTransaction({ signature: sig, ...latest }, "confirmed");
-      if (conf.value.err) throw new Error(`Transaction failed: ${JSON.stringify(conf.value.err)}`);
+      await waitForConfirmation(connection, sig);
       setTxStatus({ ok: true, text: "Swap confirmed.", sig });
       state.refresh();
     } catch (e) {
