@@ -193,6 +193,12 @@ export default function LucyPursePage() {
               LUCY
             </span>
             <Link
+              href="/swap"
+              className="px-3 py-1.5 rounded-full text-[#00ff66] hover:text-white hover:bg-[#00ff66]/15"
+            >
+              SWAP
+            </Link>
+            <Link
               href="/verify"
               className="px-3 py-1.5 rounded-full text-white/75 hover:text-white hover:bg-white/[0.08]"
             >

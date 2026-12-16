@@ -419,6 +419,13 @@ export function DauntlessExperience({
                 LUCY
               </Link>
               <Link
+                href="/swap"
+                onClick={triggerWarp}
+                className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-[#00ff66] hover:text-white hover:bg-[#00ff66]/15 transition-colors"
+              >
+                SWAP
+              </Link>
+              <Link
                 href="/verify"
                 onClick={triggerWarp}
                 className="flex-1 md:flex-none text-center px-1.5 sm:px-3 py-2.5 md:py-1 rounded-full font-mono-raw text-[10px] tracking-[0.1em] sm:tracking-[0.14em] text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors"

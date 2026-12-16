@@ -68,6 +68,9 @@ export default function VerifyPage() {
           <Link href="/lucy" className="text-cyan-300 hover:text-[#00ff66]">
             LUCY PURSE
           </Link>
+          <Link href="/swap" className="text-[#00ff66] hover:text-white">
+            SWAP
+          </Link>
           <a href="#x-post-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
             X POST RECEIPT
           </a>

@@ -149,6 +149,9 @@ export default function OnChainPage() {
           <Link href="/verify" className="text-[#7f8d9c] hover:text-[#00ff66]">
             VERIFIER
           </Link>
+          <Link href="/swap" className="text-[#00ff66] hover:text-white">
+            SWAP
+          </Link>
         </nav>
       </div>
 

@@ -62,6 +62,9 @@ export default function TerminalPage() {
             <Link href="/verify" className="hover:text-[#00ff66]">
               STANDALONE VERIFIER
             </Link>
+            <Link href="/swap" className="hover:text-[#00ff66]">
+              SWAP
+            </Link>
           </div>
           <label className="flex items-center gap-2">
             <span>NODE_URL:</span>
