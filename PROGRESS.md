@@ -427,3 +427,44 @@ dauntless propamm init-pool --dry-run ... --quote-mint EPjFWdd5AufqSSqeM2qN1xzyb
 - Swap link in the site nav (all pages, branch `swap-live` 1c65116) and the app HUD/nav rows (32de9ff).
   Site prod dpl_G4jnmPLSJwopcPs6cBaVe2CBzYRo (rollback dpl_4X5Vt9aX6ZXWy4fasGYbvSWLChi1); app prod
   dpl_knnkHxmM1deKj5Be4z9g11eutqX7 (rollback dpl_E9NNZMGkEkCjYvdHed9UFicgGbhm).
+- 2026-12-17 ~00:05Z recenter to market, no new funds (tx 4X7vewfB…KM3o): spot 2.2711e-6 -> 2.5355e-6 (Jupiter mid).
+  Virtual offset 6,137,597.024389 -> 5,311,315.770707; floor unchanged; ceiling now ~1.73x.
+- 2026-12-17 00:50Z second recenter (tx 5CEmkuYr…sUDf), no new funds: spot to 3.279e-6 (Raydium via DexScreener).
+  Virtual offset -> 3,701,483.380852; ceiling ~2.10x.
+
+## PropAMM v2 (2026-12-17)
+
+Design and changelog: `PROPAMM_V2_UPGRADE_SPEC.md`. In-place program upgrade plus Gen #0002.
+
+- Pool paused for the upgrade window: tx 5jiBggAc…rKPu (slot 482427139).
+- Program `9hdUf…pbpy` upgraded in place (tx 5Kk5omjf…kuzjG, slot 482436928). Upgrade authority `95AJgL…4QQ5`
+  retained, not final. On-chain bytes sha256 `5e37d1ed6a538f90d96574d448f71cacea3c78707f783b479925eaf0158320a8`
+  (107,896 bytes), equal to `./scripts/build_all_sbf.sh` (cargo-build-sbf 4.6.0, reproduced across 3 builds).
+  Previous binary kept as `deploy/propamm/v1_6c866713.so`.
+- `set-repeg-params` (tx 34DB63jd…yZu6): band 3000, step 250, trigger 300, cooldown 140, staleness 50, budget
+  6000 bps per 400,000 slots, real quote floor 0.900014152 SOL. Pool version 2.
+- `recenter` to the live Raydium CPMM reserve price 2.5161e-6 (DexScreener within 0.5 bps), no new funds,
+  `virtual_quote_offset = 0`, virtual token offset -> 5,365,897.824337 (tx 5YEGqRnh…wqra).
+- Gen #0002 (`00b20d13…d48a`, `train_propamm_bitnet.py --gap-regimes --seed 2`) uploaded to brain slot 0, staged
+  (tx 4cfM3K3b…7udfPnB), early activation rejected, activated after the 100-slot timelock (tx 5TNhUKxw…784Y).
+- `dauntless-node` now runs `~/.local/opt/dauntless-node-0fa70bc` with `--propamm-repeg
+  --propamm-raydium-cpmm-pool CHNLEpsmGFWTG6fRwxXZbeNyiogbsZEFSRp4sWMUhAAW` (unit backup
+  `dauntless-node.service.bak-385b572`). The keeper reached `confirmed:jupiter+dexscreener+raydium` 6 s after
+  start.
+- App prod dpl_7AAybkTeBfziXmdGUL4nsNzpfTT8 (rollback dpl_knnkHxmM1deKj5Be4z9g11eutqX7). `/swap` on dauntless.rip
+  rewrites to it, and both serve the gap guard.
+- Pool unpaused: tx n12jefNq…1Pep4 (slot 482438658). First v2 keeper tick posted the confirmed mid (tx
+  U4LdHNRz…Bnsf); gap 42 bps, below the trigger, so no re-peg. Live `/swap` quote: 0.02 SOL -> 7,926.36
+  $DAUNTLESS at 0.57% (gap + 15 bps).
+- Verification before the upgrade:
+  - workspace tests (0 failures);
+  - LiteSVM 12/12;
+  - 50-swap parity fuzz (exact 50/50, breaker 10, repeg ok 10 / cooldown 5 / band 5, vq swaps 22, max 231,779 CU);
+  - Python 29;
+  - vitest 300;
+  - `.so` OpSec scan;
+  - local validator drill: v1 deploy, v1 pools, in-place upgrade with pool bytes identical, v2 checks on WSOL
+    and USDC pools, Gen #0002 rotation (`logs/propamm_drill_20261217T021837Z.json`).
+- Rollback: recenter to `virtual_quote_offset = 0` (already the case), then
+  `solana program deploy deploy/propamm/v1_6c866713.so --program-id 9hdUf…pbpy` with the deployer key. Gen #0001
+  remains in brain slot 1.
