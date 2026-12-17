@@ -8,6 +8,7 @@ import {
   FLAG_SLOPE_K_BOUND,
   FLAG_STALE_FLOOR,
   FLAG_SURGE,
+  ADVERSE_BREAKER_BPS,
   FX_SHIELD_MARGIN_BPS,
   LOGIT_HALF_RANGE,
   MAX_BASE_FEE_BPS,
@@ -26,7 +27,7 @@ import {
   I64_MAX,
 } from "./constants";
 import { evalReflexBitnet, type PreparedBrain } from "./kernel";
-import { clonePool, effectiveBase, type PoolState } from "./layout";
+import { clonePool, effectiveBase, effectiveQuote, type PoolState } from "./layout";
 import {
   bpsFloor,
   clampI32,
@@ -80,13 +81,42 @@ export interface SwapQuote {
 
 const satSubU64 = (a: bigint, b: bigint) => (a > b ? a - b : 0n);
 
-function spotOf(pool: PoolState): bigint {
-  return spotQ64(pool.reserveQuote, effectiveBase(pool));
+export function spotOf(pool: PoolState): bigint {
+  return spotQ64(effectiveQuote(pool), effectiveBase(pool));
+}
+
+/** v2 gap guard for UIs: the pool-vs-oracle gap and which direction the breaker blocks. */
+export interface GapGuard {
+  /** `div_bps(spot, oracle)`: negative when the pool is below the oracle. Null with no oracle. */
+  gapBps: number | null;
+  oracleFresh: boolean;
+  buyBlocked: boolean;
+  sellBlocked: boolean;
+}
+
+export function gapGuard(pool: PoolState, slot: bigint): GapGuard {
+  const oracle = pool.oraclePriceQ64;
+  if (oracle === 0n) return { gapBps: null, oracleFresh: false, buyBlocked: false, sellBlocked: false };
+  const staleness = slot > pool.oracleUpdatedSlot ? slot - pool.oracleUpdatedSlot : 0n;
+  const oracleFresh = staleness <= BigInt(pool.maxOracleStalenessSlots);
+  const g = divBps(spotOf(pool), oracle);
+  return {
+    gapBps: g,
+    oracleFresh,
+    buyBlocked: adverseGapBps(g, !oracleFresh, true) > ADVERSE_BREAKER_BPS,
+    sellBlocked: adverseGapBps(g, !oracleFresh, false) > ADVERSE_BREAKER_BPS,
+  };
+}
+
+/** Adverse oracle gap of a trade in bps (0 when favourable or when the oracle is unset/stale). */
+export function adverseGapBps(oracleDivBps: number, oracleStale: boolean, quoteToBase: boolean): number {
+  if (oracleStale) return 0;
+  const a = quoteToBase ? -oracleDivBps : oracleDivBps;
+  return a > 0 ? Math.min(a, 1_000_000) : 0;
 }
 
 export function preTrade(pool: PoolState, slot: bigint, inAmount: bigint, quoteToBase: boolean): PreTrade {
-  const effBase = effectiveBase(pool);
-  const spot = spotQ64(pool.reserveQuote, effBase);
+  const spot = spotOf(pool);
   const realIn = quoteToBase ? pool.reserveQuote : pool.reserveBase;
   let sizeBps: number;
   if (realIn === 0n) {
@@ -208,7 +238,8 @@ export function priceWithLogits(
 ): SwapQuote {
   const terms = mapLogits(logits, quoteToBase);
   const effBase = effectiveBase(pool);
-  const [effIn, effOut] = quoteToBase ? [pool.reserveQuote, effBase] : [effBase, pool.reserveQuote];
+  const effQuote = effectiveQuote(pool);
+  const [effIn, effOut] = quoteToBase ? [effQuote, effBase] : [effBase, effQuote];
   if (effIn > MAX_EFFECTIVE_RESERVE || effOut > MAX_EFFECTIVE_RESERVE) throw new PropAmmError("ReserveTooLarge");
   let flags = 0;
   if (pre.sameSlot) flags |= FLAG_SAME_SLOT;
@@ -220,20 +251,9 @@ export function priceWithLogits(
     flags |= FLAG_STALE_FLOOR;
   }
 
-  // FX / oracle-lag shield on the fee-free constant-product post-trade spot.
-  const oracle = pool.oraclePriceQ64;
-  let adverse = 0;
-  if (oracle !== 0n) {
-    const out0 = mulDivU64(effOut, inAmount, effIn + inAmount);
-    const [postQ, postT] = quoteToBase
-      ? [pool.reserveQuote + inAmount, effBase - out0]
-      : [pool.reserveQuote - out0, effBase + inAmount];
-    if (postT > 0n) {
-      const d = divBps(spotQ64(postQ, postT), oracle);
-      const a = quoteToBase ? d : -d;
-      if (a > 0) adverse = Math.min(a, 1_000_000);
-    }
-  }
+  // Oracle-lag shield on the pre-trade gap (see `adverse_gap_bps` in the Rust core).
+  const adverse = adverseGapBps(pre.oracleDivBps, pre.oracleStale, quoteToBase);
+  if (adverse > ADVERSE_BREAKER_BPS) throw new PropAmmError("AdverseGapBreaker");
   if (adverse > 0) {
     const shield = Math.min(MAX_FEE_BPS, Math.max(neural, Math.min(adverse + FX_SHIELD_MARGIN_BPS, U32_MAX)));
     if (shield > feeBps) {
@@ -268,7 +288,7 @@ export function priceWithLogits(
   if (out === 0n) throw new PropAmmError("ZeroOutput");
   if (quoteToBase) {
     if (out > satSubU64(pool.reserveBase, pool.minRealTokenFloor)) throw new PropAmmError("CeilingBreached");
-  } else if (out >= pool.reserveQuote) {
+  } else if (out >= satSubU64(pool.reserveQuote, pool.minRealQuoteFloor)) {
     throw new PropAmmError("CeilingBreached");
   }
   if (newIn * (effOut - out) < kBefore) throw new PropAmmError("InvariantViolated");

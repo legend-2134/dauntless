@@ -36,6 +36,13 @@ pub fn program_so() -> Vec<u8> {
     std::fs::read(&p).unwrap_or_else(|e| panic!("missing {p:?} (run scripts/build_all_sbf.sh): {e}"))
 }
 
+/// The deployed v1 program (`6c866713...`), frozen in `deploy/propamm/` for the in-place
+/// upgrade tests and as the rollback binary.
+pub fn program_v1_so() -> Vec<u8> {
+    let p = deploy_dir().parent().unwrap().parent().unwrap().join("deploy/propamm/v1_6c866713.so");
+    std::fs::read(&p).unwrap_or_else(|e| panic!("missing {p:?}: {e}"))
+}
+
 pub fn mint_bytes(supply: u64, decimals: u8, authority: &Address) -> Vec<u8> {
     let mut d = vec![0u8; 82];
     d[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -81,9 +88,14 @@ impl PoolEnv {
     /// Fresh SVM with the program, both mints and funded token accounts. `quote_decimals` 9 = a
     /// WSOL-style pool, 6 = a USDC-style pool. Base is 6 decimals like `$DAUNTLESS`.
     pub fn new(quote_decimals: u8, seed: u8) -> Self {
+        Self::new_with_program(quote_decimals, seed, &program_so())
+    }
+
+    /// Same as [`PoolEnv::new`] with an explicit program binary (e.g. the v1 `.so`).
+    pub fn new_with_program(quote_decimals: u8, seed: u8, so: &[u8]) -> Self {
         let mut svm = LiteSVM::new();
         let program_id = Address::new_from_array([0x51 ^ seed; 32]);
-        svm.add_program(program_id, &program_so()).unwrap();
+        svm.add_program(program_id, so).unwrap();
         let authority = Keypair::new_from_array([1 + seed; 32]);
         let keeper = Keypair::new_from_array([2 + seed; 32]);
         let brain_signer = Keypair::new_from_array([3 + seed; 32]);
@@ -137,6 +149,12 @@ impl PoolEnv {
         };
         env.warp(1_000);
         env
+    }
+
+    /// Replaces the program bytes under the same program id; every account is left as it is.
+    pub fn upgrade_program(&mut self, so: &[u8]) {
+        self.svm.add_program(self.program_id, so).unwrap();
+        self.svm.expire_blockhash();
     }
 
     pub fn warp(&mut self, slot: u64) {
@@ -321,6 +339,52 @@ impl PoolEnv {
             &data,
             vec![AccountMeta::new_readonly(self.keeper.pubkey(), true), AccountMeta::new(self.pool, false)],
         )
+    }
+
+    pub fn ix_deposit_v2(&self, base: u64, quote: u64, offset: u64, floor: u64, vquote: u64) -> Instruction {
+        let mut ix = self.ix_deposit(base, quote, offset, floor);
+        ix.data.extend_from_slice(&vquote.to_le_bytes());
+        ix
+    }
+
+    pub fn ix_repeg(&self) -> Instruction {
+        Instruction::new_with_bytes(
+            self.program_id,
+            &[IX_REPEG],
+            vec![AccountMeta::new_readonly(self.keeper.pubkey(), true), AccountMeta::new(self.pool, false)],
+        )
+    }
+
+    pub fn ix_set_repeg_params(&self, p: &RepegParams) -> Instruction {
+        Instruction::new_with_bytes(
+            self.program_id,
+            &p.encode(),
+            vec![AccountMeta::new_readonly(self.authority.pubkey(), true), AccountMeta::new(self.pool, false)],
+        )
+    }
+
+    pub fn ix_set_oracle_keeper(&self, keeper: &Address) -> Instruction {
+        let mut data = vec![IX_SET_ORACLE_KEEPER];
+        data.extend_from_slice(keeper.as_ref());
+        Instruction::new_with_bytes(
+            self.program_id,
+            &data,
+            vec![AccountMeta::new_readonly(self.authority.pubkey(), true), AccountMeta::new(self.pool, false)],
+        )
+    }
+
+    /// Default v2 parameters (the ones the Mainnet pool is set to).
+    pub fn default_repeg_params(&self) -> RepegParams {
+        let p = self.pool_state();
+        RepegParams {
+            band_bps: 3_000,
+            step_bps: 250,
+            trigger_bps: 300,
+            cooldown_slots: 140,
+            max_staleness_slots: 50,
+            window_budget_bps: 6_000,
+            min_real_quote_floor: p.reserve_quote / 20,
+        }
     }
 
     pub fn ix_set_paused(&self, paused: bool) -> Instruction {

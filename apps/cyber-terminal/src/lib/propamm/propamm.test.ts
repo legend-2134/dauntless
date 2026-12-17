@@ -31,8 +31,10 @@ import {
   encodePool,
   evalReflexBitnet,
   flog,
+  gapGuard,
   prepareBrain,
   quoteExactIn,
+  spotOf,
   spotQ64,
   syntheticWeights,
 } from "./index";
@@ -206,5 +208,27 @@ describe(`propamm parity cases (${V.cases.length})`, () => {
       applySwap(post, slot, quote);
       expect(hex(encodePool(post))).toBe(c.post_pool_hex);
     });
+  });
+});
+
+describe("v2 gap guard", () => {
+  it("blocks only the adverse direction past 900 bps with a fresh oracle", () => {
+    const pool = decodePool(unhex(V.cases[0].pool_hex));
+    const spot = spotOf(pool);
+    pool.oracleUpdatedSlot = 1_000n;
+    pool.maxOracleStalenessSlots = 150;
+    pool.oraclePriceQ64 = spot + (spot * 12n) / 100n; // pool ~10.7% below the oracle
+    let g = gapGuard(pool, 1_010n);
+    expect(g.oracleFresh).toBe(true);
+    expect(g.gapBps! < -900).toBe(true);
+    expect([g.buyBlocked, g.sellBlocked]).toEqual([true, false]);
+    pool.oraclePriceQ64 = spot - (spot * 12n) / 100n; // pool above the oracle
+    g = gapGuard(pool, 1_010n);
+    expect([g.buyBlocked, g.sellBlocked]).toEqual([false, true]);
+    g = gapGuard(pool, 1_200n); // stale: breaker off
+    expect([g.oracleFresh, g.buyBlocked, g.sellBlocked]).toEqual([false, false, false]);
+    pool.oraclePriceQ64 = spot + (spot * 5n) / 100n;
+    g = gapGuard(pool, 1_010n);
+    expect([g.buyBlocked, g.sellBlocked]).toEqual([false, false]);
   });
 });

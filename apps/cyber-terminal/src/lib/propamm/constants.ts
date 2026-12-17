@@ -14,6 +14,8 @@ export const MAX_SURGE_BPS = 500;
 export const MAX_FEE_BPS = 1_000;
 export const STALE_ORACLE_FEE_FLOOR_BPS = 250;
 export const FX_SHIELD_MARGIN_BPS = 15;
+export const ADVERSE_BREAKER_BPS = 900;
+export const REPEG_WINDOW_SLOTS = 400_000n;
 export const BURN_SHARE_BPS = 3_000n;
 export const SLOPE_MIN_Q32 = 3_650_722_201n;
 export const SLOPE_MAX_Q32 = 6_442_450_944n;
@@ -86,7 +88,14 @@ export type PropErrorName =
   | "BadChunk"
   | "BadGeneration"
   | "ReserveTooLarge"
-  | "BadParams";
+  | "BadParams"
+  | "AdverseGapBreaker"
+  | "RepegDisabled"
+  | "RepegCooldown"
+  | "RepegOracleStale"
+  | "RepegBelowTrigger"
+  | "RepegBandExhausted"
+  | "RepegBudgetExhausted";
 
 /** Program custom error codes (`PropError as u32`). */
 export const PROP_ERROR_CODES: Record<PropErrorName, number> = {
@@ -109,6 +118,13 @@ export const PROP_ERROR_CODES: Record<PropErrorName, number> = {
   BadGeneration: 17,
   ReserveTooLarge: 18,
   BadParams: 19,
+  AdverseGapBreaker: 20,
+  RepegDisabled: 21,
+  RepegCooldown: 22,
+  RepegOracleStale: 23,
+  RepegBelowTrigger: 24,
+  RepegBandExhausted: 25,
+  RepegBudgetExhausted: 26,
 };
 
 /** Error with the Rust `PropError` variant name in `kind`. */

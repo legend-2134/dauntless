@@ -26,6 +26,7 @@ from distill_reflex_bitnet import eval_reflex_bitnet_py
 HERE = Path(__file__).resolve().parent
 WORKSPACE_ROOT = HERE.parents[1]
 FIXTURE = HERE / "fixtures" / "propamm_vectors.json"
+GEN0002 = HERE / "artifacts" / "gen0002_propamm_weights.bin"
 GEN0001 = HERE / "artifacts" / "gen0001_propamm_weights.bin"
 BIG_FIELDS = ("out_amount", "fee_amount", "burn_amount", "retained_fee", "slope_q32")
 
@@ -58,6 +59,34 @@ def check_vectors(doc: dict) -> int:
         assert res == c["result"], f"case {i}: quote {res} != {c['result']}"
         assert post == c["post_pool_hex"], f"case {i}: post-pool bytes"
     return ok
+
+
+def check_repeg_vectors(doc: dict) -> int:
+    ok = 0
+    for i, c in enumerate(doc["repeg"]):
+        pool = pc.PoolState.load(bytes.fromhex(c["pool_hex"]))
+        assert pool.to_bytes().hex() == c["pool_hex"], f"repeg {i}: round-trip"
+        slot = int(c["slot"])
+        try:
+            pl = pc.plan_repeg(pool, slot)
+            res = {"ok": {
+                "target_q64": str(pl.target_q64), "new_spot_q64": str(pl.new_spot_q64),
+                "virtual_token_offset": str(pl.virtual_token_offset),
+                "virtual_quote_offset": str(pl.virtual_quote_offset),
+                "step_bps": pl.step_bps, "window_used_bps": pl.window_used_bps,
+            }}
+            pc.apply_repeg(pool, slot, pl)
+            post = pool.to_bytes().hex()
+            ok += 1
+        except pc.PropError as e:
+            res, post = {"err": e.name}, None
+        assert res == c["result"], f"repeg {i}: {res} != {c['result']}"
+        assert post == c["post_pool_hex"], f"repeg {i}: post bytes"
+    return ok
+
+
+def test_repeg_vectors_match(vectors: dict) -> None:
+    assert check_repeg_vectors(vectors) > 30
 
 
 @pytest.fixture(scope="module")
@@ -98,7 +127,7 @@ def test_synthetic_weights_port(vectors: dict) -> None:
 
 
 def test_fixture_cases_bit_exact(vectors: dict) -> None:
-    assert len(vectors["cases"]) == 216  # 180 rolling cases + 36 oracle-age sweep cases
+    assert len(vectors["cases"]) == 276  # 180 rolling + 36 oracle-age sweep + 60 v2 (virtual quote, breaker)
     ages = set()
     for c in vectors["cases"]:
         p = pc.PoolState.load(bytes.fromhex(c["pool_hex"]))
@@ -213,6 +242,35 @@ def test_gen0001_oracle_age_step(gen0001_heldout) -> None:
     assert rep["burst"]["640-900"] >= rep["burst"]["0-600"], rep["burst"]
     assert all(s.oracle_age <= 900 for s in gen0001_heldout)
     assert any(s.oracle_age >= STALE_STEP_AGE for s in gen0001_heldout)
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo not installed")
+def test_gen0002_rust_vectors_bit_exact(tmp_path: Path) -> None:
+    out = tmp_path / "gen0002_vectors.json"
+    subprocess.run(
+        ["cargo", "run", "-q", "-p", "dauntless-jupiter-sdk", "--bin", "propamm-vectors", "--", str(out), str(GEN0002)],
+        cwd=str(WORKSPACE_ROOT), check=True,
+    )
+    doc = json.loads(out.read_text())
+    assert doc["weights_hex"] == GEN0002.read_bytes().hex()
+    assert check_vectors(doc) > 100
+    check_repeg_vectors(doc)
+
+
+def test_gen0002_gap_acceptance() -> None:
+    """Gen #0002 on held-out gap regimes (brain in the loop): adverse fills cover gap + 15 bps,
+    favourable fills stay cheap, and the no-gap class bands still hold."""
+    from train_propamm_bitnet import (BANDS, GAP_LEVELS_BPS, HEALTHY_AGE_MAX, class_report, gap_ok,
+                                      gap_report, heldout_samples)
+
+    held = heldout_samples(GEN0002.read_bytes(), gap_regimes=True)
+    g = gap_report(held)
+    print(g)
+    assert gap_ok(g), g
+    rep = class_report([s for s in held if s.oracle_age <= HEALTHY_AGE_MAX
+                        and (-s.oracle_div_bps if s.quote_to_base else s.oracle_div_bps) < GAP_LEVELS_BPS[0]])
+    for cls, (lo, hi) in BANDS.items():
+        assert lo <= rep[cls]["median"] <= hi and rep[cls]["in_band_share"] >= 0.8, (cls, rep[cls])
 
 
 # ---------------------------------------------------------------------------

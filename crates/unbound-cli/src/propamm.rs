@@ -175,8 +175,72 @@ pub enum PropammCmd {
         virtual_token_offset: u64,
         #[arg(long)]
         min_real_token_floor: u64,
+        /// v2: virtual quote offset (sends the 41-byte deposit form). Omitted = 0 (33-byte form).
+        #[arg(long)]
+        virtual_quote_offset: Option<u64>,
         #[command(flatten)]
         mid: MidArgs,
+    },
+    /// v2: set the keeper re-peg parameters and the real-quote floor; re-anchors the peg at the
+    /// live spot (no reserves move). Turns a v1 pool into v2.
+    SetRepegParams {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        pool: String,
+        #[arg(long)]
+        authority_keypair: PathBuf,
+        /// Max drift of the peg from the authority anchor (0 disables re-pegging).
+        #[arg(long, default_value_t = 3_000)]
+        band_bps: u16,
+        #[arg(long, default_value_t = 250)]
+        step_bps: u16,
+        #[arg(long, default_value_t = 300)]
+        trigger_bps: u16,
+        #[arg(long, default_value_t = 140)]
+        cooldown_slots: u16,
+        #[arg(long, default_value_t = 50)]
+        max_staleness_slots: u16,
+        /// Total re-peg movement allowed per ~24 h window (400,000 slots).
+        #[arg(long, default_value_t = 6_000)]
+        window_budget_bps: u16,
+        /// Real quote never paid out by sells (raw). Default: 5% of the current real quote.
+        #[arg(long)]
+        min_real_quote_floor: Option<u64>,
+    },
+    /// v2: re-anchor the peg band at the live spot with the pool's current parameters (resets the
+    /// budget window; no reserves move).
+    ResetAnchor {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        pool: String,
+        #[arg(long)]
+        authority_keypair: PathBuf,
+    },
+    /// v2: rotate the oracle keeper key.
+    SetKeeper {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        pool: String,
+        #[arg(long)]
+        authority_keypair: PathBuf,
+        #[arg(long)]
+        new_keeper: String,
+    },
+    /// v2: one manual re-peg step with the keeper key. With --oracle-mid, posts that oracle price
+    /// first in the same transaction.
+    Repeg {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        pool: String,
+        #[arg(long)]
+        keeper_keypair: PathBuf,
+        /// Quote per 1 base token (UI units) to post as the oracle before re-pegging.
+        #[arg(long)]
+        oracle_mid: Option<f64>,
     },
     /// Upload an evolved brain bundle to the standby slot, stage it with its Ed25519 receipt,
     /// and (with --activate) wait out the 100-slot timelock and flip it live.
@@ -203,6 +267,9 @@ pub struct MidArgs {
     /// Fetch the mid from Jupiter's public price API (base and quote USD prices).
     #[arg(long)]
     pub dex_mid_jupiter: bool,
+    /// Fetch the mid from DexScreener (most liquid pair of exactly base/quote, >= $1K liquidity).
+    #[arg(long, conflicts_with = "dex_mid_jupiter")]
+    pub dex_mid_dexscreener: bool,
     /// Skip the spot pre-flight (local drills on fresh mints that have no DEX market).
     #[arg(long)]
     pub skip_spot_preflight: bool,
@@ -317,7 +384,7 @@ pub async fn run(cmd: PropammCmd) -> Result<()> {
             ixs.push(ix_withdraw(&c.program_id, &auth.pubkey(), &pool, &st, &db, &dq, u64::MAX, u64::MAX));
             c.execute("withdraw-all", ixs, Some(vec![&auth]), ADMIN_CU_LIMIT, json!({ "dst_base": db.to_string(), "dst_quote": dq.to_string() })).await?
         }
-        PropammCmd::Recenter { common, pool, authority_keypair, base_amount, quote_amount, virtual_token_offset, min_real_token_floor, mid } => {
+        PropammCmd::Recenter { common, pool, authority_keypair, base_amount, quote_amount, virtual_token_offset, min_real_token_floor, virtual_quote_offset, mid } => {
             let c = Client::new(&common)?;
             let auth = load_keypair_file(&authority_keypair)?;
             let pool = addr(&pool)?;
@@ -327,15 +394,73 @@ pub async fn run(cmd: PropammCmd) -> Result<()> {
                 &c,
                 &mid,
                 st.reserve_base + base_amount,
-                st.reserve_quote + quote_amount,
+                st.reserve_quote + quote_amount + virtual_quote_offset.unwrap_or(0),
                 virtual_token_offset,
                 (st.base_decimals, st.quote_decimals),
                 &bm,
                 &qm,
             )
             .await?;
-            let ix = ix_deposit(&c.program_id, &auth.pubkey(), &pool, &st, &ata(&auth.pubkey(), &bm), &ata(&auth.pubkey(), &qm), base_amount, quote_amount, virtual_token_offset, min_real_token_floor);
-            c.execute("recenter", vec![ix], Some(vec![&auth]), ADMIN_CU_LIMIT, json!({ "preflight": preflight })).await?
+            let mut ix = ix_deposit(&c.program_id, &auth.pubkey(), &pool, &st, &ata(&auth.pubkey(), &bm), &ata(&auth.pubkey(), &qm), base_amount, quote_amount, virtual_token_offset, min_real_token_floor);
+            if let Some(vq) = virtual_quote_offset {
+                ix.data.extend_from_slice(&vq.to_le_bytes());
+            }
+            c.execute("recenter", vec![ix], Some(vec![&auth]), ADMIN_CU_LIMIT, json!({ "preflight": preflight, "virtual_quote_offset": virtual_quote_offset.unwrap_or(0).to_string() })).await?
+        }
+        PropammCmd::SetRepegParams { common, pool, authority_keypair, band_bps, step_bps, trigger_bps, cooldown_slots, max_staleness_slots, window_budget_bps, min_real_quote_floor } => {
+            let c = Client::new(&common)?;
+            let auth = load_keypair_file(&authority_keypair)?;
+            let pool = addr(&pool)?;
+            let st = c.pool_state(&pool).await?;
+            let params = RepegParams {
+                band_bps, step_bps, trigger_bps, cooldown_slots, max_staleness_slots, window_budget_bps,
+                min_real_quote_floor: min_real_quote_floor.unwrap_or(st.reserve_quote / 20),
+            };
+            params.validate(&st).map_err(|e| anyhow!("rejected by the program's bounds: {e:?}"))?;
+            let ix = ix_set_repeg_params(&c.program_id, &auth.pubkey(), &pool, &params);
+            c.execute("set-repeg-params", vec![ix], Some(vec![&auth]), ADMIN_CU_LIMIT, repeg_params_json(&params, &st)).await?
+        }
+        PropammCmd::ResetAnchor { common, pool, authority_keypair } => {
+            let c = Client::new(&common)?;
+            let auth = load_keypair_file(&authority_keypair)?;
+            let pool = addr(&pool)?;
+            let st = c.pool_state(&pool).await?;
+            if st.version < 2 || st.repeg_band_bps == 0 {
+                bail!("pool has no re-peg parameters yet: run set-repeg-params first");
+            }
+            let params = RepegParams::of(&st);
+            let ix = ix_set_repeg_params(&c.program_id, &auth.pubkey(), &pool, &params);
+            c.execute("reset-anchor", vec![ix], Some(vec![&auth]), ADMIN_CU_LIMIT, repeg_params_json(&params, &st)).await?
+        }
+        PropammCmd::SetKeeper { common, pool, authority_keypair, new_keeper } => {
+            let c = Client::new(&common)?;
+            let auth = load_keypair_file(&authority_keypair)?;
+            let k = addr(&new_keeper)?;
+            let ix = ix_set_oracle_keeper(&c.program_id, &auth.pubkey(), &addr(&pool)?, &k);
+            c.execute("set-keeper", vec![ix], Some(vec![&auth]), ADMIN_CU_LIMIT, json!({ "new_keeper": k.to_string() })).await?
+        }
+        PropammCmd::Repeg { common, pool, keeper_keypair, oracle_mid } => {
+            let c = Client::new(&common)?;
+            let keeper = load_keypair_file(&keeper_keypair)?;
+            let pool = addr(&pool)?;
+            let mut st = c.pool_state(&pool).await?;
+            let slot = c.slot().await?;
+            let mut ixs = Vec::new();
+            if let Some(m) = oracle_mid {
+                let px = ui_to_q64(m, (st.base_decimals, st.quote_decimals))?;
+                ixs.push(ix_update_microprice(&c.program_id, &keeper.pubkey(), &pool, px));
+                st.set_oracle_price(px);
+                st.oracle_updated_slot = slot;
+            }
+            let plan = plan_repeg(&st, slot).map_err(|e| anyhow!("re-peg not possible now: {e:?}"))?;
+            ixs.push(ix_repeg(&c.program_id, &keeper.pubkey(), &pool));
+            let d = (st.base_decimals, st.quote_decimals);
+            c.execute("repeg", ixs, Some(vec![&keeper]), 20_000, json!({
+                "spot_ui_before": q64_to_ui(plan.spot_q64, d), "target_ui": q64_to_ui(plan.target_q64, d),
+                "new_spot_ui": q64_to_ui(plan.new_spot_q64, d), "step_bps": plan.step_bps,
+                "virtual_token_offset": plan.virtual_token_offset.to_string(), "virtual_quote_offset": plan.virtual_quote_offset.to_string(),
+                "window_used_bps": plan.window_used_bps, "window_budget_bps": st.repeg_window_budget_bps,
+            })).await?
         }
         PropammCmd::RotateBrain { common, pool, authority_keypair, bundle, activate } => {
             let c = Client::new(&common)?;
@@ -544,6 +669,46 @@ pub fn ix_withdraw(
             AccountMeta::new_readonly(TOKEN_PROGRAM, false),
         ],
     )
+}
+
+pub fn ix_repeg(program_id: &Address, keeper: &Address, pool: &Address) -> Instruction {
+    Instruction::new_with_bytes(*program_id, &[IX_REPEG], vec![AccountMeta::new_readonly(*keeper, true), AccountMeta::new(*pool, false)])
+}
+
+pub fn ix_set_repeg_params(program_id: &Address, authority: &Address, pool: &Address, p: &RepegParams) -> Instruction {
+    Instruction::new_with_bytes(*program_id, &p.encode(), vec![AccountMeta::new_readonly(*authority, true), AccountMeta::new(*pool, false)])
+}
+
+pub fn ix_set_oracle_keeper(program_id: &Address, authority: &Address, pool: &Address, keeper: &Address) -> Instruction {
+    let mut data = vec![IX_SET_ORACLE_KEEPER];
+    data.extend_from_slice(keeper.as_ref());
+    Instruction::new_with_bytes(*program_id, &data, vec![AccountMeta::new_readonly(*authority, true), AccountMeta::new(*pool, false)])
+}
+
+/// UI price (quote per 1 base token) to the raw-unit Q64 cross rate the program stores.
+pub fn ui_to_q64(mid_ui: f64, decimals: (u8, u8)) -> Result<u128> {
+    if !(mid_ui.is_finite() && mid_ui > 0.0) {
+        bail!("price must be positive");
+    }
+    let raw = mid_ui * 10f64.powi(decimals.1 as i32 - decimals.0 as i32);
+    let q = raw * 18_446_744_073_709_551_616.0;
+    if !(q >= 1.0 && q < 1.0e37) {
+        bail!("price out of range");
+    }
+    Ok(q as u128)
+}
+
+pub fn q64_to_ui(q: u128, decimals: (u8, u8)) -> f64 {
+    q as f64 / 18_446_744_073_709_551_616.0 * 10f64.powi(decimals.0 as i32 - decimals.1 as i32)
+}
+
+fn repeg_params_json(p: &RepegParams, st: &PoolState) -> Value {
+    json!({
+        "band_bps": p.band_bps, "step_bps": p.step_bps, "trigger_bps": p.trigger_bps, "cooldown_slots": p.cooldown_slots,
+        "max_staleness_slots": p.max_staleness_slots, "window_budget_bps": p.window_budget_bps,
+        "min_real_quote_floor": p.min_real_quote_floor.to_string(),
+        "anchor_spot_ui": q64_to_ui(st.spot_q64().unwrap_or(0), (st.base_decimals, st.quote_decimals)),
+    })
 }
 
 pub fn ix_set_paused(program_id: &Address, authority: &Address, pool: &Address, paused: bool) -> Instruction {
@@ -851,10 +1016,11 @@ async fn spot_preflight(
     if mid.skip_spot_preflight {
         return Ok(json!({ "effective_spot": spot, "skipped": true }));
     }
-    let (dex_mid, source) = match (mid.dex_mid, mid.dex_mid_jupiter) {
-        (Some(m), _) => (m, "flag".to_string()),
-        (None, true) => (jupiter_cross_mid(&c.http, base_mint, quote_mint).await?, "jupiter price api".to_string()),
-        (None, false) => bail!("pass --dex-mid <quote per base> or --dex-mid-jupiter (or --skip-spot-preflight on local drills)"),
+    let (dex_mid, source) = match (mid.dex_mid, mid.dex_mid_jupiter, mid.dex_mid_dexscreener) {
+        (Some(m), _, _) => (m, "flag".to_string()),
+        (None, true, _) => (jupiter_cross_mid(&c.http, base_mint, quote_mint).await?, "jupiter price api".to_string()),
+        (None, false, true) => (dexscreener_cross_mid(&c.http, base_mint, quote_mint).await?, "dexscreener".to_string()),
+        (None, false, false) => bail!("pass --dex-mid <quote per base>, --dex-mid-jupiter or --dex-mid-dexscreener (or --skip-spot-preflight on local drills)"),
     };
     let dev = (spot / dex_mid - 1.0).abs() * 10_000.0;
     let report = json!({ "effective_spot": spot, "dex_mid": dex_mid, "mid_source": source, "deviation_bps": dev, "max_bps": SPOT_PREFLIGHT_MAX_BPS });
@@ -866,10 +1032,11 @@ async fn spot_preflight(
 
 /// Quote per 1 base token (UI units) from `--dex-mid` or the Jupiter price API.
 async fn resolve_mid(c: &Client, mid: &MidArgs, base: &Address, quote: &Address) -> Result<f64> {
-    match (mid.dex_mid, mid.dex_mid_jupiter) {
-        (Some(m), _) => Ok(m),
-        (None, true) => jupiter_cross_mid(&c.http, base, quote).await,
-        (None, false) => bail!("--ceiling-multiple needs a mid: pass --dex-mid <quote per base> or --dex-mid-jupiter"),
+    match (mid.dex_mid, mid.dex_mid_jupiter, mid.dex_mid_dexscreener) {
+        (Some(m), _, _) => Ok(m),
+        (None, true, _) => jupiter_cross_mid(&c.http, base, quote).await,
+        (None, false, true) => dexscreener_cross_mid(&c.http, base, quote).await,
+        (None, false, false) => bail!("--ceiling-multiple needs a mid: pass --dex-mid, --dex-mid-jupiter or --dex-mid-dexscreener"),
     }
 }
 
@@ -974,6 +1141,37 @@ pub async fn jupiter_cross_mid(http: &reqwest::Client, base: &Address, quote: &A
     Err(last)
 }
 
+/// Quote per 1 base token from DexScreener: the most liquid Solana pair of exactly base/quote
+/// (either orientation) with at least $1K liquidity.
+pub async fn dexscreener_cross_mid(http: &reqwest::Client, base: &Address, quote: &Address) -> Result<f64> {
+    let url = format!("https://api.dexscreener.com/latest/dex/tokens/{base}");
+    let v: Value = http.get(&url).timeout(Duration::from_secs(15)).send().await?.json().await?;
+    let (b, q) = (base.to_string(), quote.to_string());
+    let mut best: Option<(f64, f64)> = None;
+    for p in v["pairs"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        if p["chainId"].as_str() != Some("solana") {
+            continue;
+        }
+        let liq = p["liquidity"]["usd"].as_f64().unwrap_or(0.0);
+        let native: f64 = match p["priceNative"].as_str().and_then(|x| x.parse().ok()) {
+            Some(n) if n > 0.0 => n,
+            _ => continue,
+        };
+        let (pb, pq) = (p["baseToken"]["address"].as_str().unwrap_or(""), p["quoteToken"]["address"].as_str().unwrap_or(""));
+        let px = if pb == b && pq == q {
+            native
+        } else if pb == q && pq == b {
+            1.0 / native
+        } else {
+            continue;
+        };
+        if liq >= 1_000.0 && best.map_or(true, |(l, _)| liq > l) {
+            best = Some((liq, px));
+        }
+    }
+    best.map(|(_, px)| px).ok_or_else(|| anyhow!("no DexScreener pair {b}/{q} with >= $1K liquidity"))
+}
+
 pub async fn status(c: &Client, pool: &Address) -> Result<Value> {
     let st = c.pool_state(pool).await?;
     let slot = c.slot().await?;
@@ -1010,7 +1208,25 @@ pub async fn status(c: &Client, pool: &Address) -> Result<Value> {
         "min_real_token_floor": st.min_real_token_floor.to_string(),
         "sellable_base_before_ceiling": st.reserve_base.saturating_sub(st.min_real_token_floor).to_string(),
         "spot_q64": spot.to_string(),
-        "spot_ui": effective_spot_ui(st.reserve_base, st.reserve_quote, st.virtual_token_offset, (st.base_decimals, st.quote_decimals)),
+        "spot_ui": effective_spot_ui(st.reserve_base, st.reserve_quote + st.virtual_quote_offset, st.virtual_token_offset, (st.base_decimals, st.quote_decimals)),
+        "version": st.version,
+        "virtual_quote_offset": st.virtual_quote_offset.to_string(),
+        "min_real_quote_floor": st.min_real_quote_floor.to_string(),
+        "repeg": {
+            "enabled": st.version >= 2 && st.repeg_band_bps > 0,
+            "band_bps": st.repeg_band_bps, "step_bps": st.repeg_step_bps, "trigger_bps": st.repeg_trigger_bps,
+            "cooldown_slots": st.repeg_cooldown_slots, "max_staleness_slots": st.repeg_max_staleness_slots,
+            "window_budget_bps": st.repeg_window_budget_bps, "window_used_bps": st.repeg_window_used_bps,
+            "window_start_slot": st.repeg_window_start_slot, "last_repeg_slot": st.last_repeg_slot,
+            "anchor_ui": q64_to_ui(st.peg_anchor(), (st.base_decimals, st.quote_decimals)),
+            "spot_vs_anchor_bps": if st.peg_anchor() == 0 { 0 } else { div_bps(spot, st.peg_anchor()) },
+        },
+        "breaker": {
+            "adverse_breaker_bps": ADVERSE_BREAKER_BPS,
+            "oracle_fresh": oracle != 0 && slot.saturating_sub(st.oracle_updated_slot) <= st.max_oracle_staleness_slots as u64,
+            "buys_blocked": adverse_gap_bps(div_bps(spot, oracle), oracle == 0 || slot.saturating_sub(st.oracle_updated_slot) > st.max_oracle_staleness_slots as u64, true) > ADVERSE_BREAKER_BPS,
+            "sells_blocked": adverse_gap_bps(div_bps(spot, oracle), oracle == 0 || slot.saturating_sub(st.oracle_updated_slot) > st.max_oracle_staleness_slots as u64, false) > ADVERSE_BREAKER_BPS,
+        },
         "oracle": { "price_q64": oracle.to_string(), "updated_slot": st.oracle_updated_slot, "staleness_slots": slot.saturating_sub(st.oracle_updated_slot), "spot_div_bps": div_bps(spot, oracle) },
         "active_slot": st.active_slot,
         "active_generation": st.active_generation,

@@ -5,7 +5,9 @@
 //! output to the user's destination token account; rejected swaps must fail on-chain with the
 //! same `PropError` the quoter returned. Covers WSOL-style (9 dec) and USDC-style (6 dec) quote
 //! pools, asymmetric virtual reserves, ceiling reverts, multi-fill burst slots, stale-oracle and
-//! FX floors, and a 100-slot timelocked brain rotation in the middle of trading.
+//! FX floors, and a 100-slot timelocked brain rotation in the middle of trading. v2 adds the
+//! adverse-gap breaker (matched rejections), keeper re-pegs (cooldown and band caps) and swaps on
+//! a curve whose peg sits partly in `virtual_quote_offset`.
 
 #[path = "../../unbound-propamm-prog/tests/harness.rs"]
 mod harness;
@@ -57,6 +59,11 @@ struct Tally {
     fx_shield: usize,
     ceiling: usize,
     swaps_during_timelock: usize,
+    breaker: usize,
+    repeg_ok: usize,
+    repeg_cooldown: usize,
+    repeg_band: usize,
+    vq_swaps: usize,
 }
 
 /// Quotes through the Amm trait, executes on-chain, asserts parity. Returns Ok(out) or the
@@ -114,6 +121,9 @@ fn quote_and_swap(env: &mut PoolEnv, amm: &mut PropAmm, clock: &ClockRef, amount
             assert_eq!(q.out_amount, delta, "quote/delta mismatch (buy={buy}, amount={amount})");
             assert_eq!(u64::from_le_bytes(meta.return_data.data[0..8].try_into().unwrap()), delta);
             t.exact += 1;
+            if env.pool_state().virtual_quote_offset > 0 {
+                t.vq_swaps += 1;
+            }
             t.max_cu = t.max_cu.max(meta.compute_units_consumed);
             let f = pre_flags.unwrap();
             if f & FLAG_SAME_SLOT != 0 {
@@ -139,6 +149,9 @@ fn quote_and_swap(env: &mut PoolEnv, amm: &mut PropAmm, clock: &ClockRef, amount
             if code == PropError::CeilingBreached as u32 {
                 t.ceiling += 1;
             }
+            if code == PropError::AdverseGapBreaker as u32 {
+                t.breaker += 1;
+            }
             Err(code)
         }
         (Ok(q), Err(fail)) => panic!("quoted {} but on-chain failed: {:?} {:?}", q.out_amount, fail.err, fail.meta.logs),
@@ -150,7 +163,8 @@ fn prop_error_from(code: u32) -> PropError {
     use PropError::*;
     [Paused, ZeroAmount, ClipExceeded, CeilingBreached, SlippageExceeded, ZeroOutput, MathOverflow, BrainNotReady,
      InvariantViolated, EmptyReserves, BadAccount, BadSignature, TimelockActive, NoPendingRotation,
-     RotationPending, BadChunk, BadGeneration, ReserveTooLarge, BadParams]
+     RotationPending, BadChunk, BadGeneration, ReserveTooLarge, BadParams, AdverseGapBreaker, RepegDisabled,
+     RepegCooldown, RepegOracleStale, RepegBelowTrigger, RepegBandExhausted, RepegBudgetExhausted]
         .into_iter()
         .find(|e| *e as u32 == code)
         .unwrap()
@@ -171,6 +185,8 @@ fn run_pool(quote_decimals: u8, seed: u8, rng: &mut Rng, t: &mut Tally) {
     let mut rotation_stage: u8 = 0; // 0 none, 1 staged
     let mut done = 0usize;
     let mut step = 0u64;
+    let mut repeg_visits = 0u64;
+    let mut vq_done = false;
 
     while done < SWAPS_PER_POOL {
         step += 1;
@@ -201,14 +217,62 @@ fn run_pool(quote_decimals: u8, seed: u8, rng: &mut Rng, t: &mut Tally) {
                 env.warp(s + DEFAULT_MAX_ORACLE_STALENESS_SLOTS as u64 + rng.range(1, 30));
             }
             // Ceiling: pin the floor just under the real reserve and try a buy (expect revert),
-            // then restore.
+            // then restore (keeping any virtual quote).
             7 => {
-                let ix = env.ix_deposit(0, 0, p.virtual_token_offset, p.reserve_base - 1_000);
+                let vq = p.virtual_quote_offset;
+                let ix = env.ix_deposit_v2(0, 0, p.virtual_token_offset, p.reserve_base - 1_000, vq);
                 env.send(&[ix], &[&auth]).unwrap();
+                let fresh = env.pool_state().spot_q64().unwrap();
+                env.send(&[env.ix_update_microprice(fresh)], &[&keeper]).unwrap();
                 let r = quote_and_swap(&mut env, &mut amm, &clock, p.reserve_quote / 200, true, t);
                 assert_eq!(r, Err(PropError::CeilingBreached as u32));
-                let ix = env.ix_deposit(0, 0, p.virtual_token_offset, FLOOR.min(p.reserve_base));
+                let ix = env.ix_deposit_v2(0, 0, p.virtual_token_offset, FLOOR.min(p.reserve_base), vq);
                 env.send(&[ix], &[&auth]).unwrap();
+            }
+            // Adverse gap past the breaker: the adverse direction must revert identically on both
+            // sides; then the oracle comes back near spot.
+            1 => {
+                let spot = p.spot_q64().unwrap();
+                let up = rng.next() & 1 == 0;
+                let px = if up { spot + spot * 12 / 100 } else { spot - spot * 12 / 100 };
+                env.send(&[env.ix_update_microprice(px)], &[&keeper]).unwrap();
+                let amount = if up { p.reserve_quote / 500 } else { (p.reserve_base / 500).min(held_base.max(1)) };
+                if up || held_base > 0 {
+                    let r = quote_and_swap(&mut env, &mut amm, &clock, amount, up, t);
+                    assert_eq!(r, Err(PropError::AdverseGapBreaker as u32));
+                }
+                env.send(&[env.ix_update_microprice(spot)], &[&keeper]).unwrap();
+            }
+            // Keeper re-peg toward an oracle 8% away (tight 400 bps band so the cap is reached);
+            // every other visit skips the cooldown wait.
+            2 => {
+                if p.version < 2 {
+                    let params = RepegParams { band_bps: 400, ..env.default_repeg_params() };
+                    env.send(&[env.ix_set_repeg_params(&params)], &[&auth]).unwrap();
+                }
+                repeg_visits += 1;
+                // Four attempts per visit: step, cooldown reject, step clipped at the band,
+                // band reject; then re-anchor at the live spot.
+                let spot = env.pool_state().spot_q64().unwrap();
+                let px = if repeg_visits % 2 == 0 { spot + spot * 8 / 100 } else { spot - spot * 8 / 100 };
+                for wait in [140u64, 0, 140, 140] {
+                    let s = env.slot();
+                    env.warp(s + wait.max(1));
+                    match env.send(&[env.ix_update_microprice(px), env.ix_repeg()], &[&keeper]) {
+                        Ok(_) => t.repeg_ok += 1,
+                        Err(e) => match e.err {
+                            TransactionError::InstructionError(_, InstructionError::Custom(c))
+                                if c == PropError::RepegCooldown as u32 => t.repeg_cooldown += 1,
+                            TransactionError::InstructionError(_, InstructionError::Custom(c))
+                                if c == PropError::RepegBandExhausted as u32 => t.repeg_band += 1,
+                            other => panic!("repeg failed: {other:?}"),
+                        },
+                    }
+                }
+                let params = RepegParams::of(&env.pool_state());
+                env.send(&[env.ix_set_repeg_params(&params)], &[&auth]).unwrap();
+                let spot = env.pool_state().spot_q64().unwrap();
+                env.send(&[env.ix_update_microprice(spot)], &[&keeper]).unwrap();
             }
             // Clip cap breach.
             8 => {
@@ -216,6 +280,16 @@ fn run_pool(quote_decimals: u8, seed: u8, rng: &mut Rng, t: &mut Tally) {
                 assert_eq!(r, Err(PropError::ClipExceeded as u32));
             }
             _ => {}
+        }
+
+        // Move part of the peg into virtual quote after the 14th swap (price steps up; the oracle
+        // follows), so the rest of the run trades with `virtual_quote_offset > 0`.
+        if done >= 14 && !vq_done {
+            let p = env.pool_state();
+            env.send(&[env.ix_deposit_v2(0, 0, 0, p.min_real_token_floor, p.reserve_quote / 10)], &[&auth]).unwrap();
+            let spot = env.pool_state().spot_q64().unwrap();
+            env.send(&[env.ix_update_microprice(spot)], &[&keeper]).unwrap();
+            vq_done = true;
         }
 
         // Mid-run brain rotation: stage gen 2 after the 8th swap, keep trading through the
@@ -284,11 +358,12 @@ fn fifty_swap_litesvm_exact_delta_parity() {
     run_pool(9, 20, &mut rng, &mut t); // WSOL-style
     run_pool(6, 30, &mut rng, &mut t); // USDC-style
     println!(
-        "[PARITY] exact={}/{} reverts_matched={} burst_fills={} stale_floor={} fx_shield={} ceiling={} timelock_swaps={} max_swap_cu={}",
+        "[PARITY] exact={}/{} reverts_matched={} burst_fills={} stale_floor={} fx_shield={} ceiling={} timelock_swaps={} breaker={} repeg_ok={} repeg_cooldown={} repeg_band={} vq_swaps={} max_swap_cu={}",
         t.exact, 2 * SWAPS_PER_POOL, t.reverts_matched, t.burst_fills, t.stale_floor, t.fx_shield, t.ceiling,
-        t.swaps_during_timelock, t.max_cu
+        t.swaps_during_timelock, t.breaker, t.repeg_ok, t.repeg_cooldown, t.repeg_band, t.vq_swaps, t.max_cu
     );
     assert_eq!(t.exact, 2 * SWAPS_PER_POOL);
     assert!(t.burst_fills > 0 && t.stale_floor > 0 && t.fx_shield > 0 && t.ceiling > 0 && t.swaps_during_timelock > 0);
+    assert!(t.breaker > 0 && t.repeg_ok > 0 && t.repeg_cooldown > 0 && t.repeg_band > 0 && t.vq_swaps > 0);
     assert!(t.max_cu < CU_TARGET, "max swap CU {} >= {}", t.max_cu, CU_TARGET);
 }

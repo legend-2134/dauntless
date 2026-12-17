@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
-import { BPS, PropAmmError, type PropErrorName } from "@/lib/propamm";
+import { BPS, gapGuard, PropAmmError, type PropErrorName } from "@/lib/propamm";
 import type { QuoteResult } from "./SwapApp";
 import { IS_PREVIEW, explorerTx, type QuoteAsset } from "./config";
 import { bpsToPct, formatUnits } from "./format";
@@ -22,6 +22,8 @@ const ERROR_TEXT: Partial<Record<PropErrorName, string>> = {
   ReserveTooLarge: "Pool reserves are outside the supported range.",
   InvariantViolated: "The curve invariant check failed for this amount.",
   MathOverflow: "Arithmetic overflow for this amount.",
+  AdverseGapBreaker:
+    "This direction is paused while the pool re-pegs to the market price (gap above 9%). The other direction still trades.",
 };
 
 function errorText(e: PropAmmError | Error): string {
@@ -76,10 +78,12 @@ export function SwapCard(props: {
   const outDec = pool ? (quoteToBase ? pool.baseDecimals : pool.quoteDecimals) : 0;
 
   const quote = result.kind === "ok" ? result.quote : null;
+  const guard = pool && state.slot !== null ? gapGuard(pool, state.slot) : null;
+  const dirBlocked = guard ? (quoteToBase ? guard.buyBlocked : guard.sellBlocked) : false;
   const minOut = quote ? (quote.outAmount * (BPS - BigInt(slippageBps))) / BPS : null;
 
   const liveReady = !IS_PREVIEW && !!pool && !!state.brain && !!state.programId && !state.error;
-  const canSwap = liveReady && connected && !!publicKey && !!quote && !!minOut && minOut > 0n && !busy;
+  const canSwap = liveReady && connected && !!publicKey && !!quote && !!minOut && minOut > 0n && !busy && !dirBlocked;
 
   async function onSwap() {
     if (!quote || !minOut || !publicKey || !pool || !state.programId) return;
@@ -173,6 +177,13 @@ export function SwapCard(props: {
         </div>
       </div>
 
+      {dirBlocked && guard && guard.gapBps !== null && (
+        <div className="border border-[#ffb000]/60 bg-[#ffb000]/10 p-2.5 text-[#ffd27a]" role="status">
+          {quoteToBase ? "Buys" : "Sells"} are paused: the pool price is {bpsToPct(Math.abs(guard.gapBps))}{" "}
+          {guard.gapBps < 0 ? "below" : "above"} the market oracle, more than the 9% breaker. The keeper moves the pool
+          toward the market in small steps (about 2.5% every 30 s); {quoteToBase ? "selling" : "buying"} still works.
+        </div>
+      )}
       {result.kind === "invalid" && <div className="text-[#ffb000]">{result.message}</div>}
       {result.kind === "error" && (
         <div className="border border-[#ff3b5c]/60 bg-[#ff3b5c]/10 p-2.5 text-[#ff8fa3]">{errorText(result.error)}</div>
@@ -235,7 +246,9 @@ export function SwapCard(props: {
         >
           {IS_PREVIEW
             ? "SWAPS DISABLED IN PREVIEW"
-            : busy
+            : dirBlocked
+              ? `${quoteToBase ? "BUYS" : "SELLS"} PAUSED: POOL RE-PEGGING`
+              : busy
               ? "SWAPPING..."
               : !connected
                 ? "CONNECT A WALLET TO SWAP"

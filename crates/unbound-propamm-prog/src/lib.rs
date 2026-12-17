@@ -15,8 +15,10 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::CreateAccount;
 use unbound_common::propamm::{
-    apply_swap, brain_chunk_range, price_with_logits, precheck, rotation_message, BrainHeader,
-    PoolState, PropError, BRAIN_ALL_CHUNKS, BRAIN_DISCRIMINATOR,
+    apply_repeg, apply_repeg_params, apply_swap, brain_chunk_range, plan_repeg, price_with_logits,
+    precheck, rotation_message, BrainHeader, PoolState, PropError, RepegParams, BRAIN_ALL_CHUNKS,
+    BRAIN_DISCRIMINATOR, DEPOSIT_V2_DATA_LEN, IX_REPEG, IX_SET_ORACLE_KEEPER, IX_SET_REPEG_PARAMS,
+    REPEG_DATA_LEN, SET_ORACLE_KEEPER_DATA_LEN,
     BRAIN_HEADER_SIZE, BRAIN_PDA_SIZE, BRAIN_SEED_PREFIX, DEPOSIT_DATA_LEN, ED25519_PROGRAM_ID,
     INIT_POOL_DATA_LEN, IX_ACTIVATE_BRAIN_ROTATION, IX_DEPOSIT_AND_RECENTER, IX_INIT_POOL,
     IX_SET_PAUSED, IX_STAGE_BRAIN_ROTATION, IX_SWAP, IX_UPDATE_MICROPRICE,
@@ -71,6 +73,9 @@ pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], d
         IX_SET_PAUSED => process_set_paused(program_id, accounts, data),
         IX_WITHDRAW_LIQUIDITY => process_withdraw(program_id, accounts, data),
         IX_DEPOSIT_AND_RECENTER => process_deposit(program_id, accounts, data),
+        IX_REPEG => process_repeg(program_id, accounts, data),
+        IX_SET_REPEG_PARAMS => process_set_repeg_params(program_id, accounts, data),
+        IX_SET_ORACLE_KEEPER => process_set_oracle_keeper(program_id, accounts, data),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -725,6 +730,7 @@ fn process_withdraw(program_id: &Address, accounts: &mut [AccountView], data: &[
         pool.reserve_quote = 0;
         pool.quote_burn_accumulator = 0;
         pool.inventory_anchor_base = 0;
+        pool.min_real_quote_floor = 0;
         pool.paused = 1;
     } else {
         pool.reserve_base = pool.reserve_base.checked_sub(base_amt).ok_or(err(PropError::BadParams))?;
@@ -733,6 +739,9 @@ fn process_withdraw(program_id: &Address, accounts: &mut [AccountView], data: &[
         pool.reserve_quote = pool.reserve_quote.checked_sub(quote_amt - from_acc).ok_or(err(PropError::BadParams))?;
         if pool.reserve_base < pool.min_real_token_floor {
             pool.min_real_token_floor = pool.reserve_base;
+        }
+        if pool.reserve_quote < pool.min_real_quote_floor {
+            pool.min_real_quote_floor = pool.reserve_quote;
         }
     }
     let bump = [pool.pool_bump];
@@ -746,12 +755,14 @@ fn process_withdraw(program_id: &Address, accounts: &mut [AccountView], data: &[
 // 0x08 DepositAndRecenter
 // Accounts: [authority(S), pool(W), base_vault(W), quote_vault(W), src_base(W), src_quote(W),
 //            token_program]
-// Data: [0x08, base_amount u64, quote_amount u64, virtual_token_offset u64, min_real_token_floor u64]
+// Data: [0x08, base_amount u64, quote_amount u64, virtual_token_offset u64, min_real_token_floor u64,
+//        (v2, optional) virtual_quote_offset u64]. The 33-byte form sets the virtual quote to 0.
+// On a v2 pool the peg anchor moves to the new spot and the re-peg budget window resets.
 // ---------------------------------------------------------------------------
 
 #[inline(never)]
 fn process_deposit(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() != DEPOSIT_DATA_LEN || accounts.len() < 7 {
+    if (data.len() != DEPOSIT_DATA_LEN && data.len() != DEPOSIT_V2_DATA_LEN) || accounts.len() < 7 {
         return Err(ProgramError::InvalidInstructionData);
     }
     let mut pool = load_pool(program_id, &accounts[1])?;
@@ -766,10 +777,12 @@ fn process_deposit(program_id: &Address, accounts: &mut [AccountView], data: &[u
     let quote_amt = rd_u64(data, 9);
     let offset = rd_u64(data, 17);
     let floor = rd_u64(data, 25);
+    let vquote = if data.len() == DEPOSIT_V2_DATA_LEN { rd_u64(data, 33) } else { 0 };
     let new_base = pool.reserve_base.checked_add(base_amt).ok_or(err(PropError::MathOverflow))?;
     let new_quote = pool.reserve_quote.checked_add(quote_amt).ok_or(err(PropError::MathOverflow))?;
     let eff_base = new_base.checked_add(offset).ok_or(err(PropError::MathOverflow))?;
-    if eff_base > MAX_EFFECTIVE_RESERVE || new_quote > MAX_EFFECTIVE_RESERVE {
+    let eff_quote = new_quote.checked_add(vquote).ok_or(err(PropError::MathOverflow))?;
+    if eff_base > MAX_EFFECTIVE_RESERVE || eff_quote > MAX_EFFECTIVE_RESERVE {
         return Err(err(PropError::ReserveTooLarge));
     }
     if floor > new_base {
@@ -780,11 +793,80 @@ fn process_deposit(program_id: &Address, accounts: &mut [AccountView], data: &[u
     pool.reserve_base = new_base;
     pool.reserve_quote = new_quote;
     pool.virtual_token_offset = offset;
+    pool.virtual_quote_offset = vquote;
     pool.min_real_token_floor = floor;
     pool.inventory_anchor_base = new_base;
-    if new_quote > 0 && eff_base > 0 {
-        pool.set_twap(pool.spot_q64().map_err(err)?);
+    if pool.min_real_quote_floor > new_quote {
+        pool.min_real_quote_floor = new_quote;
     }
+    if new_quote > 0 && eff_base > 0 {
+        let spot = pool.spot_q64().map_err(err)?;
+        pool.set_twap(spot);
+        if pool.version >= 2 {
+            pool.set_peg_anchor(spot);
+            pool.repeg_window_start_slot = Clock::get()?.slot;
+            pool.repeg_window_used_bps = 0;
+        }
+    }
+    store_pool(&mut accounts[1], &pool)
+}
+
+// ---------------------------------------------------------------------------
+// 0x09 Repeg   Accounts: [oracle_keeper(S), pool(W)]   Data: [0x09]
+// Steps the curve toward the stored oracle (cooldown, staleness, trigger, step, band and window
+// budget all enforced in `plan_repeg`). Only the two virtual offsets, the TWAP and the re-peg
+// bookkeeping change: no account other than the pool is touched, no tokens move.
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn process_repeg(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() != REPEG_DATA_LEN || accounts.len() < 2 {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    let mut pool = load_pool(program_id, &accounts[1])?;
+    if !accounts[0].is_signer() || accounts[0].address().as_array() != &pool.oracle_keeper {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let slot = Clock::get()?.slot;
+    let plan = plan_repeg(&pool, slot).map_err(err)?;
+    apply_repeg(&mut pool, slot, &plan);
+    store_pool(&mut accounts[1], &pool)
+}
+
+// ---------------------------------------------------------------------------
+// 0x0A SetRepegParams   Accounts: [authority(S), pool(W)]
+// Data: [0x0A, band u16, step u16, trigger u16, cooldown u16, max_staleness u16, window_budget u16,
+//        min_real_quote_floor u64]. Re-anchors the peg at the live spot; reserves untouched.
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn process_set_repeg_params(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if accounts.len() < 2 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let params = RepegParams::decode(data).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let mut pool = load_pool(program_id, &accounts[1])?;
+    require_authority(&pool, &accounts[0])?;
+    let slot = Clock::get()?.slot;
+    apply_repeg_params(&mut pool, slot, &params).map_err(err)?;
+    store_pool(&mut accounts[1], &pool)
+}
+
+// ---------------------------------------------------------------------------
+// 0x0B SetOracleKeeper   Accounts: [authority(S), pool(W)]   Data: [0x0B, new_keeper 32]
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn process_set_oracle_keeper(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() != SET_ORACLE_KEEPER_DATA_LEN || accounts.len() < 2 {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    let mut pool = load_pool(program_id, &accounts[1])?;
+    require_authority(&pool, &accounts[0])?;
+    if data[1..33] == [0u8; 32] {
+        return Err(err(PropError::BadParams));
+    }
+    pool.oracle_keeper.copy_from_slice(&data[1..33]);
     store_pool(&mut accounts[1], &pool)
 }
 

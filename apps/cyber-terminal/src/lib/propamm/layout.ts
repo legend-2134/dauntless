@@ -65,7 +65,21 @@ export interface PoolState {
   reserved0: Uint8Array;
   /** `[[i8; 8]; 16]` flattened to 128 entries. */
   ring: Int8Array;
-  reserved1: Uint8Array;
+  // v2 tail (offset 640; all zero on a v1 account)
+  virtualQuoteOffset: bigint;
+  minRealQuoteFloor: bigint;
+  lastRepegSlot: bigint;
+  /** u128 stored as `[u64; 2]` (lo, hi). */
+  pegAnchorQ64: bigint;
+  repegWindowStartSlot: bigint;
+  repegBandBps: number;
+  repegStepBps: number;
+  repegTriggerBps: number;
+  repegCooldownSlots: number;
+  repegMaxStalenessSlots: number;
+  repegWindowUsedBps: number;
+  repegWindowBudgetBps: number;
+  reserved2: Uint8Array;
 }
 
 /** Byte offsets of every `PoolState` field. */
@@ -118,7 +132,19 @@ export const POOL_OFFSETS = {
   brain_bumps: 505,
   reserved0: 507,
   ring: 512,
-  reserved1: 640,
+  virtual_quote_offset: 640,
+  min_real_quote_floor: 648,
+  last_repeg_slot: 656,
+  peg_anchor_q64: 664,
+  repeg_window_start_slot: 680,
+  repeg_band_bps: 688,
+  repeg_step_bps: 690,
+  repeg_trigger_bps: 692,
+  repeg_cooldown_slots: 694,
+  repeg_max_staleness_slots: 696,
+  repeg_window_used_bps: 698,
+  repeg_window_budget_bps: 700,
+  reserved2: 702,
 } as const;
 
 export const BRAIN_HEADER_OFFSETS = {
@@ -203,7 +229,19 @@ export function decodePool(bytes: Uint8Array): PoolState {
     brainBumps: [b[O.brain_bumps], b[O.brain_bumps + 1]],
     reserved0: bytesAt(O.reserved0, 5),
     ring: new Int8Array(b.buffer.slice(b.byteOffset + O.ring, b.byteOffset + O.ring + 128)),
-    reserved1: bytesAt(O.reserved1, 64),
+    virtualQuoteOffset: u64(O.virtual_quote_offset),
+    minRealQuoteFloor: u64(O.min_real_quote_floor),
+    lastRepegSlot: u64(O.last_repeg_slot),
+    pegAnchorQ64: u128(O.peg_anchor_q64),
+    repegWindowStartSlot: u64(O.repeg_window_start_slot),
+    repegBandBps: v.getUint16(O.repeg_band_bps, true),
+    repegStepBps: v.getUint16(O.repeg_step_bps, true),
+    repegTriggerBps: v.getUint16(O.repeg_trigger_bps, true),
+    repegCooldownSlots: v.getUint16(O.repeg_cooldown_slots, true),
+    repegMaxStalenessSlots: v.getUint16(O.repeg_max_staleness_slots, true),
+    repegWindowUsedBps: v.getUint16(O.repeg_window_used_bps, true),
+    repegWindowBudgetBps: v.getUint16(O.repeg_window_budget_bps, true),
+    reserved2: bytesAt(O.reserved2, 2),
   };
 }
 
@@ -269,7 +307,19 @@ export function encodePool(p: PoolState): Uint8Array {
   b[O.brain_bumps + 1] = p.brainBumps[1];
   b.set(p.reserved0, O.reserved0);
   b.set(new Uint8Array(p.ring.buffer, p.ring.byteOffset, 128), O.ring);
-  b.set(p.reserved1, O.reserved1);
+  u64(O.virtual_quote_offset, p.virtualQuoteOffset);
+  u64(O.min_real_quote_floor, p.minRealQuoteFloor);
+  u64(O.last_repeg_slot, p.lastRepegSlot);
+  u128(O.peg_anchor_q64, p.pegAnchorQ64);
+  u64(O.repeg_window_start_slot, p.repegWindowStartSlot);
+  v.setUint16(O.repeg_band_bps, p.repegBandBps, true);
+  v.setUint16(O.repeg_step_bps, p.repegStepBps, true);
+  v.setUint16(O.repeg_trigger_bps, p.repegTriggerBps, true);
+  v.setUint16(O.repeg_cooldown_slots, p.repegCooldownSlots, true);
+  v.setUint16(O.repeg_max_staleness_slots, p.repegMaxStalenessSlots, true);
+  v.setUint16(O.repeg_window_used_bps, p.repegWindowUsedBps, true);
+  v.setUint16(O.repeg_window_budget_bps, p.repegWindowBudgetBps, true);
+  b.set(p.reserved2, O.reserved2);
   return b;
 }
 
@@ -280,6 +330,13 @@ export function clonePool(p: PoolState): PoolState {
 
 export function effectiveBase(p: PoolState): bigint {
   const v = p.reserveBase + p.virtualTokenOffset;
+  if (v > (1n << 64n) - 1n) throw new PropAmmError("MathOverflow");
+  return v;
+}
+
+/** Curve quote reserve: real quote plus the v2 virtual quote offset. */
+export function effectiveQuote(p: PoolState): bigint {
+  const v = p.reserveQuote + p.virtualQuoteOffset;
   if (v > (1n << 64n) - 1n) throw new PropAmmError("MathOverflow");
   return v;
 }

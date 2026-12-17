@@ -9,6 +9,14 @@
 //!    60 s markouts with the cross-rate observed at those horizons. The evolution pipeline
 //!    (`python/forge/evolve_propamm.py`) grades fills from this table.
 //!
+//! v2 re-peg (`--propamm-repeg`): three price sources are sampled every 2 s (Jupiter, with
+//! exponential back-off on HTTP 429; DexScreener; and an on-chain read of the Raydium CPMM pool's
+//! vault reserves net of accrued fees over the keeper RPC). Each source's value is the median of
+//! its last 3 fresh samples, and a mid is *confirmed* only when 2 of the 3 agree within 250 bps.
+//! When the confirmed mid is >= the pool's trigger away and the cooldown has passed (checked
+//! locally with the exact on-chain `plan_repeg`), the keeper sends `[UpdateMicroprice(mid), Repeg]`
+//! in one transaction. Band / budget exhaustion is logged as a WARN for the operator.
+//!
 //! The keeper key is a dedicated, low-balance key that only holds the oracle-keeper role; it never
 //! touches pool funds.
 
@@ -23,8 +31,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
-use unbound_cli::propamm::{ix_update_microprice, Client};
-use unbound_common::propamm::{div_bps, PoolState, IX_SWAP, SWAP_DATA_LEN};
+use base64::Engine as _;
+use unbound_cli::propamm::{ix_repeg, ix_update_microprice, Client};
+use unbound_common::propamm::{div_bps, plan_repeg, PoolState, PropError, IX_SWAP, SWAP_DATA_LEN};
 
 pub const DEFAULT_SHIFT_BPS: u64 = 30;
 pub const DEFAULT_HEARTBEAT_SLOTS: u64 = 100;
@@ -40,6 +49,18 @@ pub const PRICE_SAMPLE_MS: u64 = 2_000;
 pub const FALLBACK_MAX_JUMP_BPS: u64 = 1_000;
 /// Fallback pairs thinner than this (USD liquidity) are ignored.
 pub const FALLBACK_MIN_LIQUIDITY_USD: f64 = 1_000.0;
+/// Two sources must agree within this many bps for a confirmed (re-peg grade) mid.
+pub const DEFAULT_AGREE_BPS: u64 = 250;
+/// Each source's value is the median of its last `SOURCE_WINDOW` samples, all younger than
+/// `SOURCE_MAX_AGE_MS`.
+pub const SOURCE_WINDOW: usize = 3;
+pub const SOURCE_MAX_AGE_MS: u64 = 20_000;
+/// Jupiter back-off after HTTP 429: doubles from the first value up to the cap.
+pub const JUPITER_BACKOFF_MS: (u64, u64) = (30_000, 300_000);
+/// Re-peg band / budget exhaustion warnings are logged at most this often.
+pub const REPEG_WARN_EVERY_MS: u64 = 600_000;
+pub const REPEG_TX_CU: u32 = 12_000;
+pub const SOURCE_NAMES: [&str; 3] = ["jupiter", "dexscreener", "raydium"];
 
 #[derive(Clone, Debug)]
 pub struct PropammKeeperConfig {
@@ -54,7 +75,141 @@ pub struct PropammKeeperConfig {
     pub price_url: String,
     /// Fallback pair API (DexScreener shape); `{mint}` is replaced by the base mint.
     pub fallback_price_url: String,
+    /// Send `[UpdateMicroprice, Repeg]` on v2 pools when a confirmed mid calls for it.
+    pub repeg: bool,
+    /// Raydium CPMM pool of the same base/quote pair, read on-chain as the third price source.
+    pub raydium_cpmm_pool: Option<Address>,
+    pub agree_bps: u64,
 }
+
+/// Last samples of one price source, oldest first.
+#[derive(Default, Debug, Clone)]
+pub struct SourceRing {
+    samples: VecDeque<(u64, u128)>,
+}
+
+impl SourceRing {
+    pub fn push(&mut self, ts_ms: u64, q64: u128) {
+        self.samples.push_back((ts_ms, q64));
+        while self.samples.len() > SOURCE_WINDOW {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Median of the last `SOURCE_WINDOW` samples if all are younger than `SOURCE_MAX_AGE_MS`.
+    pub fn median(&self, now_ms: u64) -> Option<u128> {
+        if self.samples.len() < SOURCE_WINDOW || self.samples.iter().any(|&(t, _)| now_ms.saturating_sub(t) > SOURCE_MAX_AGE_MS) {
+            return None;
+        }
+        let mut v: Vec<u128> = self.samples.iter().map(|&(_, q)| q).collect();
+        v.sort_unstable();
+        Some(v[v.len() / 2])
+    }
+
+    pub fn latest(&self, now_ms: u64, max_age_ms: u64) -> Option<u128> {
+        self.samples.back().filter(|&&(t, _)| now_ms.saturating_sub(t) <= max_age_ms).map(|&(_, q)| q)
+    }
+}
+
+/// 2-of-3 agreement: all three valid and pairwise within `max_bps` -> their median; otherwise the
+/// closest valid pair if within `max_bps` -> its mean. Returns the mid and the agreeing-source mask.
+pub fn agree_2_of_3(vals: [Option<u128>; 3], max_bps: u64) -> Option<(u128, u8)> {
+    let ok = |a: u128, b: u128| div_bps(a, b).unsigned_abs() <= max_bps && div_bps(b, a).unsigned_abs() <= max_bps;
+    if let [Some(a), Some(b), Some(c)] = vals {
+        if ok(a, b) && ok(b, c) && ok(a, c) {
+            let mut v = [a, b, c];
+            v.sort_unstable();
+            return Some((v[1], 0b111));
+        }
+    }
+    let mut best: Option<(u64, u128, u8)> = None;
+    for (i, j) in [(0usize, 1usize), (0, 2), (1, 2)] {
+        if let (Some(a), Some(b)) = (vals[i], vals[j]) {
+            if ok(a, b) {
+                let d = div_bps(a, b).unsigned_abs();
+                if best.map_or(true, |(bd, _, _)| d < bd) {
+                    best = Some((d, a / 2 + b / 2 + (a % 2 + b % 2) / 2, (1 << i) | (1 << j)));
+                }
+            }
+        }
+    }
+    best.map(|(_, m, mask)| (m, mask))
+}
+
+pub fn mask_names(mask: u8) -> String {
+    (0..3).filter(|i| mask & (1 << i) != 0).map(|i| SOURCE_NAMES[i]).collect::<Vec<_>>().join("+")
+}
+
+/// Raydium CPMM pool fields used for the on-chain price read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpmmPool {
+    pub vault0: Address,
+    pub vault1: Address,
+    pub mint0: Address,
+    pub mint1: Address,
+}
+
+pub const CPMM_PROGRAM_ID: Address = Address::from_str_const("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
+const CPMM_MIN_LEN: usize = 413;
+
+fn rd_u64(d: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
+}
+
+fn rd_addr(d: &[u8], o: usize) -> Address {
+    Address::new_from_array(d[o..o + 32].try_into().unwrap())
+}
+
+impl CpmmPool {
+    pub fn parse(d: &[u8]) -> Option<Self> {
+        (d.len() >= CPMM_MIN_LEN).then(|| CpmmPool { vault0: rd_addr(d, 72), vault1: rd_addr(d, 104), mint0: rd_addr(d, 168), mint1: rd_addr(d, 200) })
+    }
+
+    /// Tradable reserves: vault balances minus accrued protocol, fund and creator fees.
+    pub fn net_reserves(d: &[u8], vault0_amount: u64, vault1_amount: u64) -> Option<(u64, u64)> {
+        if d.len() < CPMM_MIN_LEN {
+            return None;
+        }
+        let r0 = vault0_amount.checked_sub(rd_u64(d, 341))?.checked_sub(rd_u64(d, 357))?.checked_sub(rd_u64(d, 397))?;
+        let r1 = vault1_amount.checked_sub(rd_u64(d, 349))?.checked_sub(rd_u64(d, 365))?.checked_sub(rd_u64(d, 405))?;
+        Some((r0, r1))
+    }
+
+    /// Quote raw per base raw, Q64.64, for the PropAMM pool's (base, quote).
+    pub fn cross_q64(&self, base: &Address, quote: &Address, r0: u64, r1: u64) -> Option<u128> {
+        let (rb, rq) = if self.mint0 == *base && self.mint1 == *quote {
+            (r0, r1)
+        } else if self.mint1 == *base && self.mint0 == *quote {
+            (r1, r0)
+        } else {
+            return None;
+        };
+        if rb == 0 || rq == 0 {
+            return None;
+        }
+        let q = ((rq as u128) << 64) / rb as u128;
+        (q > 0).then_some(q)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JupErr {
+    Backoff,
+    RateLimited,
+    Failed,
+}
+
+/// First read of a CPMM pool: its vault addresses, to read from the next sample on.
+#[derive(Debug)]
+struct CpmmLearned(CpmmPool);
+
+impl std::fmt::Display for CpmmLearned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "raydium vaults learned")
+    }
+}
+
+impl std::error::Error for CpmmLearned {}
 
 /// Rolling `(unix_ms, quote-per-base Q64.64)` samples, oldest first.
 #[derive(Default, Debug)]
@@ -353,14 +508,21 @@ struct PoolCursor {
     last_signature: Option<String>,
     last_spot: u128,
     warned_heartbeat: bool,
+    last_repeg_warn_ms: u64,
 }
 
 /// Shared per-pool tape plus rate-limited logging state for the sampler.
 #[derive(Default)]
 struct TapeState {
     tape: PriceTape,
-    last_source: &'static str,
+    rings: [SourceRing; 3],
+    /// Last 2-of-3 confirmed mid: (unix ms, Q64.64, agreeing-source mask).
+    confirmed: Option<(u64, u128, u8)>,
+    last_source: String,
     last_warn_ms: u64,
+    jup_backoff_until_ms: u64,
+    jup_backoff_ms: u64,
+    cpmm: Option<CpmmPool>,
 }
 
 impl PropammKeeper {
@@ -407,27 +569,85 @@ impl PropammKeeper {
         }
     }
 
-    /// Samples the cross-rate every `PRICE_SAMPLE_MS` into the pool's tape, independent of RPC.
+    /// Samples all price sources every `PRICE_SAMPLE_MS`, independent of the tick loop. The tape
+    /// (markouts, heartbeat) takes the confirmed 2-of-3 mid when there is one, else the single
+    /// off-chain source as before (Jupiter, then DexScreener with the jump guard).
     async fn sample_forever(self: Arc<Self>, pool: Address, meta: PoolMeta, tape: Arc<Mutex<TapeState>>) {
         let mut iv = tokio::time::interval(Duration::from_millis(PRICE_SAMPLE_MS));
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             iv.tick().await;
-            let last = tape.lock().unwrap().tape.latest(now_ms(), 60_000);
-            let got = self.sample_price(&meta, last).await;
+            let (jup_skip, cpmm) = {
+                let t = tape.lock().unwrap();
+                (now_ms() < t.jup_backoff_until_ms, t.cpmm)
+            };
+            let (jup, dex, ray) = tokio::join!(
+                async { if jup_skip { Err(JupErr::Backoff) } else { self.jupiter_cross(&meta).await } },
+                self.dexscreener_cross(&meta),
+                self.raydium_cross(&meta, cpmm),
+            );
             let now = now_ms();
             let mut t = tape.lock().unwrap();
-            match got {
-                Ok((q, src)) => {
+            match &jup {
+                Ok(q) => {
+                    t.rings[0].push(now, *q);
+                    t.jup_backoff_ms = 0;
+                }
+                Err(JupErr::RateLimited) => {
+                    t.jup_backoff_ms = if t.jup_backoff_ms == 0 { JUPITER_BACKOFF_MS.0 } else { (t.jup_backoff_ms * 2).min(JUPITER_BACKOFF_MS.1) };
+                    t.jup_backoff_until_ms = now + t.jup_backoff_ms;
+                    info!(pool = %pool, backoff_s = t.jup_backoff_ms / 1000, "jupiter price api 429: backing off, 2-of-3 continues on the other sources");
+                }
+                Err(_) => {}
+            }
+            if let Ok(q) = &dex {
+                t.rings[1].push(now, *q);
+            }
+            match ray {
+                Ok((q, c)) => {
+                    t.rings[2].push(now, q);
+                    t.cpmm = Some(c);
+                }
+                Err(e) if e.downcast_ref::<CpmmLearned>().is_some() => {
+                    t.cpmm = e.downcast_ref::<CpmmLearned>().map(|l| l.0);
+                }
+                Err(e) if self.cfg.raydium_cpmm_pool.is_some() && now.saturating_sub(t.last_warn_ms) >= 60_000 => {
+                    warn!(pool = %pool, error = %e, "raydium on-chain price read failed (rate-limited to 1/min)");
+                    t.last_warn_ms = now;
+                }
+                Err(_) => {}
+            }
+            let meds = [t.rings[0].median(now), t.rings[1].median(now), t.rings[2].median(now)];
+            let last = t.tape.latest(now, 60_000);
+            let (sample, src) = match agree_2_of_3(meds, self.cfg.agree_bps) {
+                Some((mid, mask)) => {
+                    t.confirmed = Some((now, mid, mask));
+                    (Some(mid), format!("confirmed:{}", mask_names(mask)))
+                }
+                None => {
+                    t.confirmed = None;
+                    let single = match (&jup, &dex) {
+                        (Ok(q), _) => Some((*q, "jupiter")),
+                        (_, Ok(q)) if last.map_or(true, |p| div_bps(*q, p).unsigned_abs() <= FALLBACK_MAX_JUMP_BPS) => Some((*q, "dexscreener")),
+                        _ => None,
+                    };
+                    match single {
+                        Some((q, name)) => (Some(q), format!("single:{name}")),
+                        None => (None, String::new()),
+                    }
+                }
+            };
+            match sample {
+                Some(q) => {
                     t.tape.push(now, q);
                     if t.last_source != src {
-                        info!(pool = %pool, source = src, "propamm price source");
+                        info!(pool = %pool, source = %src, "propamm price source");
                         t.last_source = src;
                     }
                 }
-                Err(e) => {
+                None => {
                     if now.saturating_sub(t.last_warn_ms) >= 60_000 {
-                        warn!(pool = %pool, error = %e, "propamm price sample failed (rate-limited to 1/min)");
+                        warn!(pool = %pool, jupiter = ?jup.as_ref().err(), dexscreener = ?dex.as_ref().err().map(|e| e.to_string()), "propamm price sample failed (rate-limited to 1/min)");
                         t.last_warn_ms = now;
                     }
                 }
@@ -435,40 +655,109 @@ impl PropammKeeper {
         }
     }
 
-    /// Jupiter USD cross-rate; if Jupiter has no price for either mint, the most liquid
-    /// DexScreener pair in the pool's own quote token (guarded against jumps vs the tape).
-    async fn sample_price(&self, m: &PoolMeta, last: Option<u128>) -> Result<(u128, &'static str)> {
-        if let Ok((Some(b), Some(q))) = self.jupiter_usd(&m.base, &m.quote).await {
-            if let Some(x) = cross_rate_q64(b, q, m.base_dec, m.quote_dec) {
-                return Ok((x, "jupiter"));
-            }
+    async fn jupiter_cross(&self, m: &PoolMeta) -> Result<u128, JupErr> {
+        let url = self.cfg.price_url.replace("{ids}", &format!("{},{}", m.base, m.quote));
+        let r = self.http.get(&url).timeout(Duration::from_secs(5)).send().await.map_err(|_| JupErr::Failed)?;
+        if r.status().as_u16() == 429 {
+            return Err(JupErr::RateLimited);
         }
+        let v: Value = r.json().await.map_err(|_| JupErr::Failed)?;
+        let px = |a: &Address| v[a.to_string()]["usdPrice"].as_f64().filter(|p| p.is_finite() && *p > 0.0);
+        match (px(&m.base), px(&m.quote)) {
+            (Some(b), Some(q)) => cross_rate_q64(b, q, m.base_dec, m.quote_dec).ok_or(JupErr::Failed),
+            _ => Err(JupErr::Failed),
+        }
+    }
+
+    async fn dexscreener_cross(&self, m: &PoolMeta) -> Result<u128> {
         let url = self.cfg.fallback_price_url.replace("{mint}", &m.base.to_string());
         let v: Value = self.http.get(&url).timeout(Duration::from_secs(5)).send().await?.json().await?;
         let native = dexscreener_native_price(&v, &m.base.to_string(), &m.quote.to_string())
-            .ok_or_else(|| anyhow!("no Jupiter price and no liquid {}/{} fallback pair", m.base, m.quote))?;
+            .ok_or_else(|| anyhow!("no liquid {}/{} DexScreener pair", m.base, m.quote))?;
         // priceNative is quote UI per base UI; the same formula with a unit quote price.
-        let x = cross_rate_q64(native, 1.0, m.base_dec, m.quote_dec).ok_or_else(|| anyhow!("bad fallback price"))?;
-        if let Some(prev) = last {
-            if div_bps(x, prev).unsigned_abs() > FALLBACK_MAX_JUMP_BPS {
-                return Err(anyhow!("fallback price {} bps from the tape, rejected", div_bps(x, prev)));
-            }
-        }
-        Ok((x, "dexscreener"))
+        cross_rate_q64(native, 1.0, m.base_dec, m.quote_dec).ok_or_else(|| anyhow!("bad DexScreener price"))
     }
 
-    async fn jupiter_usd(&self, base: &Address, quote: &Address) -> Result<(Option<f64>, Option<f64>)> {
-        let url = self.cfg.price_url.replace("{ids}", &format!("{base},{quote}"));
-        let v: Value = self.http.get(&url).timeout(Duration::from_secs(5)).send().await?.json().await?;
-        let px = |m: &Address| v[m.to_string()]["usdPrice"].as_f64().filter(|p| p.is_finite() && *p > 0.0);
-        Ok((px(base), px(quote)))
+    /// On-chain Raydium CPMM read: pool + both vaults in one `getMultipleAccounts`.
+    async fn raydium_cross(&self, m: &PoolMeta, cached: Option<CpmmPool>) -> Result<(u128, CpmmPool)> {
+        let pool = self.cfg.raydium_cpmm_pool.ok_or_else(|| anyhow!("no raydium pool configured"))?;
+        let mut keys = vec![pool.to_string()];
+        if let Some(c) = cached {
+            keys.push(c.vault0.to_string());
+            keys.push(c.vault1.to_string());
+        }
+        let v = self.client.call("getMultipleAccounts", json!([keys, {"encoding": "base64", "commitment": "confirmed"}])).await?;
+        let data = |i: usize| -> Result<(Vec<u8>, String)> {
+            let a = &v["value"][i];
+            let raw = a["data"][0].as_str().ok_or_else(|| anyhow!("account {i} missing"))?;
+            Ok((base64::engine::general_purpose::STANDARD.decode(raw)?, a["owner"].as_str().unwrap_or("").to_string()))
+        };
+        let (pd, owner) = data(0)?;
+        if owner != CPMM_PROGRAM_ID.to_string() {
+            return Err(anyhow!("raydium pool is not owned by the CPMM program"));
+        }
+        let c = CpmmPool::parse(&pd).ok_or_else(|| anyhow!("raydium pool account too short"))?;
+        if c.cross_q64(&m.base, &m.quote, 1, 1).is_none() {
+            return Err(anyhow!("raydium pool mints do not match the PropAMM pool"));
+        }
+        let Some(cached) = cached.filter(|k| *k == c) else {
+            return Err(CpmmLearned(c).into());
+        };
+        let amt = |i: usize| -> Result<u64> {
+            let (d, _) = data(i)?;
+            if d.len() < 72 {
+                return Err(anyhow!("vault {i} too short"));
+            }
+            Ok(rd_u64(&d, 64))
+        };
+        let (r0, r1) = CpmmPool::net_reserves(&pd, amt(1)?, amt(2)?).ok_or_else(|| anyhow!("raydium fee counters exceed vaults"))?;
+        let q = cached.cross_q64(&m.base, &m.quote, r0, r1).ok_or_else(|| anyhow!("raydium reserves empty"))?;
+        Ok((q, cached))
     }
 
     async fn tick(&self, pool: &Address, cur: &mut PoolCursor, tape: &Arc<Mutex<TapeState>>) -> Result<()> {
         let st: PoolState = self.client.pool_state(pool).await?;
         let slot = self.client.slot().await?;
         // Oracle: only from a fresh tape sample (<= 2 sampling periods old).
-        let cross = tape.lock().unwrap().tape.latest(now_ms(), 2 * PRICE_SAMPLE_MS + 1_000);
+        let fresh = 2 * PRICE_SAMPLE_MS + 1_000;
+        let (cross, confirmed) = {
+            let t = tape.lock().unwrap();
+            let now = now_ms();
+            (t.tape.latest(now, fresh), t.confirmed.filter(|&(ts, _, _)| now.saturating_sub(ts) <= fresh))
+        };
+        let mut repegged = false;
+        if let Some((_, mid, mask)) = confirmed {
+            if self.cfg.repeg && st.paused == 0 && st.version >= 2 && st.repeg_band_bps > 0 {
+                let mut sim = st;
+                sim.set_oracle_price(mid);
+                sim.oracle_updated_slot = slot;
+                match plan_repeg(&sim, slot) {
+                    Ok(plan) => {
+                        let ixs = [
+                            ix_update_microprice(&self.cfg.program_id, &self.keeper.pubkey(), pool, mid),
+                            ix_repeg(&self.cfg.program_id, &self.keeper.pubkey(), pool),
+                        ];
+                        match self.client.send(&ixs, &[&self.keeper], REPEG_TX_CU).await {
+                            Ok(s) => {
+                                repegged = true;
+                                info!(pool = %pool, sig = %s.signature, sources = %mask_names(mask), gap_bps = div_bps(plan.target_q64, plan.spot_q64), step_bps = plan.step_bps, window_used_bps = plan.window_used_bps, "propamm v2 re-peg");
+                            }
+                            Err(e) => warn!(pool = %pool, error = %e, "UpdateMicroprice+Repeg failed"),
+                        }
+                    }
+                    Err(e @ (PropError::RepegBandExhausted | PropError::RepegBudgetExhausted)) => {
+                        let now = now_ms();
+                        if now.saturating_sub(cur.last_repeg_warn_ms) >= REPEG_WARN_EVERY_MS {
+                            warn!(pool = %pool, reason = ?e, gap_bps = div_bps(mid, st.spot_q64().unwrap_or(1)), "re-peg blocked: operator reset-anchor / recenter needed");
+                            cur.last_repeg_warn_ms = now;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        // Plain oracle updates prefer the confirmed mid over a single source.
+        let cross = confirmed.map(|(_, m, _)| m).or(cross).filter(|_| !repegged);
         if let Some(cross) = cross {
             let heartbeat = effective_heartbeat(self.cfg.heartbeat_slots, st.max_oracle_staleness_slots);
             if heartbeat < self.cfg.heartbeat_slots && !cur.warned_heartbeat {
@@ -543,6 +832,62 @@ pub fn rpc_from_env_file(path: &std::path::Path, key: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_of_three_agreement() {
+        let p = 1u128 << 64;
+        let bp = |b: i64| (p as i128 + p as i128 * b as i128 / 10_000) as u128;
+        // All three within 250 bps of each other: the median.
+        assert_eq!(agree_2_of_3([Some(bp(0)), Some(bp(100)), Some(bp(200))], 250), Some((bp(100), 0b111)));
+        // Jupiter in back-off: the other two decide.
+        let (m, mask) = agree_2_of_3([None, Some(bp(0)), Some(bp(200))], 250).unwrap();
+        assert_eq!(mask, 0b110);
+        assert!(div_bps(m, bp(100)).abs() <= 1);
+        // One outlier among three: the closest agreeing pair.
+        assert_eq!(agree_2_of_3([Some(bp(1_000)), Some(bp(0)), Some(bp(50))], 250).map(|x| x.1), Some(0b110));
+        // Two sources that disagree, or only one source: nothing confirmed.
+        assert_eq!(agree_2_of_3([Some(bp(0)), Some(bp(400)), None], 250), None);
+        assert_eq!(agree_2_of_3([Some(bp(0)), None, None], 250), None);
+        assert_eq!(mask_names(0b101), "jupiter+raydium");
+    }
+
+    #[test]
+    fn source_ring_needs_three_fresh_samples() {
+        let mut r = SourceRing::default();
+        r.push(1_000, 5);
+        r.push(3_000, 9);
+        assert_eq!(r.median(4_000), None);
+        r.push(5_000, 7);
+        assert_eq!(r.median(6_000), Some(7));
+        r.push(7_000, 100); // window slides: [9, 7, 100]
+        assert_eq!(r.median(8_000), Some(9));
+        assert_eq!(r.median(3_000 + SOURCE_MAX_AGE_MS + 1), None);
+        assert_eq!(r.latest(8_000, 2_000), Some(100));
+    }
+
+    #[test]
+    fn cpmm_net_reserves_and_orientation() {
+        let mut d = vec![0u8; 637];
+        let (v0, v1) = (Address::new_from_array([1; 32]), Address::new_from_array([2; 32]));
+        let (sol, tok) = (Address::new_from_array([3; 32]), Address::new_from_array([4; 32]));
+        d[72..104].copy_from_slice(v0.as_ref());
+        d[104..136].copy_from_slice(v1.as_ref());
+        d[168..200].copy_from_slice(sol.as_ref());
+        d[200..232].copy_from_slice(tok.as_ref());
+        for (o, v) in [(341usize, 10u64), (349, 7_000), (357, 20), (365, 9_000), (397, 70), (405, 0)] {
+            d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let c = CpmmPool::parse(&d).unwrap();
+        assert_eq!((c.vault0, c.vault1, c.mint0, c.mint1), (v0, v1, sol, tok));
+        let (r0, r1) = CpmmPool::net_reserves(&d, 2_100, 116_000).unwrap();
+        assert_eq!((r0, r1), (2_000, 100_000));
+        // PropAMM base = token (mint1), quote = SOL (mint0): quote per base = 2000 / 100000.
+        assert_eq!(c.cross_q64(&tok, &sol, r0, r1), Some((2_000u128 << 64) / 100_000));
+        assert_eq!(c.cross_q64(&sol, &tok, r0, r1), Some((100_000u128 << 64) / 2_000));
+        assert_eq!(c.cross_q64(&tok, &v0, r0, r1), None);
+        assert_eq!(CpmmPool::net_reserves(&d, 50, 116_000), None);
+        assert_eq!(CpmmPool::parse(&d[..400]), None);
+    }
+
     #[test]
     fn rpc_env_file_parsing() {
         let dir = std::env::temp_dir().join(format!("propamm-env-{}", std::process::id()));

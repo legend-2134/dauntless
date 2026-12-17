@@ -58,6 +58,14 @@ MAX_SURGE_BPS = 500
 MAX_FEE_BPS = 1_000
 STALE_ORACLE_FEE_FLOOR_BPS = 250
 FX_SHIELD_MARGIN_BPS = 15
+ADVERSE_BREAKER_BPS = 900
+REPEG_WINDOW_SLOTS = 400_000
+MAX_REPEG_STEP_BPS = 250
+MIN_REPEG_TRIGGER_BPS = 100
+MIN_REPEG_COOLDOWN_SLOTS = 100
+MAX_REPEG_STALENESS_SLOTS = 150
+MAX_REPEG_BAND_BPS = 5_000
+MAX_REPEG_WINDOW_BUDGET_BPS = 20_000
 BURN_SHARE_BPS = 3_000
 SLOPE_MIN_Q32 = 3_650_722_201
 SLOPE_MAX_Q32 = 6_442_450_944
@@ -104,7 +112,9 @@ class PropError(Exception):
         "ZeroOutput": 6, "MathOverflow": 7, "BrainNotReady": 8, "InvariantViolated": 9,
         "EmptyReserves": 10, "BadAccount": 11, "BadSignature": 12, "TimelockActive": 13,
         "NoPendingRotation": 14, "RotationPending": 15, "BadChunk": 16, "BadGeneration": 17,
-        "ReserveTooLarge": 18, "BadParams": 19,
+        "ReserveTooLarge": 18, "BadParams": 19, "AdverseGapBreaker": 20, "RepegDisabled": 21,
+        "RepegCooldown": 22, "RepegOracleStale": 23, "RepegBelowTrigger": 24, "RepegBandExhausted": 25,
+        "RepegBudgetExhausted": 26,
     }
 
     def __init__(self, name: str):
@@ -171,7 +181,20 @@ _POOL_FIELDS: List[Tuple[str, int, str, int]] = [
     ("brain_bumps", 505, "B", 2),
     ("reserved0", 507, "5s", 1),
     ("ring", 512, "8b", 16),
-    ("reserved1", 640, "64s", 1),
+    # v2 tail (was 64 zeroed reserved bytes)
+    ("virtual_quote_offset", 640, "Q", 1),
+    ("min_real_quote_floor", 648, "Q", 1),
+    ("last_repeg_slot", 656, "Q", 1),
+    ("peg_anchor_q64", 664, "Q", 2),
+    ("repeg_window_start_slot", 680, "Q", 1),
+    ("repeg_band_bps", 688, "H", 1),
+    ("repeg_step_bps", 690, "H", 1),
+    ("repeg_trigger_bps", 692, "H", 1),
+    ("repeg_cooldown_slots", 694, "H", 1),
+    ("repeg_max_staleness_slots", 696, "H", 1),
+    ("repeg_window_used_bps", 698, "H", 1),
+    ("repeg_window_budget_bps", 700, "H", 1),
+    ("reserved2", 702, "2s", 1),
 ]
 POOL_FIELD_OFFSETS = {name: off for name, off, _, _ in _POOL_FIELDS}
 
@@ -226,7 +249,19 @@ class PoolState:
     brain_bumps: List[int] = field(default_factory=lambda: [0, 0])
     reserved0: bytes = bytes(5)
     ring: List[List[int]] = field(default_factory=lambda: [[0] * 8 for _ in range(16)])
-    reserved1: bytes = bytes(64)
+    virtual_quote_offset: int = 0
+    min_real_quote_floor: int = 0
+    last_repeg_slot: int = 0
+    peg_anchor_q64: List[int] = field(default_factory=lambda: [0, 0])
+    repeg_window_start_slot: int = 0
+    repeg_band_bps: int = 0
+    repeg_step_bps: int = 0
+    repeg_trigger_bps: int = 0
+    repeg_cooldown_slots: int = 0
+    repeg_max_staleness_slots: int = 0
+    repeg_window_used_bps: int = 0
+    repeg_window_budget_bps: int = 0
+    reserved2: bytes = bytes(2)
 
     # -- (de)serialisation -------------------------------------------------
     @classmethod
@@ -286,11 +321,24 @@ class PoolState:
             raise PropError("MathOverflow")
         return v
 
+    def effective_quote(self) -> int:
+        v = self.reserve_quote + self.virtual_quote_offset
+        if v > U64_MAX:
+            raise PropError("MathOverflow")
+        return v
+
+    def peg_anchor(self) -> int:
+        return self.peg_anchor_q64[0] | (self.peg_anchor_q64[1] << 64)
+
+    def set_peg_anchor(self, p: int) -> None:
+        p &= (1 << 128) - 1
+        self.peg_anchor_q64 = [p & U64_MAX, p >> 64]
+
     def standby_slot(self) -> int:
         return 1 - (self.active_slot & 1)
 
     def spot_q64(self) -> int:
-        return spot_q64(self.reserve_quote, self.effective_base())
+        return spot_q64(self.effective_quote(), self.effective_base())
 
 
 def default_pool(quote_decimals: int = 9, scale_num: int = 1, scale_den: int = 1) -> PoolState:
@@ -425,8 +473,7 @@ class PreTrade:
 
 
 def pre_trade(pool: PoolState, slot: int, in_amount: int, quote_to_base: bool) -> PreTrade:
-    eff_base = pool.effective_base()
-    spot = spot_q64(pool.reserve_quote, eff_base)
+    spot = pool.spot_q64()
     real_in = pool.reserve_quote if quote_to_base else pool.reserve_base
     if real_in == 0:
         size_bps = U32_MAX
@@ -669,7 +716,8 @@ def price_with_logits(pool: PoolState, logits: Sequence[int], pre: PreTrade, in_
                       quote_to_base: bool) -> SwapQuote:
     terms = map_logits(logits, quote_to_base)
     eff_base = pool.effective_base()
-    eff_in, eff_out = (pool.reserve_quote, eff_base) if quote_to_base else (eff_base, pool.reserve_quote)
+    eff_quote = pool.effective_quote()
+    eff_in, eff_out = (eff_quote, eff_base) if quote_to_base else (eff_base, eff_quote)
     if eff_in > MAX_EFFECTIVE_RESERVE or eff_out > MAX_EFFECTIVE_RESERVE:
         raise PropError("ReserveTooLarge")
     flags = 0
@@ -683,19 +731,9 @@ def price_with_logits(pool: PoolState, logits: Sequence[int], pre: PreTrade, in_
         fee_bps = STALE_ORACLE_FEE_FLOOR_BPS
         flags |= FLAG_STALE_FLOOR
 
-    oracle = pool.oracle_price()
-    adverse = 0
-    if oracle != 0:
-        out0 = mul_div_u64(eff_out, in_amount, eff_in + in_amount) & U64_MAX
-        if quote_to_base:
-            post_q, post_t = pool.reserve_quote + in_amount, eff_base - out0
-        else:
-            post_q, post_t = pool.reserve_quote - out0, eff_base + in_amount
-        if post_t > 0:
-            d = div_bps(spot_q64(post_q, post_t), oracle)
-            a = d if quote_to_base else -d
-            if a > 0:
-                adverse = min(a, 1_000_000)
+    adverse = adverse_gap_bps(pre.oracle_div_bps, pre.oracle_stale, quote_to_base)
+    if adverse > ADVERSE_BREAKER_BPS:
+        raise PropError("AdverseGapBreaker")
     if adverse > 0:
         shield = min(MAX_FEE_BPS, max(neural, min(adverse + FX_SHIELD_MARGIN_BPS, U32_MAX)))
         if shield > fee_bps:
@@ -726,7 +764,7 @@ def price_with_logits(pool: PoolState, logits: Sequence[int], pre: PreTrade, in_
     if quote_to_base:
         if out > max(0, pool.reserve_base - pool.min_real_token_floor):
             raise PropError("CeilingBreached")
-    elif out >= pool.reserve_quote:
+    elif out >= max(0, pool.reserve_quote - pool.min_real_quote_floor):
         raise PropError("CeilingBreached")
     if new_in * (eff_out - out) < k_before:
         raise PropError("InvariantViolated")
@@ -736,6 +774,140 @@ def price_with_logits(pool: PoolState, logits: Sequence[int], pre: PreTrade, in_
         burn_amount=burn_amount, retained_fee=retained_fee, fee_bps=fee_bps, neural_fee_bps=neural,
         adverse_oracle_div_bps=adverse, terms=terms, logits=list(logits), flags=flags, pre=pre,
     )
+
+
+def adverse_gap_bps(oracle_div_bps: int, oracle_stale: bool, quote_to_base: bool) -> int:
+    if oracle_stale:
+        return 0
+    a = -oracle_div_bps if quote_to_base else oracle_div_bps
+    return min(a, 1_000_000) if a > 0 else 0
+
+
+# ---------------------------------------------------------------------------
+# v2 re-peg (mirrors `plan_repeg` / `apply_repeg` / `solve_offsets` / `RepegParams`)
+# ---------------------------------------------------------------------------
+
+
+def scale_bps_u128(x: int, m: int) -> int:
+    return (x // BPS) * m + (x % BPS) * m // BPS
+
+
+@dataclass
+class RepegParams:
+    band_bps: int
+    step_bps: int
+    trigger_bps: int
+    cooldown_slots: int
+    max_staleness_slots: int
+    window_budget_bps: int
+    min_real_quote_floor: int
+
+    def validate(self, pool: PoolState) -> None:
+        if (self.min_real_quote_floor > pool.reserve_quote or self.band_bps > MAX_REPEG_BAND_BPS
+                or self.window_budget_bps > MAX_REPEG_WINDOW_BUDGET_BPS):
+            raise PropError("BadParams")
+        if self.band_bps == 0:
+            return
+        if (self.step_bps == 0 or self.step_bps > MAX_REPEG_STEP_BPS
+                or self.trigger_bps < max(self.step_bps, MIN_REPEG_TRIGGER_BPS)
+                or self.cooldown_slots < MIN_REPEG_COOLDOWN_SLOTS
+                or self.max_staleness_slots == 0 or self.max_staleness_slots > MAX_REPEG_STALENESS_SLOTS):
+            raise PropError("BadParams")
+
+
+DEFAULT_REPEG_PARAMS = dict(band_bps=3_000, step_bps=250, trigger_bps=300, cooldown_slots=140,
+                            max_staleness_slots=50, window_budget_bps=6_000)
+
+
+def apply_repeg_params(pool: PoolState, slot: int, p: RepegParams) -> None:
+    p.validate(pool)
+    spot = pool.spot_q64()
+    pool.repeg_band_bps, pool.repeg_step_bps, pool.repeg_trigger_bps = p.band_bps, p.step_bps, p.trigger_bps
+    pool.repeg_cooldown_slots, pool.repeg_max_staleness_slots = p.cooldown_slots, p.max_staleness_slots
+    pool.repeg_window_budget_bps, pool.min_real_quote_floor = p.window_budget_bps, p.min_real_quote_floor
+    pool.set_peg_anchor(spot)
+    pool.repeg_window_start_slot = slot
+    pool.repeg_window_used_bps = 0
+    if pool.version < 2:
+        pool.version = 2
+
+
+def solve_offsets(reserve_quote: int, reserve_base: int, target: int) -> Tuple[int, int]:
+    if target == 0 or reserve_quote == 0 or reserve_base == 0:
+        raise PropError("BadParams")
+    eff_base = (reserve_quote << 64) // target
+    if eff_base >= reserve_base:
+        if eff_base > MAX_EFFECTIVE_RESERVE:
+            raise PropError("ReserveTooLarge")
+        return eff_base - reserve_base, 0
+    prod = target * reserve_base
+    eff_quote = (prod >> 64) + (1 if prod & U64_MAX else 0)
+    if eff_quote > MAX_EFFECTIVE_RESERVE:
+        raise PropError("ReserveTooLarge")
+    return 0, max(0, eff_quote - reserve_quote)
+
+
+@dataclass
+class RepegPlan:
+    spot_q64: int
+    target_q64: int
+    new_spot_q64: int
+    virtual_token_offset: int
+    virtual_quote_offset: int
+    step_bps: int
+    window_start_slot: int
+    window_used_bps: int
+
+
+def plan_repeg(pool: PoolState, slot: int) -> RepegPlan:
+    if pool.paused != 0:
+        raise PropError("Paused")
+    anchor = pool.peg_anchor()
+    if pool.version < 2 or pool.repeg_band_bps == 0 or anchor == 0:
+        raise PropError("RepegDisabled")
+    oracle = pool.oracle_price()
+    if oracle == 0 or max(0, slot - pool.oracle_updated_slot) > pool.repeg_max_staleness_slots:
+        raise PropError("RepegOracleStale")
+    if pool.last_repeg_slot != 0 and max(0, slot - pool.last_repeg_slot) < pool.repeg_cooldown_slots:
+        raise PropError("RepegCooldown")
+    spot = pool.spot_q64()
+    gap = div_bps(spot, oracle)
+    if abs(gap) < pool.repeg_trigger_bps:
+        raise PropError("RepegBelowTrigger")
+    step, band, up = pool.repeg_step_bps, pool.repeg_band_bps, gap < 0
+    if abs(gap) <= step:
+        target = oracle
+    else:
+        target = scale_bps_u128(spot, BPS + step) if up else scale_bps_u128(spot, BPS - step)
+    if up:
+        target = min(target, scale_bps_u128(anchor, BPS + band))
+        if target <= spot:
+            raise PropError("RepegBandExhausted")
+    else:
+        target = max(target, scale_bps_u128(anchor, BPS - band))
+        if target >= spot:
+            raise PropError("RepegBandExhausted")
+    step_used = max(1, min(abs(div_bps(target, spot)), U16_MAX))
+    if max(0, slot - pool.repeg_window_start_slot) >= REPEG_WINDOW_SLOTS:
+        start, used = slot, 0
+    else:
+        start, used = pool.repeg_window_start_slot, pool.repeg_window_used_bps
+    if used + step_used > pool.repeg_window_budget_bps:
+        raise PropError("RepegBudgetExhausted")
+    vb, vq = solve_offsets(pool.reserve_quote, pool.reserve_base, target)
+    new_spot = spot_q64(pool.reserve_quote + vq, pool.reserve_base + vb)
+    if abs(div_bps(new_spot, target)) > 1:
+        raise PropError("BadParams")
+    return RepegPlan(spot, target, new_spot, vb, vq, step_used, start, used + step_used)
+
+
+def apply_repeg(pool: PoolState, slot: int, plan: RepegPlan) -> None:
+    pool.virtual_token_offset = plan.virtual_token_offset
+    pool.virtual_quote_offset = plan.virtual_quote_offset
+    pool.last_repeg_slot = slot
+    pool.repeg_window_start_slot = plan.window_start_slot
+    pool.repeg_window_used_bps = plan.window_used_bps
+    pool.set_twap(plan.new_spot_q64)
 
 
 # ---------------------------------------------------------------------------

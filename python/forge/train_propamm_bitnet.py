@@ -75,6 +75,36 @@ STALE_BIT_FEATURE = 110  # block C staleness thermometer bit 6: stale_q > 40 <=>
 STALE_STEP_AGE = 640
 STALE_SURGE_BPS = 125.0
 
+# Gen #0002: oracle-gap regimes and exact adverse-gap detectors. Block C feature 96..104 is the
+# thermometer of clamp(div_bps(spot, oracle) / 8, -64, 64) * dir, which is negative exactly when the
+# trade is adverse for the pool (buy below the oracle, sell above it). Bit j is -127 once the
+# adverse gap reaches GAP_LEVELS_BPS[j] (q <= THERMO[j]).
+GAP_FEATURES = (99, 98, 97, 96)
+GAP_LEVELS_BPS = (64, 192, 320, 448)
+GAP_LEVEL_UPPER_BPS = (192, 320, 448, 10_000)  # the next level; the last one saturates the surge
+GAP_BASE_FEE_FLOOR_BPS = 8.0  # lowest calm base fee the surge has to stack on
+GAP_SHARE = 0.45  # share of episodes run with an oracle gap
+
+
+def burst_surge_scale() -> int:
+    on, off = surge_to_logit(TARGETS["burst"][1]), SURGE_OFF_LOGIT
+    return int(np.ceil((on - off) / (2 * N_FLAG_L2)))
+
+
+def gap_copies() -> Tuple[int, ...]:
+    """L2 copies per gap level so that, stacked on the surge logit [2] (scale `burst_surge_scale`),
+    the neural fee at each level covers the top of that level's gap plus the 15 bps margin."""
+    sc = burst_surge_scale()
+    logit = float(SURGE_OFF_LOGIT)
+    out = []
+    for upper in GAP_LEVEL_UPPER_BPS:
+        need_surge = min(float(pc.MAX_SURGE_BPS), upper + pc.FX_SHIELD_MARGIN_BPS - GAP_BASE_FEE_FLOOR_BPS)
+        need_logit = surge_to_logit(need_surge) if need_surge < pc.MAX_SURGE_BPS else 2048.0
+        n = max(1, int(np.ceil((need_logit - logit) / (2 * sc))))
+        logit += 2 * sc * n
+        out.append(n)
+    return tuple(out)
+
 
 # ---------------------------------------------------------------------------
 # Logit <-> term helpers
@@ -124,6 +154,7 @@ class Sample:
     fee_bps: int = 0
     flags: int = 0
     oracle_age: int = 0
+    oracle_div_bps: int = 0  # div_bps(spot, oracle) as the brain saw it (0 with no oracle)
 
 
 LogitFn = Callable[[List[int], "pc.PreTrade", str, bool], List[int]]
@@ -133,6 +164,8 @@ class Sim:
     def __init__(self, rng: np.random.Generator, logit_fn: Optional[Callable[[List[int]], List[int]]] = None):
         self.rng = rng
         self.logit_fn = logit_fn
+        self.gap_bps = 0.0  # oracle vs spot, + = oracle above the pool (gap regimes only)
+        self.gap_decay = 1.0
         qd = 9 if rng.random() < 0.6 else 6
         scale = float(np.exp(rng.uniform(np.log(0.25), np.log(4.0))))
         num = int(scale * 1000)
@@ -148,7 +181,14 @@ class Sim:
 
     def refresh_oracle(self) -> int:
         age = self.sample_age()
-        self.pool.set_oracle_price(self.pool.spot_q64())
+        spot = self.pool.spot_q64()
+        if self.gap_bps:
+            g = self.gap_bps + float(self.rng.uniform(-20, 20))
+            spot = spot + int(spot * g) // 10_000
+            self.gap_bps *= self.gap_decay  # the keeper re-pegs the gap away over the episode
+            if abs(self.gap_bps) < 30:
+                self.gap_bps = 0.0
+        self.pool.set_oracle_price(spot)
         self.pool.oracle_updated_slot = max(0, self.slot - age)
         return age
 
@@ -175,8 +215,14 @@ class Sim:
             pc.apply_swap(pool, self.slot, q)
         except pc.PropError:
             return None
+        div = pre.oracle_div_bps if pool.oracle_price() else 0
+        adverse = (-div if quote_to_base else div)
+        if label in ("calm", "warmup") and adverse >= GAP_LEVELS_BPS[0]:
+            label = "adverse_gap"
+        elif label == "calm" and -adverse >= 100:
+            label = "favourable_gap"
         self.samples.append(Sample(feats, quote_to_base, label, kind, pre.skew_bps,
-                                   q.neural_fee_bps, q.fee_bps, q.flags, age))
+                                   q.neural_fee_bps, q.fee_bps, q.flags, age, div))
         return q
 
     # -- episode building blocks -------------------------------------------
@@ -224,9 +270,13 @@ class Sim:
             self.trade(buy, float(np.exp(self.rng.uniform(np.log(10.0), np.log(100.0)))), "burst", "sweep")
 
 
-def simulate_episode(rng: np.random.Generator, logit_fn=None) -> List[Sample]:
+def simulate_episode(rng: np.random.Generator, logit_fn=None, gap_regimes: bool = False) -> List[Sample]:
     sim = Sim(rng, logit_fn)
     sim.calm(int(rng.integers(12, 30)), label="warmup")
+    if gap_regimes and rng.random() < GAP_SHARE:
+        # A lagging pool: the oracle sits 1-8.8% away (either side) and decays as re-pegs land.
+        sim.gap_bps = float(rng.uniform(100, 880)) * (1 if rng.random() < 0.5 else -1)
+        sim.gap_decay = float(rng.uniform(0.95, 1.0))
     kind = rng.random()
     if kind < 0.4:
         sim.calm(int(rng.integers(20, 50)))
@@ -245,11 +295,11 @@ def simulate_episode(rng: np.random.Generator, logit_fn=None) -> List[Sample]:
     return sim.samples
 
 
-def generate(seed: int, episodes: int, logit_fn=None) -> List[Sample]:
+def generate(seed: int, episodes: int, logit_fn=None, gap_regimes: bool = False) -> List[Sample]:
     rng = np.random.default_rng(seed)
     out: List[Sample] = []
     for _ in range(episodes):
-        out.extend(simulate_episode(rng, logit_fn))
+        out.extend(simulate_episode(rng, logit_fn, gap_regimes))
     return out
 
 
@@ -272,7 +322,8 @@ DIR_POS = ("directional",)
 DIR_NEG = ("calm", "warmup", "lead", "counter")
 
 
-def make_hidden(X_state: np.ndarray, labels: np.ndarray, seed: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def make_hidden(X_state: np.ndarray, labels: np.ndarray, seed: int,
+                gap_detectors: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """L1: bias units, same-slot detectors and sparse ternary random projections (each unit reads
     1-3 of the 16 state scalars with a random sign / bit subset, threshold at a random quantile).
     L2: copies of the same-slot detector, bagged ternary detectors of aligned one-sided flow
@@ -301,6 +352,11 @@ def make_hidden(X_state: np.ndarray, labels: np.ndarray, seed: int) -> Tuple[np.
     for _ in range(N_STALE_L1):
         w1[n, STALE_BIT_FEATURE] = 1  # +-127 -> +-1 exactly (threshold 0)
         n += 1
+    gap_l1 = n
+    if gap_detectors:
+        for feat in GAP_FEATURES:
+            w1[n, feat] = -1  # +1 exactly when the adverse gap reached this level
+            n += 1
     first_random = n
     for n in range(first_random, pc.H1_DIM):
         blocks = rng.choice(n_blocks, size=int(rng.integers(1, 4)), replace=False)
@@ -329,6 +385,11 @@ def make_hidden(X_state: np.ndarray, labels: np.ndarray, seed: int) -> Tuple[np.
     for i in range(N_STALE_L2):
         w2[m, stale_l1 + (i % N_STALE_L1)] = 1
         m += 1
+    if gap_detectors:
+        for j, copies in enumerate(gap_copies()):
+            for _ in range(copies):
+                w2[m, gap_l1 + j] = 1
+                m += 1
 
     # Bagged directional detectors. One weighted Gram matrix over all L1 units; each detector
     # solves a ridge on its own random half of the units (no per-detector n x d temporaries).
@@ -495,7 +556,7 @@ def build_targets(ds: Dataset) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     W = np.ones(n)
     for i in range(n):
         lab = ds.labels[i]
-        if lab in ("calm", "warmup", "lead"):
+        if lab in ("calm", "warmup", "lead", "adverse_gap", "favourable_gap"):
             key = "calm"
         elif lab in TARGETS:
             key = lab
@@ -528,9 +589,9 @@ def build_targets(ds: Dataset) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     return Y, M, W
 
 
-def train(train_ds: Dataset, seed: int) -> Tuple[bytes, Dict]:
+def train(train_ds: Dataset, seed: int, gap_detectors: bool = False) -> Tuple[bytes, Dict]:
     Xs = train_ds.X[:, :STATE_FEATURES]
-    w1s, t1, w2, t2 = make_hidden(Xs, train_ds.labels, seed)
+    w1s, t1, w2, t2 = make_hidden(Xs, train_ds.labels, seed, gap_detectors)
     w1 = w1s  # already (512, 256) with zeros on the ring block
     ev_tmp = _Hidden(w1, t1, w2, t2)
     H = ev_tmp.h2(train_ds.X).astype(np.float32)
@@ -543,7 +604,9 @@ def train(train_ds: Dataset, seed: int) -> Tuple[bytes, Dict]:
     rev0 = same0 + N_SAMESLOT_L2
     burst0 = rev0 + N_FLAG_L2
     stale0 = burst0 + N_FLAG_L2
-    dir0 = stale0 + N_STALE_L2
+    gap0 = stale0 + N_STALE_L2
+    n_gap = sum(gap_copies()) if gap_detectors else 0
+    dir0 = gap0 + n_gap
     dir1 = dir0 + N_DIR_L2
 
     # Base fee logits [0] buy / [1] sell: sum of the directional detectors, mapped so the median
@@ -564,9 +627,14 @@ def train(train_ds: Dataset, seed: int) -> Tuple[bytes, Dict]:
     # (all exact +-1 detectors).
     on, off = surge_to_logit(TARGETS["burst"][1]), SURGE_OFF_LOGIT
     w3[2, burst0:burst0 + N_FLAG_L2] = 1
-    sc = int(np.ceil((on - off) / (2 * N_FLAG_L2)))
+    sc = burst_surge_scale()
     s3[2] = sc
     b3[2] = int(round(on - sc * N_FLAG_L2))
+    if n_gap:
+        # Adverse-gap copies stack on [2]; with no gap they are all -1, compensated in the bias so
+        # the no-gap surge is exactly the gen0001 one.
+        w3[2, gap0:gap0 + n_gap] = 1
+        b3[2] += sc * n_gap
     # [3]: sum = rev (+-8) + stale (+-3). Pin "reversal, not stale" to `on` and "stale, not
     # reversal" to the stale surge exactly; check "neither" maps to zero surge.
     w3[3, rev0:rev0 + N_FLAG_L2] = 1
@@ -603,10 +671,10 @@ class _Hidden:
 # ---------------------------------------------------------------------------
 
 
-def heldout_samples(blob: bytes, seed: int = 90_001, episodes: int = 160) -> List[Sample]:
+def heldout_samples(blob: bytes, seed: int = 90_001, episodes: int = 160, gap_regimes: bool = False) -> List[Sample]:
     """Held-out scenarios rolled forward with the brain itself in the loop (exact core)."""
     ev = pc.bitnet_for(blob)
-    return generate(seed, episodes, logit_fn=ev)
+    return generate(seed, episodes, logit_fn=ev, gap_regimes=gap_regimes)
 
 
 def class_report(samples: Sequence[Sample]) -> Dict[str, Dict]:
@@ -654,6 +722,30 @@ def age_report(samples: Sequence[Sample]) -> Dict[str, Dict[str, float]]:
     return out
 
 
+def gap_report(samples: Sequence[Sample]) -> Dict[str, float]:
+    """Gen #0002 acceptance: adverse fills (gap 100..485 bps, the range the brain can resolve
+    below the 500 bps surge cap) must carry neural >= min(gap + 15, 500); favourable calm fills
+    against a >= 100 bps gap must stay <= 40 bps. Gaps past that are the on-chain shield's job."""
+    adv, fav = [], []
+    for s in samples:
+        a = -s.oracle_div_bps if s.quote_to_base else s.oracle_div_bps
+        if s.oracle_age > HEALTHY_AGE_MAX:
+            continue  # stale oracle: the stale floor applies and the gap is not trusted on-chain
+        if 100 <= a <= 485:
+            adv.append(s.neural_fee_bps >= min(a + pc.FX_SHIELD_MARGIN_BPS, 500))
+        elif a <= -100 and s.label in ("favourable_gap",):
+            fav.append(s.neural_fee_bps <= 40)
+    return {
+        "adverse_n": len(adv), "adverse_covered_share": round(float(np.mean(adv)), 4) if adv else 0.0,
+        "favourable_n": len(fav), "favourable_low_share": round(float(np.mean(fav)), 4) if fav else 0.0,
+    }
+
+
+def gap_ok(g: Dict[str, float]) -> bool:
+    return g["adverse_n"] >= 200 and g["adverse_covered_share"] >= 0.9 and g["favourable_n"] >= 100 \
+        and g["favourable_low_share"] >= 0.8
+
+
 def bands_ok(rep: Dict[str, Dict], min_share: float = 0.8) -> bool:
     for cls in CLASSES:
         r = rep.get(cls)
@@ -677,25 +769,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--heldout-episodes", type=int, default=160)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--report-json", type=Path, default=None)
+    ap.add_argument("--gap-regimes", action="store_true",
+                    help="Gen #0002: train and evaluate with oracle-gap regimes and adverse-gap detectors")
     args = ap.parse_args(argv)
+    gap = bool(args.gap_regimes)
 
     t0 = time.time()
-    samples = generate(args.seed * 7_919 + 11, args.episodes)
+    samples = generate(args.seed * 7_919 + 11, args.episodes, gap_regimes=gap)
     ds = to_dataset(samples)
     counts = {c: int((ds.labels == c).sum()) for c in sorted(set(ds.labels.tolist()))}
     print(f"[train] {len(samples)} samples {counts} ({time.time() - t0:.1f}s)")
-    blob, info = train(ds, seed=args.seed)
+    blob, info = train(ds, seed=args.seed, gap_detectors=gap)
     print(f"[train] L3 fit {info} ({time.time() - t0:.1f}s)")
 
-    held = heldout_samples(blob, episodes=args.heldout_episodes)
+    held = heldout_samples(blob, episodes=args.heldout_episodes, gap_regimes=gap)
     rep = class_report(held)
     print(f"[heldout] {len(held)} fills, brain in the loop ({time.time() - t0:.1f}s)")
     for cls, r in rep.items():
         print(f"  {cls:12s} n={r['n']:5d} p5={r['p5']:6.1f} median={r['median']:6.1f} p95={r['p95']:6.1f} "
               f"in_band={r.get('in_band_share', '-')} fx_shield={r['fx_shield_share']}")
-    healthy = [s for s in held if s.oracle_age <= HEALTHY_AGE_MAX]
+    # Class bands describe the no-gap behaviour: fills that carry an adverse-gap surge are judged by
+    # the gap acceptance below instead.
+    healthy = [s for s in held if s.oracle_age <= HEALTHY_AGE_MAX
+               and (-s.oracle_div_bps if s.quote_to_base else s.oracle_div_bps) < GAP_LEVELS_BPS[0]]
     rep = class_report(healthy)
-    print(f"[heldout] calibration on healthy-age fills (0..{HEALTHY_AGE_MAX}): {len(healthy)}")
+    print(f"[heldout] calibration on healthy-age fills (0..{HEALTHY_AGE_MAX}) without an adverse gap: {len(healthy)}")
     for cls, r in rep.items():
         print(f"  {cls:12s} n={r['n']:5d} median={r['median']:6.1f} in_band={r.get('in_band_share', '-')}")
     ages = age_report(held)
@@ -704,13 +802,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  {cls:12s} " + "  ".join(f"{k}: {v:6.1f} (n={row[k + '_n']})" for k, v in row.items() if not k.endswith("_n")))
     ok = bands_ok(rep)
     print(f"[heldout] bands {'OK' if ok else 'MISSED'}")
+    gaps = None
+    if gap:
+        gaps = gap_report(held)
+        print(f"[heldout] oracle gap: {gaps} -> {'OK' if gap_ok(gaps) else 'MISSED'}")
+        ok = ok and gap_ok(gaps)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(blob)
     sha = hashlib.sha256(blob).hexdigest()
     print(f"[export] {args.out} {len(blob)} bytes sha256={sha}")
     if args.report_json:
-        args.report_json.write_text(json.dumps({"sha256": sha, "report": rep, "by_oracle_age": ages, "fit": info}, indent=2))
+        args.report_json.write_text(json.dumps({"sha256": sha, "report": rep, "by_oracle_age": ages, "gap": gaps,
+                                                "gap_copies": list(gap_copies()) if gap else None, "fit": info}, indent=2))
     return 0 if ok else 1
 
 

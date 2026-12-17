@@ -105,6 +105,16 @@ struct Args {
     /// read and write goes to that RPC instead of --rpc; the URL never appears on the command line or in logs.
     #[arg(long)]
     propamm_rpc_env_file: Option<PathBuf>,
+    /// PropAMM v2: send `[UpdateMicroprice, Repeg]` when a 2-of-3 confirmed mid is past the pool's
+    /// re-peg trigger and its cooldown has passed (off by default).
+    #[arg(long)]
+    propamm_repeg: bool,
+    /// Raydium CPMM pool of the same pair, read on-chain as the third keeper price source.
+    #[arg(long)]
+    propamm_raydium_cpmm_pool: Option<String>,
+    /// Max disagreement (bps) between two price sources for a confirmed mid.
+    #[arg(long, default_value_t = unbound_node::propamm_keeper::DEFAULT_AGREE_BPS)]
+    propamm_agree_bps: u64,
     #[arg(long, help = "Optional path to boot-attested ARK #0002 image GGUF (RealVisXL V5.0 Lightning)")]
     image_gguf: Option<PathBuf>,
     #[arg(long, help = "Frozen Solana Mainnet ManifestPDA for --image-gguf")]
@@ -277,11 +287,14 @@ async fn main() -> Result<()> {
                 heartbeat_slots: args.propamm_heartbeat_slots,
                 price_url: args.propamm_price_url.clone(),
                 fallback_price_url: args.propamm_fallback_price_url.clone(),
+                repeg: args.propamm_repeg,
+                raydium_cpmm_pool: args.propamm_raydium_cpmm_pool.as_deref().map(Address::from_str).transpose()?,
+                agree_bps: args.propamm_agree_bps,
             },
             keeper,
         )?;
         tokio::spawn(k.run_forever());
-        info!(program = %program_id, pools = pools.len(), rpc = if args.propamm_rpc_env_file.is_some() { "env file (MAINNET_RPC)" } else { "--rpc" }, "started opt-in PROPAMM keeper");
+        info!(program = %program_id, pools = pools.len(), repeg = args.propamm_repeg, raydium = args.propamm_raydium_cpmm_pool.is_some(), rpc = if args.propamm_rpc_env_file.is_some() { "env file (MAINNET_RPC)" } else { "--rpc" }, "started opt-in PROPAMM keeper");
     }
 
     if args.enable_oracle_worker {

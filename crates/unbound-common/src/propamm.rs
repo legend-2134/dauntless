@@ -77,6 +77,9 @@ pub const IX_UPDATE_MICROPRICE: u8 = 0x05;
 pub const IX_SET_PAUSED: u8 = 0x06;
 pub const IX_WITHDRAW_LIQUIDITY: u8 = 0x07;
 pub const IX_DEPOSIT_AND_RECENTER: u8 = 0x08;
+pub const IX_REPEG: u8 = 0x09;
+pub const IX_SET_REPEG_PARAMS: u8 = 0x0A;
+pub const IX_SET_ORACLE_KEEPER: u8 = 0x0B;
 
 // ---------------------------------------------------------------------------
 // Parameters
@@ -89,6 +92,18 @@ pub const MAX_SURGE_BPS: u32 = 500;
 pub const MAX_FEE_BPS: u32 = 1_000;
 pub const STALE_ORACLE_FEE_FLOOR_BPS: u32 = 250;
 pub const FX_SHIELD_MARGIN_BPS: u32 = 15;
+/// Adverse oracle gap above which the adverse direction is rejected outright: past this point
+/// the 1,000 bps fee cap cannot cover the spread after the shield margin.
+pub const ADVERSE_BREAKER_BPS: u32 = 900;
+/// Re-peg budget window (~24 h at 217 ms slots).
+pub const REPEG_WINDOW_SLOTS: u64 = 400_000;
+/// Hard bounds on `SetRepegParams`.
+pub const MAX_REPEG_STEP_BPS: u16 = 250;
+pub const MIN_REPEG_TRIGGER_BPS: u16 = 100;
+pub const MIN_REPEG_COOLDOWN_SLOTS: u16 = 100;
+pub const MAX_REPEG_STALENESS_SLOTS: u16 = 150;
+pub const MAX_REPEG_BAND_BPS: u16 = 5_000;
+pub const MAX_REPEG_WINDOW_BUDGET_BPS: u16 = 20_000;
 /// Share of each fee that is burned (`$DAUNTLESS` fee) or set aside for buyback (quote fee).
 pub const BURN_SHARE_BPS: u64 = 3_000;
 pub const SLOPE_MIN_Q32: u64 = 3_650_722_201; // floor(0.85 * 2^32)
@@ -121,6 +136,15 @@ pub const UPDATE_MICROPRICE_DATA_LEN: usize = 1 + 16;
 pub const WITHDRAW_DATA_LEN: usize = 1 + 8 + 8;
 /// `[0x08, base_amount u64, quote_amount u64, virtual_token_offset u64, min_real_token_floor u64]`
 pub const DEPOSIT_DATA_LEN: usize = 1 + 8 * 4;
+/// v2 form of `0x08`: the same fields plus a trailing `virtual_quote_offset u64`.
+pub const DEPOSIT_V2_DATA_LEN: usize = DEPOSIT_DATA_LEN + 8;
+/// `[0x09]`: the target is the oracle already stored in the pool.
+pub const REPEG_DATA_LEN: usize = 1;
+/// `[0x0A, band u16, step u16, trigger u16, cooldown u16, max_staleness u16, window_budget u16,
+///   min_real_quote_floor u64]`
+pub const SET_REPEG_PARAMS_DATA_LEN: usize = 1 + 2 * 6 + 8;
+/// `[0x0B, new_oracle_keeper 32]`
+pub const SET_ORACLE_KEEPER_DATA_LEN: usize = 1 + 32;
 
 // ---------------------------------------------------------------------------
 // Errors (program custom codes)
@@ -148,6 +172,13 @@ pub enum PropError {
     BadGeneration = 17,
     ReserveTooLarge = 18,
     BadParams = 19,
+    AdverseGapBreaker = 20,
+    RepegDisabled = 21,
+    RepegCooldown = 22,
+    RepegOracleStale = 23,
+    RepegBelowTrigger = 24,
+    RepegBandExhausted = 25,
+    RepegBudgetExhausted = 26,
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +240,21 @@ pub struct PoolState {
     pub reserved0: [u8; 5],
     // 512
     pub ring: [[i8; 8]; 16],
-    pub reserved1: [u8; 64],
+    // 640: v2 fields, in what was 64 zeroed reserved bytes (all zero = v1 behaviour, re-peg off)
+    pub virtual_quote_offset: u64,
+    pub min_real_quote_floor: u64,
+    pub last_repeg_slot: u64,
+    pub peg_anchor_q64: [u64; 2],
+    pub repeg_window_start_slot: u64,
+    // 688
+    pub repeg_band_bps: u16,
+    pub repeg_step_bps: u16,
+    pub repeg_trigger_bps: u16,
+    pub repeg_cooldown_slots: u16,
+    pub repeg_max_staleness_slots: u16,
+    pub repeg_window_used_bps: u16,
+    pub repeg_window_budget_bps: u16,
+    pub reserved2: [u8; 2],
 }
 
 pub const POOL_STATE_SIZE: usize = 704;
@@ -259,6 +304,16 @@ impl PoolState {
     pub fn effective_base(&self) -> Result<u64, PropError> {
         self.reserve_base.checked_add(self.virtual_token_offset).ok_or(PropError::MathOverflow)
     }
+    /// Curve quote reserve: real quote plus the v2 virtual quote offset (0 on v1 accounts).
+    pub fn effective_quote(&self) -> Result<u64, PropError> {
+        self.reserve_quote.checked_add(self.virtual_quote_offset).ok_or(PropError::MathOverflow)
+    }
+    pub fn peg_anchor(&self) -> u128 {
+        (self.peg_anchor_q64[0] as u128) | ((self.peg_anchor_q64[1] as u128) << 64)
+    }
+    pub fn set_peg_anchor(&mut self, p: u128) {
+        self.peg_anchor_q64 = [p as u64, (p >> 64) as u64];
+    }
     pub fn active_brain(&self) -> &[u8; 32] {
         &self.brains[(self.active_slot & 1) as usize]
     }
@@ -267,7 +322,7 @@ impl PoolState {
     }
     /// Spot price of base in quote raw units, Q64 (`eff_quote * 2^64 / eff_token`).
     pub fn spot_q64(&self) -> Result<u128, PropError> {
-        spot_q64(self.reserve_quote, self.effective_base()?)
+        spot_q64(self.effective_quote()?, self.effective_base()?)
     }
 }
 
@@ -475,6 +530,265 @@ pub fn div_bps(price: u128, reference: u128) -> i64 {
     }
 }
 
+/// Adverse oracle gap of a trade in bps (0 when favourable, or when the oracle is unset/stale).
+/// `oracle_div_bps` is `div_bps(spot, oracle)` before the trade.
+#[inline(always)]
+pub fn adverse_gap_bps(oracle_div_bps: i64, oracle_stale: bool, quote_to_base: bool) -> u32 {
+    if oracle_stale {
+        return 0;
+    }
+    let a = if quote_to_base { -oracle_div_bps } else { oracle_div_bps };
+    if a > 0 {
+        core::cmp::min(a, 1_000_000) as u32
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v2 re-peg: keeper-signed, moves no funds, steps the curve toward the stored oracle
+// ---------------------------------------------------------------------------
+
+/// `floor(x * m / 10_000)` for `x: u128`, `m <= 20_000`, without overflowing for `x < 2^127`.
+#[inline(always)]
+fn scale_bps_u128(x: u128, m: u64) -> u128 {
+    (x / BPS as u128) * m as u128 + (x % BPS as u128) * m as u128 / BPS as u128
+}
+
+/// `(floor(a * b / 2^64), remainder != 0)`, `None` on overflow.
+#[inline(always)]
+fn mul_shr64(a: u128, b: u64) -> Option<(u128, bool)> {
+    let lo = (a as u64 as u128) * b as u128;
+    let hi = (a >> 64).checked_mul(b as u128)?;
+    let q = hi.checked_add(lo >> 64)?;
+    Some((q, lo as u64 != 0))
+}
+
+/// Re-peg parameters as written by `SetRepegParams`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepegParams {
+    pub band_bps: u16,
+    pub step_bps: u16,
+    pub trigger_bps: u16,
+    pub cooldown_slots: u16,
+    pub max_staleness_slots: u16,
+    pub window_budget_bps: u16,
+    pub min_real_quote_floor: u64,
+}
+
+impl RepegParams {
+    pub fn decode(data: &[u8]) -> Result<Self, PropError> {
+        if data.len() != SET_REPEG_PARAMS_DATA_LEN || data[0] != IX_SET_REPEG_PARAMS {
+            return Err(PropError::BadParams);
+        }
+        let u16_at = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+        let mut f = [0u8; 8];
+        f.copy_from_slice(&data[13..21]);
+        Ok(RepegParams {
+            band_bps: u16_at(1),
+            step_bps: u16_at(3),
+            trigger_bps: u16_at(5),
+            cooldown_slots: u16_at(7),
+            max_staleness_slots: u16_at(9),
+            window_budget_bps: u16_at(11),
+            min_real_quote_floor: u64::from_le_bytes(f),
+        })
+    }
+
+    pub fn encode(&self) -> [u8; SET_REPEG_PARAMS_DATA_LEN] {
+        let mut d = [0u8; SET_REPEG_PARAMS_DATA_LEN];
+        d[0] = IX_SET_REPEG_PARAMS;
+        let vals = [self.band_bps, self.step_bps, self.trigger_bps, self.cooldown_slots, self.max_staleness_slots, self.window_budget_bps];
+        let mut i = 0usize;
+        while i < 6 {
+            d[1 + i * 2..3 + i * 2].copy_from_slice(&vals[i].to_le_bytes());
+            i += 1;
+        }
+        d[13..21].copy_from_slice(&self.min_real_quote_floor.to_le_bytes());
+        d
+    }
+
+    /// The pool's current parameters (what `reset-anchor` re-submits).
+    pub fn of(pool: &PoolState) -> Self {
+        RepegParams {
+            band_bps: pool.repeg_band_bps,
+            step_bps: pool.repeg_step_bps,
+            trigger_bps: pool.repeg_trigger_bps,
+            cooldown_slots: pool.repeg_cooldown_slots,
+            max_staleness_slots: pool.repeg_max_staleness_slots,
+            window_budget_bps: pool.repeg_window_budget_bps,
+            min_real_quote_floor: pool.min_real_quote_floor,
+        }
+    }
+
+    /// Hard bounds. `band_bps == 0` (re-peg off) skips the step/trigger/cooldown checks.
+    pub fn validate(&self, pool: &PoolState) -> Result<(), PropError> {
+        if self.min_real_quote_floor > pool.reserve_quote
+            || self.band_bps > MAX_REPEG_BAND_BPS
+            || self.window_budget_bps > MAX_REPEG_WINDOW_BUDGET_BPS
+        {
+            return Err(PropError::BadParams);
+        }
+        if self.band_bps == 0 {
+            return Ok(());
+        }
+        let min_trigger = core::cmp::max(self.step_bps, MIN_REPEG_TRIGGER_BPS);
+        if self.step_bps == 0
+            || self.step_bps > MAX_REPEG_STEP_BPS
+            || self.trigger_bps < min_trigger
+            || self.cooldown_slots < MIN_REPEG_COOLDOWN_SLOTS
+            || self.max_staleness_slots == 0
+            || self.max_staleness_slots > MAX_REPEG_STALENESS_SLOTS
+        {
+            return Err(PropError::BadParams);
+        }
+        Ok(())
+    }
+}
+
+/// Writes validated parameters, re-anchors the peg at the live spot, resets the budget window
+/// and marks the pool as v2. Reserves and offsets are untouched.
+pub fn apply_repeg_params(pool: &mut PoolState, slot: u64, p: &RepegParams) -> Result<(), PropError> {
+    p.validate(pool)?;
+    let spot = pool.spot_q64()?;
+    pool.repeg_band_bps = p.band_bps;
+    pool.repeg_step_bps = p.step_bps;
+    pool.repeg_trigger_bps = p.trigger_bps;
+    pool.repeg_cooldown_slots = p.cooldown_slots;
+    pool.repeg_max_staleness_slots = p.max_staleness_slots;
+    pool.repeg_window_budget_bps = p.window_budget_bps;
+    pool.min_real_quote_floor = p.min_real_quote_floor;
+    pool.set_peg_anchor(spot);
+    pool.repeg_window_start_slot = slot;
+    pool.repeg_window_used_bps = 0;
+    if pool.version < 2 {
+        pool.version = 2;
+    }
+    Ok(())
+}
+
+/// Offsets that put the spot at `target` (Q64 quote-per-base raw) for fixed real reserves:
+/// virtual base when the real quote alone is enough, else virtual quote. Floor rounding.
+pub fn solve_offsets(reserve_quote: u64, reserve_base: u64, target: u128) -> Result<(u64, u64), PropError> {
+    if target == 0 || reserve_quote == 0 || reserve_base == 0 {
+        return Err(PropError::BadParams);
+    }
+    let eff_base = ((reserve_quote as u128) << 64) / target;
+    if eff_base >= reserve_base as u128 {
+        if eff_base > MAX_EFFECTIVE_RESERVE as u128 {
+            return Err(PropError::ReserveTooLarge);
+        }
+        return Ok(((eff_base as u64) - reserve_base, 0));
+    }
+    let (q, rem) = mul_shr64(target, reserve_base).ok_or(PropError::ReserveTooLarge)?;
+    let eff_quote = if rem { q + 1 } else { q };
+    if eff_quote > MAX_EFFECTIVE_RESERVE as u128 {
+        return Err(PropError::ReserveTooLarge);
+    }
+    let vq = (eff_quote as u64).saturating_sub(reserve_quote);
+    Ok((0, vq))
+}
+
+/// A planned re-peg step (pure; the program and the keeper both call [`plan_repeg`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepegPlan {
+    pub spot_q64: u128,
+    pub target_q64: u128,
+    pub new_spot_q64: u128,
+    pub virtual_token_offset: u64,
+    pub virtual_quote_offset: u64,
+    /// `|div_bps(target, spot)|`, charged to the window budget.
+    pub step_bps: u16,
+    pub window_start_slot: u64,
+    pub window_used_bps: u16,
+}
+
+pub fn plan_repeg(pool: &PoolState, slot: u64) -> Result<RepegPlan, PropError> {
+    if pool.paused != 0 {
+        return Err(PropError::Paused);
+    }
+    let anchor = pool.peg_anchor();
+    if pool.version < 2 || pool.repeg_band_bps == 0 || anchor == 0 {
+        return Err(PropError::RepegDisabled);
+    }
+    let oracle = pool.oracle_price();
+    if oracle == 0 || slot.saturating_sub(pool.oracle_updated_slot) > pool.repeg_max_staleness_slots as u64 {
+        return Err(PropError::RepegOracleStale);
+    }
+    if pool.last_repeg_slot != 0 && slot.saturating_sub(pool.last_repeg_slot) < pool.repeg_cooldown_slots as u64 {
+        return Err(PropError::RepegCooldown);
+    }
+    let spot = pool.spot_q64()?;
+    let gap = div_bps(spot, oracle);
+    if gap.unsigned_abs() < pool.repeg_trigger_bps as u64 {
+        return Err(PropError::RepegBelowTrigger);
+    }
+    let step = pool.repeg_step_bps as u64;
+    let band = pool.repeg_band_bps as u64;
+    let up = gap < 0; // spot below the oracle
+    let mut target = if gap.unsigned_abs() <= step {
+        oracle
+    } else if up {
+        scale_bps_u128(spot, BPS + step)
+    } else {
+        scale_bps_u128(spot, BPS - step)
+    };
+    if up {
+        let hi = scale_bps_u128(anchor, BPS + band);
+        if target > hi {
+            target = hi;
+        }
+        if target <= spot {
+            return Err(PropError::RepegBandExhausted);
+        }
+    } else {
+        let lo = scale_bps_u128(anchor, BPS - band);
+        if target < lo {
+            target = lo;
+        }
+        if target >= spot {
+            return Err(PropError::RepegBandExhausted);
+        }
+    }
+    let step_used = core::cmp::max(1, core::cmp::min(div_bps(target, spot).unsigned_abs(), u16::MAX as u64)) as u16;
+    let (start, used) = if slot.saturating_sub(pool.repeg_window_start_slot) >= REPEG_WINDOW_SLOTS {
+        (slot, 0u16)
+    } else {
+        (pool.repeg_window_start_slot, pool.repeg_window_used_bps)
+    };
+    let new_used = used as u32 + step_used as u32;
+    if new_used > pool.repeg_window_budget_bps as u32 {
+        return Err(PropError::RepegBudgetExhausted);
+    }
+    let (vb, vq) = solve_offsets(pool.reserve_quote, pool.reserve_base, target)?;
+    let eff_q = pool.reserve_quote.checked_add(vq).ok_or(PropError::MathOverflow)?;
+    let eff_b = pool.reserve_base.checked_add(vb).ok_or(PropError::MathOverflow)?;
+    let new_spot = spot_q64(eff_q, eff_b)?;
+    if div_bps(new_spot, target).unsigned_abs() > 1 {
+        return Err(PropError::BadParams);
+    }
+    Ok(RepegPlan {
+        spot_q64: spot,
+        target_q64: target,
+        new_spot_q64: new_spot,
+        virtual_token_offset: vb,
+        virtual_quote_offset: vq,
+        step_bps: step_used,
+        window_start_slot: start,
+        window_used_bps: new_used as u16,
+    })
+}
+
+/// Writes a planned step. EMAs, ring, floors and the inventory anchor are untouched.
+pub fn apply_repeg(pool: &mut PoolState, slot: u64, plan: &RepegPlan) {
+    pool.virtual_token_offset = plan.virtual_token_offset;
+    pool.virtual_quote_offset = plan.virtual_quote_offset;
+    pool.last_repeg_slot = slot;
+    pool.repeg_window_start_slot = plan.window_start_slot;
+    pool.repeg_window_used_bps = plan.window_used_bps;
+    pool.set_twap(plan.new_spot_q64);
+}
+
 /// `x * bps / 10_000` (floor) for `x < 2^64`, `bps <= 10_000`, in u64 arithmetic only.
 #[inline(always)]
 fn bps_floor(x: u64, bps: u64) -> u64 {
@@ -527,8 +841,7 @@ pub struct PreTrade {
 }
 
 pub fn pre_trade(pool: &PoolState, slot: u64, in_amount: u64, quote_to_base: bool) -> Result<PreTrade, PropError> {
-    let eff_base = pool.effective_base()?;
-    let spot = spot_q64(pool.reserve_quote, eff_base)?;
+    let spot = pool.spot_q64()?;
     let real_in = if quote_to_base { pool.reserve_quote } else { pool.reserve_base };
     let size_bps = if real_in == 0 {
         u32::MAX
@@ -736,7 +1049,8 @@ pub fn price_with_logits(
 ) -> Result<SwapQuote, PropError> {
     let terms = map_logits(logits, quote_to_base);
     let eff_base = pool.effective_base()?;
-    let (eff_in, eff_out) = if quote_to_base { (pool.reserve_quote, eff_base) } else { (eff_base, pool.reserve_quote) };
+    let eff_quote = pool.effective_quote()?;
+    let (eff_in, eff_out) = if quote_to_base { (eff_quote, eff_base) } else { (eff_base, eff_quote) };
     if eff_in > MAX_EFFECTIVE_RESERVE || eff_out > MAX_EFFECTIVE_RESERVE {
         return Err(PropError::ReserveTooLarge);
     }
@@ -754,23 +1068,12 @@ pub fn price_with_logits(
         flags |= FLAG_STALE_FLOOR;
     }
 
-    // FX / oracle-lag shield on the fee-free constant-product post-trade spot.
-    let oracle = pool.oracle_price();
-    let mut adverse: u32 = 0;
-    if oracle != 0 {
-        let out0 = mul_div_u64(eff_out, in_amount, eff_in + in_amount)? as u64;
-        let (post_q, post_t) = if quote_to_base {
-            (pool.reserve_quote + in_amount, eff_base - out0)
-        } else {
-            (pool.reserve_quote - out0, eff_base + in_amount)
-        };
-        if post_t > 0 {
-            let d = div_bps(spot_q64(post_q, post_t)?, oracle);
-            let a = if quote_to_base { d } else { -d };
-            if a > 0 {
-                adverse = core::cmp::min(a, 1_000_000) as u32;
-            }
-        }
+    // Oracle-lag shield on the pre-trade gap. A buy is adverse to the pool when the pool sells
+    // base below the oracle (spot < oracle); a sell when it buys base above the oracle. Off when
+    // the oracle is stale (the stale floor applies instead).
+    let adverse = adverse_gap_bps(pre.oracle_div_bps, pre.oracle_stale, quote_to_base);
+    if adverse > ADVERSE_BREAKER_BPS {
+        return Err(PropError::AdverseGapBreaker);
     }
     if adverse > 0 {
         let shield = core::cmp::min(MAX_FEE_BPS, core::cmp::max(neural, adverse.saturating_add(FX_SHIELD_MARGIN_BPS)));
@@ -808,7 +1111,7 @@ pub fn price_with_logits(
         if out > pool.reserve_base.saturating_sub(pool.min_real_token_floor) {
             return Err(PropError::CeilingBreached);
         }
-    } else if out >= pool.reserve_quote {
+    } else if out >= pool.reserve_quote.saturating_sub(pool.min_real_quote_floor) {
         return Err(PropError::CeilingBreached);
     }
     // Hard invariant, recomputed independently of the bound above.
@@ -1087,18 +1390,245 @@ mod tests {
         assert_eq!(quote_swap(&thin, &blob, 1, 5_000_000_000, true).unwrap_err(), PropError::CeilingBreached);
     }
 
+    fn fresh_oracle(p: &mut PoolState, rel_bps: i64, slot: u64) {
+        let spot = p.spot_q64().unwrap();
+        let px = (spot as i128 + spot as i128 * rel_bps as i128 / 10_000) as u128;
+        p.set_oracle_price(px);
+        p.oracle_updated_slot = slot;
+    }
+
     #[test]
-    fn fx_shield_raises_fee_on_adverse_buy() {
-        let mut p = pool();
+    fn shield_charges_the_adverse_side_only() {
         let blob = [0u8; REFLEX_WEIGHTS_BLOB_SIZE];
-        p.set_oracle_price(p.spot_q64().unwrap());
-        p.oracle_updated_slot = 100;
-        let q = quote_swap(&p, &blob, 100, 5_000_000_000, true).unwrap();
-        assert!(q.adverse_oracle_div_bps > 0);
-        assert!(q.fee_bps >= core::cmp::min(1000, q.adverse_oracle_div_bps + 15));
-        // A sell from the same state moves the price down: also adverse.
-        let s = quote_swap(&p, &blob, 100, 10_000_000_000_000, false).unwrap();
-        assert!(s.adverse_oracle_div_bps > 0);
+        // Pool 4% under the oracle: buys are adverse, sells favourable.
+        let mut p = pool();
+        fresh_oracle(&mut p, 400, 100);
+        let g = div_bps(p.spot_q64().unwrap(), p.oracle_price());
+        let b = quote_swap(&p, &blob, 100, 1_000_000_000, true).unwrap();
+        assert_eq!(b.adverse_oracle_div_bps as i64, -g);
+        assert_eq!(b.fee_bps, core::cmp::max(b.neural_fee_bps, b.adverse_oracle_div_bps + FX_SHIELD_MARGIN_BPS));
+        assert_eq!(b.flags & FLAG_FX_SHIELD != 0, b.adverse_oracle_div_bps + FX_SHIELD_MARGIN_BPS > b.neural_fee_bps);
+        let s = quote_swap(&p, &blob, 100, 1_000_000_000_000, false).unwrap();
+        assert_eq!(s.adverse_oracle_div_bps, 0);
+        assert_eq!(s.fee_bps, s.neural_fee_bps);
+        assert!(s.flags & FLAG_FX_SHIELD == 0);
+        // Pool 4% over the oracle: the mirror image.
+        let mut p = pool();
+        fresh_oracle(&mut p, -400, 100);
+        let b = quote_swap(&p, &blob, 100, 1_000_000_000, true).unwrap();
+        assert_eq!(b.adverse_oracle_div_bps, 0);
+        let s = quote_swap(&p, &blob, 100, 1_000_000_000_000, false).unwrap();
+        assert!(s.adverse_oracle_div_bps >= 399);
+        assert_eq!(s.fee_bps, core::cmp::max(s.neural_fee_bps, s.adverse_oracle_div_bps + FX_SHIELD_MARGIN_BPS));
+        // Stale oracle: no shield, stale floor instead.
+        let mut p = pool();
+        fresh_oracle(&mut p, 400, 100);
+        let q = quote_swap(&p, &blob, 100 + DEFAULT_MAX_ORACLE_STALENESS_SLOTS as u64 + 1, 1_000_000_000, true).unwrap();
+        assert_eq!(q.adverse_oracle_div_bps, 0);
+        assert!(q.fee_bps >= STALE_ORACLE_FEE_FLOOR_BPS);
+        assert_eq!(q.flags & FLAG_STALE_FLOOR != 0, q.neural_fee_bps < STALE_ORACLE_FEE_FLOOR_BPS);
+    }
+
+    #[test]
+    fn breaker_rejects_only_the_adverse_direction() {
+        let blob = [0u8; REFLEX_WEIGHTS_BLOB_SIZE];
+        let mut p = pool();
+        fresh_oracle(&mut p, 1_000, 100); // ~-909 bps gap: past the breaker
+        assert_eq!(quote_swap(&p, &blob, 100, 1_000_000_000, true).unwrap_err(), PropError::AdverseGapBreaker);
+        assert!(quote_swap(&p, &blob, 100, 1_000_000_000_000, false).is_ok());
+        let mut p = pool();
+        fresh_oracle(&mut p, 980, 100); // ~-892 bps: under the breaker, fee capped at 1,000 bps... or gap + 15
+        let q = quote_swap(&p, &blob, 100, 1_000_000_000, true).unwrap();
+        assert!(q.adverse_oracle_div_bps <= ADVERSE_BREAKER_BPS);
+        assert_eq!(q.fee_bps, core::cmp::min(MAX_FEE_BPS, q.adverse_oracle_div_bps + FX_SHIELD_MARGIN_BPS).max(q.neural_fee_bps));
+        let mut p = pool();
+        fresh_oracle(&mut p, -5_000, 100); // pool far over the oracle: sells blocked, buys fine
+        assert_eq!(quote_swap(&p, &blob, 100, 1_000_000_000_000, false).unwrap_err(), PropError::AdverseGapBreaker);
+        assert!(quote_swap(&p, &blob, 100, 1_000_000_000, true).is_ok());
+    }
+
+    #[test]
+    fn virtual_quote_offset_moves_spot_and_floors_hold() {
+        let blob = [0u8; REFLEX_WEIGHTS_BLOB_SIZE];
+        let mut p = pool();
+        p.virtual_token_offset = 0;
+        p.virtual_quote_offset = 25_000_000_000;
+        let spot = p.spot_q64().unwrap();
+        assert_eq!(spot, spot_q64(75_000_000_000, p.reserve_base).unwrap());
+        let q = quote_swap(&p, &blob, 100, 1_000_000_000, true).unwrap();
+        let mut p2 = p;
+        apply_swap(&mut p2, 100, &q).unwrap();
+        let k0 = p.effective_quote().unwrap() as u128 * p.effective_base().unwrap() as u128;
+        let k1 = p2.effective_quote().unwrap() as u128 * p2.effective_base().unwrap() as u128;
+        assert!(k1 >= k0);
+        // A sell can never pay out more real quote than reserve - floor.
+        p.min_real_quote_floor = p.reserve_quote - 1_000_000;
+        let e = quote_swap(&p, &blob, 100, 4_000_000_000_000, false).unwrap_err();
+        assert_eq!(e, PropError::CeilingBreached);
+    }
+
+    fn v2_pool() -> PoolState {
+        let mut p = pool();
+        let params = RepegParams {
+            band_bps: 3_000,
+            step_bps: 250,
+            trigger_bps: 300,
+            cooldown_slots: 140,
+            max_staleness_slots: 50,
+            window_budget_bps: 6_000,
+            min_real_quote_floor: p.reserve_quote / 20,
+        };
+        apply_repeg_params(&mut p, 1_000, &params).unwrap();
+        p
+    }
+
+    #[test]
+    fn repeg_params_bounds_and_encoding() {
+        let p = pool();
+        let good = RepegParams {
+            band_bps: 3_000, step_bps: 250, trigger_bps: 300, cooldown_slots: 140,
+            max_staleness_slots: 50, window_budget_bps: 6_000, min_real_quote_floor: 1,
+        };
+        assert!(good.validate(&p).is_ok());
+        assert_eq!(RepegParams::decode(&good.encode()).unwrap(), good);
+        for bad in [
+            RepegParams { step_bps: 251, ..good },
+            RepegParams { trigger_bps: 249, ..good },
+            RepegParams { cooldown_slots: 99, ..good },
+            RepegParams { max_staleness_slots: 151, ..good },
+            RepegParams { max_staleness_slots: 0, ..good },
+            RepegParams { band_bps: 5_001, ..good },
+            RepegParams { window_budget_bps: 20_001, ..good },
+            RepegParams { min_real_quote_floor: p.reserve_quote + 1, ..good },
+        ] {
+            assert_eq!(bad.validate(&p), Err(PropError::BadParams), "{bad:?}");
+        }
+        let off = RepegParams { band_bps: 0, step_bps: 0, trigger_bps: 0, cooldown_slots: 0, ..good };
+        assert!(off.validate(&p).is_ok());
+        let v2 = v2_pool();
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.peg_anchor(), v2.spot_q64().unwrap());
+    }
+
+    #[test]
+    fn repeg_steps_toward_the_oracle_with_cooldown_band_and_budget() {
+        let mut p = v2_pool();
+        // Disabled on a v1 pool.
+        assert_eq!(plan_repeg(&pool(), 2_000).unwrap_err(), PropError::RepegDisabled);
+        // Below trigger.
+        fresh_oracle(&mut p, 200, 2_000);
+        assert_eq!(plan_repeg(&p, 2_000).unwrap_err(), PropError::RepegBelowTrigger);
+        // Stale oracle.
+        fresh_oracle(&mut p, 1_000, 2_000);
+        assert_eq!(plan_repeg(&p, 2_051).unwrap_err(), PropError::RepegOracleStale);
+        // One 250 bps step up.
+        let s0 = p.spot_q64().unwrap();
+        let plan = plan_repeg(&p, 2_010).unwrap();
+        assert!(div_bps(plan.new_spot_q64, s0) >= 249 && div_bps(plan.new_spot_q64, s0) <= 250);
+        assert_eq!(plan.virtual_quote_offset, 0);
+        apply_repeg(&mut p, 2_010, &plan);
+        assert_eq!(p.spot_q64().unwrap(), plan.new_spot_q64);
+        // Cooldown.
+        p.oracle_updated_slot = 2_100;
+        assert_eq!(plan_repeg(&p, 2_100).unwrap_err(), PropError::RepegCooldown);
+        // Walk up until the oracle (+10%) is reached without overshoot.
+        let oracle = p.oracle_price();
+        let mut slot = 2_010;
+        loop {
+            slot += 140;
+            p.oracle_updated_slot = slot;
+            match plan_repeg(&p, slot) {
+                Ok(pl) => {
+                    assert!(pl.target_q64 <= oracle);
+                    apply_repeg(&mut p, slot, &pl);
+                }
+                Err(e) => {
+                    assert_eq!(e, PropError::RepegBelowTrigger);
+                    break;
+                }
+            }
+        }
+        assert!(div_bps(p.spot_q64().unwrap(), oracle).abs() < 300);
+        // Band: oracle at +60% of the anchor stops at +30%.
+        let anchor = p.peg_anchor();
+        p.set_oracle_price(scale_bps_u128(anchor, 16_000));
+        let mut steps = 0;
+        let err = loop {
+            slot += 140;
+            p.oracle_updated_slot = slot;
+            match plan_repeg(&p, slot) {
+                Ok(pl) => {
+                    apply_repeg(&mut p, slot, &pl);
+                    steps += 1;
+                }
+                Err(e) => break e,
+            }
+        };
+        assert!(err == PropError::RepegBandExhausted || err == PropError::RepegBudgetExhausted, "{err:?}");
+        assert!(steps > 0);
+        assert!(p.spot_q64().unwrap() <= scale_bps_u128(anchor, 13_000) + 1);
+        assert!(p.repeg_window_used_bps <= p.repeg_window_budget_bps);
+    }
+
+    #[test]
+    fn repeg_budget_and_virtual_quote_regime() {
+        let mut p = v2_pool();
+        p.repeg_window_budget_bps = 400;
+        fresh_oracle(&mut p, 1_000, 2_000);
+        let pl = plan_repeg(&p, 2_000).unwrap();
+        apply_repeg(&mut p, 2_000, &pl);
+        p.oracle_updated_slot = 2_140;
+        assert_eq!(plan_repeg(&p, 2_140).unwrap_err(), PropError::RepegBudgetExhausted);
+        // A new window restores the budget.
+        let s = 2_000 + REPEG_WINDOW_SLOTS;
+        p.oracle_updated_slot = s;
+        assert!(plan_repeg(&p, s).is_ok());
+        // Tiny virtual base: a step up must switch to virtual quote.
+        let mut p = v2_pool();
+        p.virtual_token_offset = 1_000_000;
+        p.repeg_band_bps = 5_000;
+        p.set_peg_anchor(p.spot_q64().unwrap());
+        fresh_oracle(&mut p, 1_000, 2_000);
+        let pl = plan_repeg(&p, 2_000).unwrap();
+        assert_eq!(pl.virtual_token_offset, 0);
+        assert!(pl.virtual_quote_offset > 0);
+        assert!(div_bps(pl.new_spot_q64, pl.target_q64).abs() <= 1);
+    }
+
+    #[test]
+    fn solve_offsets_property() {
+        let mut x: u64 = 0x1234_5678_9ABC_DEF1;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let rq = (x >> (x % 30)).max(1_000_000) >> 4;
+            let rb = (x.rotate_left(21) >> (x % 25)).max(1_000_000) >> 4;
+            let spot = spot_q64(rq, rb).unwrap();
+            let rel = 5_000 + (x % 15_000); // 0.5x .. 2x
+            let target = scale_bps_u128(spot, rel);
+            let (vb, vq) = match solve_offsets(rq, rb, target) {
+                Ok(v) => v,
+                Err(PropError::ReserveTooLarge) => continue,
+                Err(e) => panic!("{e:?}"),
+            };
+            assert!(vb == 0 || vq == 0);
+            let s = spot_q64(rq + vq, rb + vb).unwrap();
+            assert!(div_bps(s, target).abs() <= 1, "rq={rq} rb={rb} rel={rel}");
+        }
+    }
+
+    #[test]
+    fn v2_layout_offsets() {
+        use core::mem::offset_of;
+        assert_eq!(offset_of!(PoolState, virtual_quote_offset), 640);
+        assert_eq!(offset_of!(PoolState, min_real_quote_floor), 648);
+        assert_eq!(offset_of!(PoolState, last_repeg_slot), 656);
+        assert_eq!(offset_of!(PoolState, peg_anchor_q64), 664);
+        assert_eq!(offset_of!(PoolState, repeg_window_start_slot), 680);
+        assert_eq!(offset_of!(PoolState, repeg_band_bps), 688);
+        assert_eq!(offset_of!(PoolState, repeg_window_budget_bps), 700);
+        assert_eq!(offset_of!(PoolState, reserved2), 702);
     }
 
     #[test]

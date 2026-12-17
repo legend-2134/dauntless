@@ -90,6 +90,19 @@ fn layout() -> Value {
             "last_dir": offset_of!(PoolState, last_dir),
             "brain_bumps": offset_of!(PoolState, brain_bumps),
             "ring": offset_of!(PoolState, ring),
+            "virtual_quote_offset": offset_of!(PoolState, virtual_quote_offset),
+            "min_real_quote_floor": offset_of!(PoolState, min_real_quote_floor),
+            "last_repeg_slot": offset_of!(PoolState, last_repeg_slot),
+            "peg_anchor_q64": offset_of!(PoolState, peg_anchor_q64),
+            "repeg_window_start_slot": offset_of!(PoolState, repeg_window_start_slot),
+            "repeg_band_bps": offset_of!(PoolState, repeg_band_bps),
+            "repeg_step_bps": offset_of!(PoolState, repeg_step_bps),
+            "repeg_trigger_bps": offset_of!(PoolState, repeg_trigger_bps),
+            "repeg_cooldown_slots": offset_of!(PoolState, repeg_cooldown_slots),
+            "repeg_max_staleness_slots": offset_of!(PoolState, repeg_max_staleness_slots),
+            "repeg_window_used_bps": offset_of!(PoolState, repeg_window_used_bps),
+            "repeg_window_budget_bps": offset_of!(PoolState, repeg_window_budget_bps),
+            "reserved2": offset_of!(PoolState, reserved2),
         },
         "brain_header_offsets": {
             "discriminator": offset_of!(BrainHeader, discriminator),
@@ -269,6 +282,118 @@ fn main() {
         }
     }
 
+    // v2 section: a pool with re-peg params and part of its peg in virtual quote, oracle swings
+    // past the breaker in both directions, and a quote floor. Appended after the v1 cases so
+    // their indices are unchanged.
+    {
+        let mut pool = PoolState::zeroed();
+        pool.discriminator = POOL_DISCRIMINATOR;
+        pool.version = 1;
+        pool.pending_slot = NO_PENDING_SLOT;
+        pool.base_decimals = 6;
+        pool.quote_decimals = 9;
+        pool.reserve_base = 1_788_081_438_605;
+        pool.reserve_quote = 18_000_283_043;
+        pool.virtual_token_offset = 0;
+        pool.virtual_quote_offset = 1_800_000_000;
+        pool.min_real_token_floor = 89_404_071_930;
+        pool.inventory_anchor_base = pool.reserve_base;
+        pool.max_clip_bps = DEFAULT_MAX_CLIP_BPS;
+        pool.max_oracle_staleness_slots = 900;
+        pool.active_generation = 1;
+        pool.set_twap(pool.spot_q64().unwrap());
+        let params = RepegParams {
+            band_bps: 3_000, step_bps: 250, trigger_bps: 300, cooldown_slots: 140,
+            max_staleness_slots: 50, window_budget_bps: 6_000, min_real_quote_floor: pool.reserve_quote / 20,
+        };
+        apply_repeg_params(&mut pool, 50_000, &params).unwrap();
+        let mut slot = 50_000u64;
+        let mut held = 0u64;
+        for step in 0..60u64 {
+            let spot = pool.spot_q64().unwrap();
+            let rel: i128 = match step % 6 {
+                0 => rng.range(0, 60) as i128 - 30,
+                1 => 400,
+                2 => -400,
+                3 => 1_200,
+                4 => -1_200,
+                _ => rng.range(0, 1_800) as i128 - 900,
+            };
+            pool.set_oracle_price((spot as i128 + spot as i128 * rel / 10_000) as u128);
+            pool.oracle_updated_slot = slot;
+            slot += rng.range(1, 3);
+            let buy = held == 0 || rng.next() % 2 == 0;
+            let amount = if buy {
+                rng.range(pool.reserve_quote / 5_000, pool.reserve_quote / 40)
+            } else {
+                rng.range(1, (pool.reserve_base / 12).min(held).max(2))
+            };
+            let before = pool;
+            let c = case_json(&before, &weights, &brain, slot, amount, buy);
+            if let Ok(q) = quote_exact_in(&pool, &brain, slot, amount, buy) {
+                apply_swap(&mut pool, slot, &q).unwrap();
+                if buy { held += q.out_amount } else { held -= amount }
+            }
+            cases.push(c);
+        }
+    }
+
+    // Re-peg plan vectors: random v2 pools, oracles and slots -> plan fields or error.
+    let mut repegs = Vec::new();
+    for i in 0..300u64 {
+        let mut pool = PoolState::zeroed();
+        pool.discriminator = POOL_DISCRIMINATOR;
+        pool.version = 1;
+        pool.reserve_base = rng.range(1_000_000_000, 1u64 << 52);
+        pool.reserve_quote = rng.range(1_000_000_000, 1u64 << 50);
+        pool.virtual_token_offset = if i % 4 == 0 { 0 } else { rng.range(0, 1u64 << 52) };
+        pool.virtual_quote_offset = if i % 4 == 0 { rng.range(0, 1u64 << 48) } else { 0 };
+        let params = RepegParams {
+            band_bps: [0u16, 400, 3_000, 5_000][(i % 4) as usize],
+            step_bps: 250, trigger_bps: 300, cooldown_slots: 140, max_staleness_slots: 50,
+            window_budget_bps: [600u16, 6_000, 20_000][(i % 3) as usize], min_real_quote_floor: 0,
+        };
+        let s0 = 100_000 + rng.range(0, 1_000);
+        if apply_repeg_params(&mut pool, s0, &params).is_err() {
+            continue;
+        }
+        // Drift the spot away from the anchor, then pick an oracle around it.
+        let spot = pool.spot_q64().unwrap();
+        let drift = rng.range(0, 6_000) as i128 - 3_000;
+        let target = (spot as i128 + spot as i128 * drift / 10_000) as u128;
+        if let Ok((vb, vq)) = solve_offsets(pool.reserve_quote, pool.reserve_base, target) {
+            pool.virtual_token_offset = vb;
+            pool.virtual_quote_offset = vq;
+        }
+        let spot = pool.spot_q64().unwrap();
+        let rel = rng.range(0, 3_000) as i128 - 1_500;
+        pool.set_oracle_price((spot as i128 + spot as i128 * rel / 10_000) as u128);
+        let slot = s0 + rng.range(1, 500);
+        pool.oracle_updated_slot = slot - rng.range(0, 60);
+        pool.last_repeg_slot = if i % 5 == 0 { 0 } else { slot - rng.range(0, 300) };
+        pool.repeg_window_used_bps = rng.range(0, 700) as u16;
+        if i % 7 == 0 {
+            pool.paused = 1;
+        }
+        let (result, post) = match plan_repeg(&pool, slot) {
+            Ok(pl) => {
+                let mut after = pool;
+                apply_repeg(&mut after, slot, &pl);
+                (
+                    json!({ "ok": {
+                        "target_q64": pl.target_q64.to_string(), "new_spot_q64": pl.new_spot_q64.to_string(),
+                        "virtual_token_offset": pl.virtual_token_offset.to_string(),
+                        "virtual_quote_offset": pl.virtual_quote_offset.to_string(),
+                        "step_bps": pl.step_bps, "window_used_bps": pl.window_used_bps,
+                    }}),
+                    Value::String(pool_bytes(&after)),
+                )
+            }
+            Err(e) => (json!({ "err": format!("{e:?}") }), Value::Null),
+        };
+        repegs.push(json!({ "pool_hex": pool_bytes(&pool), "slot": slot.to_string(), "result": result, "post_pool_hex": post }));
+    }
+
     // Scalar helper vectors.
     let mut flogs = Vec::new();
     let mut divs = Vec::new();
@@ -285,7 +410,7 @@ fn main() {
     }
 
     let doc = json!({
-        "version": 1,
+        "version": 2,
         "weights_source": weights_label,
         "weights_hex": hex(&weights),
         "layout": layout(),
@@ -300,7 +425,9 @@ fn main() {
             "POOL_DISCRIMINATOR": hex(&POOL_DISCRIMINATOR), "BRAIN_DISCRIMINATOR": hex(&BRAIN_DISCRIMINATOR),
             "POOL_SEED_PREFIX": hex(POOL_SEED_PREFIX), "BRAIN_SEED_PREFIX": hex(BRAIN_SEED_PREFIX),
             "ROTATION_DOMAIN": hex(&ROTATION_DOMAIN), "ARK_0001_MANIFEST": hex(&ARK_0001_MANIFEST),
+            "ADVERSE_BREAKER_BPS": ADVERSE_BREAKER_BPS, "REPEG_WINDOW_SLOTS": REPEG_WINDOW_SLOTS,
         },
+        "repeg": repegs,
         "cases": cases,
         "flog": flogs,
         "div_bps": divs,
