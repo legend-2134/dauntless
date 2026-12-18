@@ -16,7 +16,7 @@ use solana_message::{
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -174,7 +174,7 @@ pub struct CrankArgs {
     /// Close without leaving the permanent receipt account (it is kept by default).
     #[arg(long)]
     no_receipt: bool,
-    /// Stop (resumable) once fees actually paid exceed this. Default: the planned fees plus 10%.
+    /// Stop (resumable) once fees actually paid exceed this. Default: the planned fees plus 0.35 SOL.
     #[arg(long)]
     max_fee_sol: Option<f64>,
     /// JSON transcript of the session's key transactions. Default: `<index-dir>/../runs/<session>.json`.
@@ -431,6 +431,7 @@ impl Endpoints {
     }
 
     /// Endpoints neither dropped nor resting.
+    #[cfg(test)]
     fn usable(&self) -> usize {
         let now = Instant::now();
         self.health.lock().unwrap().iter().filter(|h| !h.dropped && h.rest_until.is_none_or(|t| t <= now)).count()
@@ -719,10 +720,13 @@ struct Chain {
     local: bool,
     /// Bytes the program itself adds to a transaction's loaded account data.
     program_bytes: u32,
-    blockhash: tokio::sync::Mutex<Option<(Hash, Instant)>>,
+    /// The latest blockhash, when it was fetched, and the last block height it is valid at.
+    blockhash: tokio::sync::Mutex<Option<(Hash, Instant, u64)>>,
     stats: Arc<Stats>,
     poll: Duration,
     stall: Duration,
+    /// How often tiles not yet on chain are sent again (the same signed transaction).
+    resend: Duration,
     mainnet: bool,
     pace: Pace,
     log: std::sync::Mutex<Option<(PathBuf, std::fs::File)>>,
@@ -765,7 +769,6 @@ struct Snapshot {
 
 impl Chain {
     async fn connect(net: &Net, wallets: usize, send_rate: Option<f64>) -> Result<Self> {
-        let rpc = net.rpc_urls()?;
         let read = Reader { ep: Arc::new(net.endpoints()?) };
         let genesis = read.call("getGenesisHash", json!([])).await?;
         if net.execute_local {
@@ -805,6 +808,7 @@ impl Chain {
             stats: Default::default(),
             poll: Duration::from_millis(if net.execute_local { 40 } else { 200 }),
             stall: Duration::from_millis(if net.execute_local { 1_500 } else { 5_000 }),
+            resend: Duration::from_millis(if net.execute_local { 500 } else { 2_000 }),
             mainnet: genesis == MAINNET_GENESIS,
             log: Default::default(),
         })
@@ -812,23 +816,38 @@ impl Chain {
 
     /// Recent blockhash, at most two seconds old.
     async fn blockhash(&self) -> Result<Hash> {
+        Ok(self.blockhash_valid().await?.0)
+    }
+
+    /// A recent blockhash and the last block height at which a transaction using it can land.
+    async fn blockhash_valid(&self) -> Result<(Hash, u64)> {
         let mut c = self.blockhash.lock().await;
-        if let Some((h, at)) = *c {
+        if let Some((h, at, valid)) = *c {
             if at.elapsed() < Duration::from_secs(if self.local { 1 } else { 2 }) {
-                return Ok(h);
+                return Ok((h, valid));
             }
         }
-        match self.read.ep.get_latest_blockhash().await {
-            Ok(h) => {
-                *c = Some((h, Instant::now()));
-                Ok(h)
+        let got = async {
+            let v = self.read.call("getLatestBlockhash", json!([{"commitment": "confirmed"}])).await?;
+            let h: Hash = v["value"]["blockhash"].as_str().context("no blockhash")?.parse()?;
+            Ok::<_, anyhow::Error>((h, v["value"]["lastValidBlockHeight"].as_u64().context("no lastValidBlockHeight")?))
+        };
+        match got.await {
+            Ok((h, valid)) => {
+                *c = Some((h, Instant::now(), valid));
+                Ok((h, valid))
             }
             // an older hash stays valid for about a minute
             Err(e) => match *c {
-                Some((h, at)) if at.elapsed() < Duration::from_secs(20) => Ok(h),
+                Some((h, at, valid)) if at.elapsed() < Duration::from_secs(20) => Ok((h, valid)),
                 _ => Err(e),
             },
         }
+    }
+
+    /// Current block height, as the confirmed bank sees it.
+    async fn block_height(&self) -> Result<u64> {
+        self.read.call("getBlockHeight", json!([{"commitment": "confirmed"}])).await?.as_u64().context("bad block height")
     }
 
     fn compile(&self, signers: &[&Keypair], ixs: &[Instruction], cu: u32, data: u32, bh: Hash) -> Result<Vec<u8>> {
@@ -1252,11 +1271,16 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
     let gate = Arc::new(Semaphore::new(256));
     let mut snap = chain.snapshot(s).await?;
     let mut queue = job.missing(&snap);
-    let (mut done, mut in_flight) = (want - queue.len() as u32, 0usize);
+    let mut done = want - queue.len() as u32;
     let first = done;
     let mut last_progress = Instant::now();
     let mut last_line = Instant::now();
+    let mut last_resend = Instant::now();
     let mut stalls = 0;
+    // every tile sent and not yet seen on chain: its signed transaction and the last block height
+    // at which that transaction can land. Until then it is sent again as is, so it can never be
+    // paid twice; only once it has expired is the tile signed anew.
+    let mut sent: HashMap<(u32, u32), (Arc<Vec<u8>>, u64)> = HashMap::new();
     let compile = |turn: usize, (k, t): (u32, u32), bh: Hash| {
         let ix = Instruction {
             program_id: chain.pid,
@@ -1269,11 +1293,28 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
         };
         chain.compile(&[&chain.payers[turn % chain.payers.len()]], &[ix], cu, data, bh)
     };
+    let class = format!("StreamTile {} type {}", step_name(mat), job.src.ty);
+    let send = |wire: Arc<Vec<u8>>, first: bool| {
+        let (ep, stats, gate, class) = (chain.read.ep.clone(), chain.stats.clone(), gate.clone(), class.clone());
+        async move {
+            let permit = gate.acquire_owned().await?;
+            chain.pace.wait().await;
+            tokio::spawn(async move {
+                match ep.send(&wire).await {
+                    Ok(sig) if first => stats.sample(&class, sig),
+                    Ok(_) => {}
+                    Err(_) => drop(stats.send_errors.fetch_add(1, Ordering::Relaxed)),
+                }
+                drop(permit);
+            });
+            Ok::<_, anyhow::Error>(())
+        }
+    };
     loop {
-        while !queue.is_empty() && in_flight < window {
-            let n = queue.len().min(384).min(window - in_flight);
+        while !queue.is_empty() && sent.len() < window {
+            let n = queue.len().min(384).min(window - sent.len());
             let batch: Vec<_> = queue.drain(..n).collect();
-            let bh = chain.blockhash().await?;
+            let (bh, valid) = chain.blockhash_valid().await?;
             let turn = chain.stats.tile_txs.fetch_add(n as u64, Ordering::Relaxed) as usize;
             let wires: Vec<Vec<u8>> = tokio::task::block_in_place(|| {
                 batch
@@ -1282,20 +1323,10 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
                     .map(|(i, &at)| compile(turn + i, at, bh))
                     .collect::<Result<_>>()
             })?;
-            in_flight += n;
-            let class = format!("StreamTile {} type {}", step_name(mat), job.src.ty);
-            for wire in wires {
-                let class = class.clone();
-                let permit = gate.clone().acquire_owned().await?;
-                chain.pace.wait().await;
-                let (ep, stats) = (chain.read.ep.clone(), chain.stats.clone());
-                tokio::spawn(async move {
-                    match ep.send(&wire).await {
-                        Ok(sig) => stats.sample(&class, sig),
-                        Err(_) => drop(stats.send_errors.fetch_add(1, Ordering::Relaxed)),
-                    }
-                    drop(permit);
-                });
+            for (at, wire) in batch.into_iter().zip(wires) {
+                let wire = Arc::new(wire);
+                sent.insert(at, (wire.clone(), valid));
+                send(wire, true).await?;
             }
         }
         tokio::time::sleep(chain.poll).await;
@@ -1305,7 +1336,6 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
         }
         let now: u32 = snap.lanes.iter().map(|l| l.0).sum();
         if now > done {
-            in_flight = in_flight.saturating_sub((now - done) as usize);
             last_progress = Instant::now();
             stalls = 0;
         }
@@ -1319,14 +1349,34 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
             p.line(h, done, want);
             last_line = Instant::now();
         }
+        if last_resend.elapsed() >= chain.resend {
+            last_resend = Instant::now();
+            let missing = job.missing(&snap);
+            let lacking: HashSet<(u32, u32)> = missing.iter().copied().collect();
+            sent.retain(|at, _| lacking.contains(at));
+            let height = chain.block_height().await?;
+            let queued: HashSet<(u32, u32)> = queue.iter().copied().collect();
+            let mut again = Vec::new();
+            for at in missing {
+                match sent.get(&at) {
+                    Some((wire, valid)) if height <= *valid => again.push(wire.clone()),
+                    Some(_) => {
+                        sent.remove(&at);
+                        queue.push_back(at);
+                    }
+                    None if !queued.contains(&at) => queue.push_back(at),
+                    None => {}
+                }
+            }
+            for wire in again {
+                send(wire, false).await?;
+            }
+        }
         if last_progress.elapsed() > chain.stall {
-            queue = job.missing(&snap);
-            in_flight = 0;
             last_progress = Instant::now();
-            *chain.blockhash.lock().await = None;
             stalls += 1;
             // lost packets are normal, but a tile that can only fail must not be paid for forever
-            if let (true, Some(&at)) = (stalls % 3 == 0, queue.front()) {
+            if let (true, Some(&at)) = (stalls % 3 == 0, job.missing(&snap).front()) {
                 let wire = compile(0, at, chain.blockhash().await?)?;
                 if let Some(why) = chain.diagnose(&wire).await? {
                     bail!("tile {at:?} of {mat:?} fails on chain: {why}");
