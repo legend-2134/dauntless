@@ -110,6 +110,13 @@ pub enum VminferCmd {
         #[arg(long)]
         keep_receipt: bool,
     },
+    /// Sweep every fee payer back to the payer wallet (after a sweep was cut short).
+    SweepPayers {
+        #[command(flatten)]
+        net: Net,
+        #[arg(long, default_value_t = 128)]
+        wallets: usize,
+    },
     /// Show how a prompt is split into tokens.
     Tokenize {
         #[arg(long)]
@@ -242,6 +249,16 @@ pub async fn run(cmd: VminferCmd) -> Result<()> {
                 return Ok(());
             }
             chain.close(&s, keep_receipt).await?;
+            chain.sweep().await
+        }
+        VminferCmd::SweepPayers { net, wallets } => {
+            let chain = Chain::connect(&net, wallets, None).await?;
+            if !net.sends() {
+                let keys: Vec<Address> = chain.payers.iter().map(|k| k.pubkey()).collect();
+                let left: u64 = chain.read.accounts(&keys, Some(0)).await?.iter().flatten().map(|a| a.lamports).sum();
+                println!("dry run: {} fee payers hold {} SOL", keys.len(), sol(left));
+                return Ok(());
+            }
             chain.sweep().await
         }
         VminferCmd::Tokenize { gguf, prompt } => {
@@ -1187,7 +1204,11 @@ impl Chain {
                 println!("fee payers       {} swept to 0 lamports, {} SOL returned", keys.len(), sol(back));
                 return Ok(());
             }
-            back = back.max(sweep_ephemeral_wallets(&*self.read.ep, &self.payers, &self.payer.pubkey()).await?.0);
+            // a rate-limited send must not abort the sweep: report it and try again next round
+            match sweep_ephemeral_wallets(&*self.read.ep, &self.payers, &self.payer.pubkey()).await {
+                Ok((n, _)) => back = back.max(n),
+                Err(e) => eprintln!("sweep round failed ({}), retrying", e.to_string().chars().take(200).collect::<String>()),
+            }
         }
         bail!("fee payers still hold lamports; run close-session or resume again to sweep")
     }

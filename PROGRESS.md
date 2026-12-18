@@ -714,3 +714,40 @@ Mainnet dry run, "Daunt" -> "less" (2 prompt tokens, 1 new):
 The fee cap is 4.619 SOL: the planner cannot know beforehand which experts the two positions share, so it counts
 every expert for both. Rent below ~3.5 SOL is out of reach with two positions of i128 accumulators: the 32 lanes
 alone are 1.03 SOL, the slab holds two positions' working state.
+
+## DAUNTLESS-VMINFER on Solana Mainnet (2026-12-18): "Daunt" -> "less"
+
+ARK #0001 (Qwen4 35B-A3B, Q4_K_M) chose one token on Solana Mainnet; the program, tensor index and receipt are on chain.
+
+| Step | Account / signature |
+|---|---|
+| Program (1x, 161,456 B, sha256 a493a725…, authority 95AJg) | wfpDbkSXHM1L6DCzWGVacGmRn7Xw16HzN3R3XVT6Y5J, deploy 3YhgR6ox6uNysVVBhBfRgE1utiLnWEPDMZdcWSXeDLbHGjhVAx1UJEbPXJNyqvqgi4sQGx2QKsZECN2gxrEvbR5y |
+| TensorIndex (frozen, manifest 56CH51…, root 0d58cc03…) | 3yg2VGsehuun5gKEJix7gZRGhYyXXD2q4ffB6py5gLuS, freeze 29cUuhJXLfZow1oMKbcLJzhDg81eijmFxZ9R1wPFfSL7yKPEys4fm69MbPbWPQi1kdVpk4iZQTGXCVG2FgpsAbMM |
+| InitSession (header 5LxDky…) | 2h4mn2XYDhr1EdRkzo68oENFpURUSKoCVc8rckGZeogLawnTFe8fgSdqpog4MKpWv526NWXZGfjvvetntz1i9GUw |
+| Token 1657 "less" chosen on chain (argmax of 248,320 logits) | 3kwz3qzyqhY49gY2oTgKbgV9x6pyLZkxwLNGXpXte7mhCmzLMGrzsjzpLCza6TZWXyE3HLraH1yEknrNpKD5zHmo |
+| CloseSession (34 scratch accounts, 3.494460400 SOL rent returned) | 3AJxYR4pJ2jJMeH2fQk8e6xdw6QDnf5TypcchKLyuXMV16cUYebzvSoNAH3DUtSfcM5cJ4VCpmawKfMyWG7rSVzr |
+| Receipt (232 B, kept) | E99jHcH1YAcfjiSpB8S1X4Y276bAheBDmYDScUnV6VKp |
+
+- Slots 482,858,427 to 482,906,623. 804,118 tiles verified against the index, 40 router checkpoints, 1,964 barriers in the transcript.
+- Logits sha256 1412be6bd0915d1bc3ff5c0e987260af8e09ae318e0ec6ff0fa900125d8627bf: identical to the host engine and to both local-validator proofs (`--check`: identical tokens, logits hash and tile count).
+- Receipt bytes decode to completed slot 482906623, 804,118 tiles, prompt [29426, 3722] -> [1657], gguf sha256 9f1f7cbb…, logits hash 1412be6b….
+- After the run the program owns exactly two accounts: the index (128 B) and the receipt (232 B). All 128 fee payers are at 0 lamports.
+- Full transcript with a Solscan link per barrier: /mnt/archive/dauntless-vminfer/runs/5LxDkyNCUKimCD6Tn34P86AqEGCp6Bz6foce45owoXEb.jsonl.
+
+SOL, wallet 95AJg: 8.843614006 before the deploy, 4.382006324 after the sweep, net 4.461607682.
+
+| Item | SOL |
+|---|---|
+| Program deploy (ProgramData rent + deploy fees; rent returns only if the program is closed) | 0.417480 |
+| TensorIndex rent (permanent) | 0.000659 |
+| Receipt rent (permanent) | 0.000927 |
+| Transaction fees (all at 5,000 lamports, zero priority fee, including the stalled first attempts) | 4.042542 |
+| Session rent locked, then returned at close | 3.494460 |
+
+Plan said 4.032 SOL of fees; the overshoot is tiles re-sent during the first RPC-only attempts.
+
+Findings:
+- Helius answered 429 at about 8.5 sends/s across all nine keys together, whatever the per-key caps. The fix was `--quic-tpu-rate`: tiles go straight to the leaders over QUIC (unbound_blaster::QuicTpuSender), 91 tiles/s steady, 35 send errors in 798,917 sends. RPC stays for reads, barriers and funding; the keepers' key (pool #1) stayed capped at 6/s and the vault keeper logged no 429s.
+- The final payer sweep stopped on one 429. The sweep now retries a failed round, and `dauntless vminfer sweep-payers` sweeps the payers when no session is open (dry run by default). It returned the last 0.49 SOL.
+- OpSec incident: `solana program deploy` printed the 12-word seed of its ephemeral buffer keypair. The buffer was closed by the deploy (verified AccountNotFound), the phrase was scrubbed from mainnet-deploy.log, and the deploy script now uses a private `--buffer` keypair and filters such lines (commit e575cf0).
+- Implementation was done directly, not delegated to flash-code: its sandbox has no Rust toolchain, and this work touches determinism, hashing, security and fees.
