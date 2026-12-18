@@ -171,6 +171,13 @@ pub struct CrankArgs {
     /// rest and ones out of credits are dropped, and the total follows.
     #[arg(long)]
     send_rate: Option<f64>,
+    /// Send tiles straight to the current and next leaders over QUIC, at this many per second in
+    /// total, instead of through the RPC endpoints (which still carry reads and barriers).
+    #[arg(long)]
+    quic_tpu_rate: Option<f64>,
+    /// QUIC client sockets for --quic-tpu-rate.
+    #[arg(long, default_value_t = 8)]
+    quic_sockets: usize,
     /// Close without leaving the permanent receipt account (it is kept by default).
     #[arg(long)]
     no_receipt: bool,
@@ -215,7 +222,10 @@ pub async fn run(cmd: VminferCmd) -> Result<()> {
             let g = Gguf::open(&crank.gguf)?;
             let ix = Index::load(&g, &crank.index_dir.join(INDEX_FILE))?;
             load_manifest_key(&crank.index_dir)?;
-            let chain = Chain::connect(&net, crank.wallets, crank.send_rate).await?;
+            let mut chain = Chain::connect(&net, crank.wallets, crank.send_rate).await?;
+            if let (Some(rate), true) = (crank.quic_tpu_rate, net.sends()) {
+                chain.enable_tpu(rate, crank.quic_sockets).await?;
+            }
             let s = chain.open_session(session).await?;
             if !net.sends() {
                 println!("dry run: would continue from {}", s.describe(&chain.head(&s).await?));
@@ -410,6 +420,12 @@ impl Endpoints {
             rr: AtomicUsize::new(0),
             http: reqwest::Client::builder().timeout(Duration::from_secs(20)).pool_max_idle_per_host(256).build()?,
         })
+    }
+
+    /// An endpoint without a cap of its own, for a long-lived side task.
+    fn spare_url(&self) -> Option<String> {
+        let hs = self.health.lock().unwrap();
+        (0..self.urls.len()).rev().find(|&k| self.gaps[k].is_none() && !hs[k].dropped).map(|k| self.urls[k].clone())
     }
 
     /// Caps endpoint `url` at `per_sec` requests per second; its index, if it is in the pool.
@@ -699,11 +715,25 @@ struct Stats {
     tile_txs: AtomicU64,
     step_txs: AtomicU64,
     send_errors: AtomicU64,
+    error_kinds: std::sync::Mutex<HashSet<String>>,
     /// One sent transaction per instruction class, to read back what the chain charged.
     samples: std::sync::Mutex<BTreeMap<String, String>>,
 }
 
 impl Stats {
+    /// Counts a failed send and prints each kind of failure the first time it is seen. Error
+    /// texts never contain an endpoint's address.
+    fn send_failed(&self, e: &anyhow::Error) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+        let text = e.to_string();
+        // the endpoint number and digits differ between repeats of one kind
+        let kind: String = text.split_once(": ").map_or(&text[..], |x| x.1).chars().filter(|c| !c.is_ascii_digit()).take(120).collect();
+        let mut seen = self.error_kinds.lock().unwrap();
+        if seen.len() < 32 && seen.insert(kind) {
+            eprintln!("send failed: {}", text.chars().take(300).collect::<String>());
+        }
+    }
+
     fn sample(&self, class: &str, sig: impl ToString) {
         let mut m = self.samples.lock().unwrap();
         if !m.contains_key(class) {
@@ -729,6 +759,8 @@ struct Chain {
     resend: Duration,
     mainnet: bool,
     pace: Pace,
+    /// Direct leader sender for tiles, with its own fixed pace, when --quic-tpu-rate is given.
+    tpu: Option<(Arc<unbound_blaster::QuicTpuSender>, Pace)>,
     log: std::sync::Mutex<Option<(PathBuf, std::fs::File)>>,
 }
 
@@ -737,20 +769,26 @@ struct Chain {
 /// per-key rate (measured on the configured Helius keys: about 10-14 per second each).
 struct Pace {
     per_key: f64,
-    ep: Arc<Endpoints>,
+    /// `None`: `per_key` is the whole rate.
+    ep: Option<Arc<Endpoints>>,
     next: tokio::sync::Mutex<Instant>,
 }
 
 impl Pace {
     fn new(per_key: f64, ep: Arc<Endpoints>) -> Self {
-        Self { per_key, ep, next: tokio::sync::Mutex::new(Instant::now()) }
+        Self { per_key, ep: Some(ep), next: tokio::sync::Mutex::new(Instant::now()) }
+    }
+
+    fn fixed(per_sec: f64) -> Self {
+        Self { per_key: per_sec, ep: None, next: tokio::sync::Mutex::new(Instant::now()) }
     }
 
     async fn wait(&self) {
         if self.per_key <= 0.0 {
             return;
         }
-        let every = Duration::from_secs_f64(1.0 / self.ep.rate(self.per_key));
+        let rate = self.ep.as_ref().map_or(self.per_key, |ep| ep.rate(self.per_key));
+        let every = Duration::from_secs_f64(1.0 / rate);
         let at = {
             let mut n = self.next.lock().await;
             let at = (*n).max(Instant::now());
@@ -799,6 +837,7 @@ impl Chain {
         Ok(Self {
             payers: derive_ephemeral_wallets(&payer, wallets),
             pace: Pace::new(if net.execute_local { 0.0 } else { send_rate.unwrap_or(10.0) }, read.ep.clone()),
+            tpu: None,
             read,
             pid,
             payer,
@@ -815,6 +854,17 @@ impl Chain {
     }
 
     /// Recent blockhash, at most two seconds old.
+    /// Routes tile sends straight to the leaders over QUIC. The leader schedule and cluster nodes
+    /// come from an endpoint that live keepers do not share.
+    async fn enable_tpu(&mut self, rate: f64, sockets: usize) -> Result<()> {
+        ensure!(!self.local && rate > 0.0, "--quic-tpu-rate is for Mainnet, and must be above 0");
+        let url = self.read.ep.spare_url().context("no RPC endpoint to read leaders from")?;
+        let q = unbound_blaster::QuicTpuSender::start(url, sockets).await.map_err(|e| anyhow!("QUIC leader sender: {}", e.to_string().split(" for url").next().unwrap_or("failed")))?;
+        eprintln!("tiles go to the leaders over QUIC at {rate} per second; reads and barriers use the RPC endpoints");
+        self.tpu = Some((q, Pace::fixed(rate)));
+        Ok(())
+    }
+
     async fn blockhash(&self) -> Result<Hash> {
         Ok(self.blockhash_valid().await?.0)
     }
@@ -906,7 +956,7 @@ impl Chain {
             let sent = self.read.ep.send(&wire).await;
             match &sent {
                 Ok(sig) => tried.push(sig.to_string()),
-                Err(_) => drop(self.stats.send_errors.fetch_add(1, Ordering::Relaxed)),
+                Err(e) => self.stats.send_failed(e),
             }
             self.stats.step_txs.fetch_add(1, Ordering::Relaxed);
             let t = Instant::now();
@@ -1266,6 +1316,7 @@ fn step_name(m: Mat) -> String {
 async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat, window: usize, p: &mut Progress) -> Result<()> {
     let job = tokio::task::block_in_place(|| Job::new(g, h, mat))?;
     let want: u32 = job.want.iter().sum();
+    trace(|| format!("job ready, {want} tiles"));
     let data = (chain.slab_len(h) + HEADER_SIZE + LANE_SIZE + 64 * 5) as u32;
     let cu = client::tile_cu(mat, job.src.ty) * h.slots();
     let gate = Arc::new(Semaphore::new(256));
@@ -1296,14 +1347,27 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
     let class = format!("StreamTile {} type {}", step_name(mat), job.src.ty);
     let send = |wire: Arc<Vec<u8>>, first: bool| {
         let (ep, stats, gate, class) = (chain.read.ep.clone(), chain.stats.clone(), gate.clone(), class.clone());
+        let tpu = chain.tpu.as_ref().map(|t| t.0.clone());
         async move {
             let permit = gate.acquire_owned().await?;
-            chain.pace.wait().await;
+            match &chain.tpu {
+                Some((_, pace)) => pace.wait().await,
+                None => chain.pace.wait().await,
+            }
             tokio::spawn(async move {
-                match ep.send(&wire).await {
+                let sent = match tpu {
+                    Some(q) => match q.send_wire(&wire).await {
+                        Ok(()) => wincode::deserialize::<VersionedTransaction>(&wire)
+                            .map(|t| t.signatures[0].to_string())
+                            .map_err(|e| anyhow!("{e}")),
+                        Err(e) => Err(anyhow!("QUIC send: {e}")),
+                    },
+                    None => ep.send(&wire).await,
+                };
+                match sent {
                     Ok(sig) if first => stats.sample(&class, sig),
                     Ok(_) => {}
-                    Err(_) => drop(stats.send_errors.fetch_add(1, Ordering::Relaxed)),
+                    Err(e) => stats.send_failed(&e),
                 }
                 drop(permit);
             });
@@ -1323,11 +1387,13 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
                     .map(|(i, &at)| compile(turn + i, at, bh))
                     .collect::<Result<_>>()
             })?;
+            trace(|| format!("{n} tiles signed, sending"));
             for (at, wire) in batch.into_iter().zip(wires) {
                 let wire = Arc::new(wire);
                 sent.insert(at, (wire.clone(), valid));
                 send(wire, true).await?;
             }
+            trace(|| format!("{} sent, {} errors", sent.len(), chain.stats.send_errors.load(Ordering::Relaxed)));
         }
         tokio::time::sleep(chain.poll).await;
         snap = chain.snapshot(s).await?;
@@ -1346,6 +1412,7 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
             return Ok(());
         }
         if last_line.elapsed() > Duration::from_secs(5) {
+            trace(|| format!("{done}/{want} on chain, {} awaiting, {} errors", sent.len(), chain.stats.send_errors.load(Ordering::Relaxed)));
             p.line(h, done, want);
             last_line = Instant::now();
         }
@@ -1447,8 +1514,10 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
             sol(spent),
             sol(cap)
         );
+        trace(|| format!("holdings read, spent {}", sol(spent)));
         let snap = chain.snapshot(s).await?;
         let h = snap.head;
+        trace(|| format!("snapshot: stage {} pc {} bpos {} mode {} chunk {} op {:?}", h.stage, h.pc, h.bpos, h.mode, h.chunk, h.op()));
         ensure!(h.gguf_sha256 == ix.gguf_sha256, "session uses another model");
         while shown < h.n_out {
             let id = h.tokens[(h.prompt_len + shown) as usize];
@@ -1469,15 +1538,26 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
                 let used = chain.stats.tile_txs.load(Ordering::Relaxed) * SIG_FEE / a.wallets as u64;
                 if used > topped_up + per_payer / 3 {
                     topped_up = used;
+                    trace(|| "topping up fee payers".into());
                     chain.fund(per_payer).await?;
                 }
+                trace(|| format!("stream {m:?}"));
                 p.cu = (client::tile_cu(m, src.ty) * h.slots()) as u64;
                 stream_phase(chain, g, s, &h, m, a.window, &mut p).await?;
                 phases += 1;
                 continue;
             }
         }
+        trace(|| "barrier".into());
         chain.barrier(s, ix, &h).await?;
+    }
+}
+
+/// `VMINFER_TRACE=1` prints where the crank is, with the time since it started.
+fn trace(what: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    if let Some(t0) = ON.get_or_init(|| std::env::var_os("VMINFER_TRACE").map(|_| Instant::now())) {
+        eprintln!("trace {:>8.2}s {}", t0.elapsed().as_secs_f64(), what());
     }
 }
 
@@ -1564,7 +1644,10 @@ fn print_output(g: &Gguf, h: &Header) {
 
 async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], max_new: u32, nonce: Option<u64>) -> Result<()> {
     load_manifest_key(&a.index_dir)?;
-    let chain = Chain::connect(&net, a.wallets, a.send_rate).await?;
+    let mut chain = Chain::connect(&net, a.wallets, a.send_rate).await?;
+    if let Some(rate) = a.quic_tpu_rate {
+        chain.enable_tpu(rate, a.quic_sockets).await?;
+    }
     let nonce = match nonce {
         Some(n) => n,
         None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64,
