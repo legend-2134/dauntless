@@ -624,3 +624,23 @@ dauntless vminfer run --execute-mainnet --rpc <RPC> --program-id <ID> --payer <P
 - In the local proof the index account is preloaded. Its bytes come from running the real `FreezeTensorIndex` in LiteSVM without signature checks,
   because the authority's key stays out of drills. The validator ran 50 ms slots (`--ticks-per-slot 8`).
 - Implementation was not delegated to flash-code: the local model stopped after 6 tokens on the first attempt.
+
+### Phase 1 prep (2026-12-17, branch `vminfer-mainnet`, nothing sent to Mainnet)
+- Receipt: 232 bytes, kept by default (`--no-receipt` to skip). It now records `start_slot` and the TensorIndex
+  account beside manifest, GGUF hash, logits hash, tile count, completed slot and tokens. No instruction can close or
+  write it after CloseSession, so it stays as long as the program is not upgraded to remove it (upgrade authority
+  kept for Phase 2). Rent 0.000927 SOL.
+- Fees: `PRIORITY_FEE_LAMPORTS = 0`, enforced in `compile`. Fee cap: the run stops (resumable) once the lamports
+  actually gone from payer + fee payers + scratch exceed `--max-fee-sol` (default planned fees + 10%).
+- Transcript: `<index-dir>/../runs/<session>.jsonl` (one line per barrier) and `.json` summary with Solscan links:
+  session start, 40 router checkpoints (one per MoE layer), final token, close.
+- Sending: `--rpc-env-file` reads `MAINNET_RPCS` so keys stay out of `ps`; sends paced to 10/s per endpoint
+  (measured on the 9 configured keys: 10-14 sendTransaction/s sustained each, 429 above).
+- Local proof (`scripts/local_ark0001_vminfer_proof.sh`, full model, 1 token): PASS. 760 -> 2614 " following",
+  host check identical, receipt 232 B kept, transcript has start, 40 router checkpoints, final token, close.
+- Program .so (worktree path, not the canonical build): 144,584 bytes, sha256
+  `e1deff1f8e3f225153e1f36ee5fd417acc6533c4bc8ad0e614231f2ff9517062`. Other programs byte-identical.
+- Mainnet dry run (prompt "Truth"): 663,217 tx, 3.316 SOL fees, 3.654 SOL refundable rent, 4.418 SOL payer float.
+- 12-word preview (CPU, `CUDA_VISIBLE_DEVICES=""`): 11/12 match llama.cpp; Crypto differs (ours "zo" 11.54 vs
+  " is" 11.46; llama " is" 11.50 vs "zo" 11.21). Solana, Sovereign and Unstoppable are not one token; replaced by
+  Genesis, Proof, Infinity.

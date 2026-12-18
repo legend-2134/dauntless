@@ -407,6 +407,8 @@ fn start(
     let h: &mut Header = cast_mut(bytes_mut(hdr)).ok_or(ProgramError::InvalidAccountData)?;
     h.start(&cfg, &prompt[..n_prompt], max_new).map_err(fault)?;
     h.index = *index.address().as_array();
+    h.receipt.index = h.index;
+    h.receipt.start_slot = Clock::get()?.slot;
     h.manifest = ix.manifest;
     h.gguf_sha256 = ix.gguf_sha256;
     h.phase_root = root;

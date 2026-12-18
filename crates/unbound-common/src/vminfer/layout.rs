@@ -43,24 +43,30 @@ pub struct TensorIndex {
 }
 pub const INDEX_SIZE: usize = 128;
 
-/// Final result of a session (192 bytes), also kept in the header until it closes.
+/// Final result of a session (232 bytes), also kept in the header until it closes. Once
+/// `CloseSession` copies it out, no instruction writes or closes it again.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub disc: u64,
+    /// Slot of `InitSession`.
+    pub start_slot: u64,
     pub completed_slot: u64,
+    /// Weight tiles verified against the frozen index.
     pub total_tiles: u64,
     pub prompt_len: u8,
     pub n_out: u8,
     pub bump: u8,
     pub reserved: [u8; 5],
     pub manifest: [u8; 32],
+    /// The frozen `TensorIndex` account the run was checked against.
+    pub index: [u8; 32],
     pub gguf_sha256: [u8; 32],
     pub logits_sha256: [u8; 32],
     /// Prompt followed by output, 20 bits are enough but u32 keeps it simple.
     pub tokens: [u32; MAX_TOKENS],
 }
-pub const RECEIPT_SIZE: usize = 192;
+pub const RECEIPT_SIZE: usize = 232;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

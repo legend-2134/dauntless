@@ -105,7 +105,7 @@ pub enum VminferCmd {
         session: Address,
         #[arg(long, default_value_t = 128)]
         wallets: usize,
-        /// Keep a permanent 192-byte receipt account (finished sessions only).
+        /// Keep a permanent 232-byte receipt account (finished sessions only).
         #[arg(long)]
         keep_receipt: bool,
     },
@@ -123,6 +123,10 @@ pub struct Net {
     /// RPC endpoint, or several separated by commas.
     #[arg(long, default_value = "https://api.mainnet-beta.solana.com")]
     rpc: String,
+    /// Env file with `MAINNET_RPCS=<url>,<url>,...` (or `MAINNET_RPC=<url>`). Used instead of --rpc,
+    /// so API keys stay out of the process list. All endpoints share the sending.
+    #[arg(long)]
+    rpc_env_file: Option<PathBuf>,
     #[arg(long)]
     program_id: Option<Address>,
     /// Keypair file that pays, owns the session and gets every refund.
@@ -157,9 +161,18 @@ pub struct CrankArgs {
     /// Run the host engine too and require the same tokens and logits hash.
     #[arg(long)]
     check: bool,
-    /// Leave a permanent receipt account behind.
+    /// Sends per second over all RPC endpoints. Default on Mainnet: 10 per endpoint.
     #[arg(long)]
-    keep_receipt: bool,
+    send_rate: Option<f64>,
+    /// Close without leaving the permanent receipt account (it is kept by default).
+    #[arg(long)]
+    no_receipt: bool,
+    /// Stop (resumable) once fees actually paid exceed this. Default: the planned fees plus 10%.
+    #[arg(long)]
+    max_fee_sol: Option<f64>,
+    /// JSON transcript of the session's key transactions. Default: `<index-dir>/../runs/<session>.json`.
+    #[arg(long)]
+    transcript: Option<PathBuf>,
     /// Stop after this many phases, leaving the session open for `resume`.
     #[arg(long)]
     stop_after_phases: Option<u64>,
@@ -195,7 +208,7 @@ pub async fn run(cmd: VminferCmd) -> Result<()> {
             let g = Gguf::open(&crank.gguf)?;
             let ix = Index::load(&g, &crank.index_dir.join(INDEX_FILE))?;
             load_manifest_key(&crank.index_dir)?;
-            let chain = Chain::connect(&net, crank.wallets).await?;
+            let chain = Chain::connect(&net, crank.wallets, crank.send_rate).await?;
             let s = chain.open_session(session).await?;
             if !net.sends() {
                 println!("dry run: would continue from {}", s.describe(&chain.head(&s).await?));
@@ -204,7 +217,7 @@ pub async fn run(cmd: VminferCmd) -> Result<()> {
             finish_session(&chain, &crank, &g, &ix, s).await
         }
         VminferCmd::CloseSession { net, session, wallets, keep_receipt } => {
-            let chain = Chain::connect(&net, wallets).await?;
+            let chain = Chain::connect(&net, wallets, None).await?;
             let s = chain.open_session(session).await?;
             if !net.sends() {
                 let locked = chain.locked(&s).await?;
@@ -276,6 +289,8 @@ fn verify_index(gguf: &Path, dir: &Path) -> Result<()> {
 const SYSTEM: Address = Address::new_from_array([0; 32]);
 const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const SIG_FEE: u64 = 5_000;
+/// Every transaction of a run pays the base fee only. `compile` refuses anything else.
+const PRIORITY_FEE_LAMPORTS: u64 = 0;
 /// The header up to its lane roots: everything that changes while a session runs.
 const SNAP: usize = std::mem::offset_of!(Header, receipt);
 
@@ -284,6 +299,18 @@ fn sol(l: u64) -> String {
 }
 
 impl Net {
+    fn rpc_urls(&self) -> Result<String> {
+        let Some(p) = &self.rpc_env_file else { return Ok(self.rpc.clone()) };
+        let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let get = |k: &str| {
+            text.lines()
+                .filter_map(|l| l.trim().trim_start_matches("export ").trim().strip_prefix(k))
+                .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                .find(|v| v.starts_with("http"))
+        };
+        get("MAINNET_RPCS=").or_else(|| get("MAINNET_RPC=")).with_context(|| format!("no MAINNET_RPCS= or MAINNET_RPC= line in {}", p.display()))
+    }
+
     fn sends(&self) -> bool {
         self.execute_mainnet || self.execute_local
     }
@@ -446,6 +473,36 @@ struct Chain {
     stats: Arc<Stats>,
     poll: Duration,
     stall: Duration,
+    mainnet: bool,
+    pace: Pace,
+    log: std::sync::Mutex<Option<(PathBuf, std::fs::File)>>,
+}
+
+/// Spreads sends evenly over time. RPC providers refuse sends above a per-key rate (measured on
+/// the configured Helius keys: about 10-14 per second each), and a refused send only costs time.
+struct Pace {
+    every: Duration,
+    next: tokio::sync::Mutex<Instant>,
+}
+
+impl Pace {
+    fn new(per_sec: f64) -> Self {
+        let every = if per_sec > 0.0 { Duration::from_secs_f64(1.0 / per_sec) } else { Duration::ZERO };
+        Self { every, next: tokio::sync::Mutex::new(Instant::now()) }
+    }
+
+    async fn wait(&self) {
+        if self.every.is_zero() {
+            return;
+        }
+        let at = {
+            let mut n = self.next.lock().await;
+            let at = (*n).max(Instant::now());
+            *n = at + self.every;
+            at
+        };
+        tokio::time::sleep_until(at.into()).await;
+    }
 }
 
 struct Snapshot {
@@ -455,8 +512,9 @@ struct Snapshot {
 }
 
 impl Chain {
-    async fn connect(net: &Net, wallets: usize) -> Result<Self> {
-        let read = Reader::new(&net.rpc)?;
+    async fn connect(net: &Net, wallets: usize, send_rate: Option<f64>) -> Result<Self> {
+        let rpc = net.rpc_urls()?;
+        let read = Reader::new(&rpc)?;
         let genesis = read.call("getGenesisHash", json!([])).await?;
         if net.execute_local {
             let host = |u: &String| {
@@ -485,7 +543,8 @@ impl Chain {
         program_bytes += read.accounts(&[pid], None).await?.remove(0).map_or(0, |a| a.data.len()) as u32;
         Ok(Self {
             payers: derive_ephemeral_wallets(&payer, wallets),
-            tx: Arc::new(RpcTransport::new(net.rpc.clone(), None)),
+            tx: Arc::new(RpcTransport::new(rpc.clone(), None)),
+            pace: Pace::new(if net.execute_local { 0.0 } else { send_rate.unwrap_or(10.0 * read.urls.len() as f64) }),
             read,
             pid,
             payer,
@@ -495,6 +554,8 @@ impl Chain {
             stats: Default::default(),
             poll: Duration::from_millis(if net.execute_local { 40 } else { 200 }),
             stall: Duration::from_millis(if net.execute_local { 1_500 } else { 5_000 }),
+            mainnet: genesis == MAINNET_GENESIS,
+            log: Default::default(),
         })
     }
 
@@ -524,6 +585,7 @@ impl Chain {
             .with_compute_unit_limit(client::with_margin(cu))
             .with_loaded_accounts_data_size_limit(data + self.program_bytes);
         let msg = Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, cfg)?;
+        ensure!(msg.config.priority_fee.unwrap_or(0) == PRIORITY_FEE_LAMPORTS, "priority fee must stay {PRIORITY_FEE_LAMPORTS}");
         let tx = VersionedTransaction::try_new(VersionedMessage::V1(msg), signers)?;
         let wire = wincode::serialize(&tx)?;
         ensure!(wire[0] == 0x81 && wire.len() <= 4096, "transaction is {} bytes", wire.len());
@@ -561,26 +623,31 @@ impl Chain {
     }
 
     /// Sends from the main payer, again with a fresh blockhash until `done` says it landed.
-    async fn land<F, Fut>(&self, what: &str, signers: &[&Keypair], ixs: &[Instruction], cu: u32, data: u32, done: F) -> Result<()>
+    /// Returns the signature that landed, when one of ours did (`None`: the state moved anyway).
+    async fn land<F, Fut>(&self, what: &str, signers: &[&Keypair], ixs: &[Instruction], cu: u32, data: u32, done: F) -> Result<Option<String>>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<bool>>,
     {
+        let mut tried = Vec::new();
         for _ in 0..20 {
             let wire = self.compile(signers, ixs, cu, data, self.blockhash().await?)?;
+            self.pace.wait().await;
             let sent = self.tx.send_txv1_wire(&wire).await;
-            if sent.is_err() {
-                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+            match &sent {
+                Ok(sig) => tried.push(sig.to_string()),
+                Err(_) => drop(self.stats.send_errors.fetch_add(1, Ordering::Relaxed)),
             }
             self.stats.step_txs.fetch_add(1, Ordering::Relaxed);
             let t = Instant::now();
             while t.elapsed() < self.stall {
                 tokio::time::sleep(self.poll).await;
                 if done().await? {
-                    if let Ok(sig) = sent {
+                    let landed = self.landed(&tried).await;
+                    if let Some(sig) = &landed {
                         self.stats.sample(&format!("{what}, {} instructions", ixs.len()), sig);
                     }
-                    return Ok(());
+                    return Ok(landed);
                 }
             }
             if let Ok(sig) = sent {
@@ -589,7 +656,7 @@ impl Chain {
                 if !err.is_null() {
                     // the state may have moved between the last poll and this answer
                     if done().await? {
-                        return Ok(());
+                        return Ok(self.landed(&tried).await);
                     }
                     bail!("{what} was rejected on chain: {err}");
                 }
@@ -597,6 +664,63 @@ impl Chain {
             *self.blockhash.lock().await = None;
         }
         bail!("{what} did not land after 20 attempts")
+    }
+
+    /// The one of `sigs` that executed without error, if the node already knows it.
+    async fn landed(&self, sigs: &[String]) -> Option<String> {
+        for _ in 0..10 {
+            let v = self.read.call("getSignatureStatuses", json!([sigs, {"searchTransactionHistory": false}])).await.ok()?;
+            let found = sigs.iter().zip(v["value"].as_array()?).find(|(_, st)| !st.is_null() && st["err"].is_null());
+            if let Some((sig, _)) = found {
+                return Some(sig.clone());
+            }
+            tokio::time::sleep(self.poll).await;
+        }
+        None
+    }
+
+    /// Starts (or, after `resume`, continues) the transcript of a session.
+    fn open_log(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("jsonl"))?;
+        *self.log.lock().unwrap() = Some((path.to_path_buf(), f));
+        Ok(())
+    }
+
+    fn link(&self, kind: &str, key: &str) -> Value {
+        if self.mainnet {
+            json!(format!("https://solscan.io/{kind}/{key}"))
+        } else {
+            Value::Null
+        }
+    }
+
+    /// One line per key transaction; the summary is rebuilt from these lines at the end.
+    fn record(&self, kind: &str, label: &str, sig: Option<&str>, extra: Value) {
+        use std::io::Write;
+        let mut e = json!({
+            "kind": kind, "label": label, "signature": sig,
+            "solscan": sig.map(|s| self.link("tx", s)), "unix_time": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        });
+        if let (Value::Object(m), Value::Object(x)) = (&mut e, extra) {
+            m.extend(x);
+        }
+        if let Some((_, f)) = self.log.lock().unwrap().as_mut() {
+            let _ = writeln!(f, "{e}").and_then(|_| f.flush());
+        }
+    }
+
+    /// Lamports held by the payer, every fee payer and the session's scratch accounts: what is
+    /// left of the run's money. Moving lamports between them does not change it; fees do.
+    async fn holdings(&self, s: &Session) -> Result<u64> {
+        let keys: Vec<Address> = std::iter::once(self.payer.pubkey())
+            .chain(self.payers.iter().map(|k| k.pubkey()))
+            .chain(s.scratch())
+            .collect();
+        Ok(self.read.accounts(&keys, Some(0)).await?.iter().flatten().map(|a| a.lamports).sum())
     }
 
     async fn head(&self, s: &Session) -> Result<Header> {
@@ -634,7 +758,7 @@ impl Chain {
         Ok(Session { header, slab: Address::new_from_array(h.slab), lanes })
     }
 
-    async fn new_session(&self, ix: &Index, prompt: &[u32], max_new: u32, nonce: u64) -> Result<Session> {
+    async fn new_session(&self, ix: &Index, prompt: &[u32], max_new: u32, nonce: u64) -> Result<(Session, Option<String>)> {
         let me = self.payer.pubkey();
         let (header, header_bump) =
             Address::find_program_address(&[HEADER_SEED, me.as_ref(), &nonce.to_le_bytes()], &self.pid);
@@ -676,11 +800,11 @@ impl Chain {
         ];
         let s = Session { header, slab: slab.pubkey(), lanes: lanes.iter().map(|l| l.0).collect() };
         let key = [header];
-        self.land("InitSession", &[&self.payer, &slab], &ixs, client::INIT_CU, self.data_limit(space), || async {
+        let sig = self.land("InitSession", &[&self.payer, &slab], &ixs, client::INIT_CU, self.data_limit(space), || async {
             Ok(self.read.accounts(&key, Some(8)).await?[0].is_some())
         })
         .await?;
-        Ok(s)
+        Ok((s, sig))
     }
 
     fn data_limit(&self, slab: usize) -> u32 {
@@ -743,7 +867,7 @@ impl Chain {
         bail!("fee payers still hold lamports; run close-session or resume again to sweep")
     }
 
-    async fn close(&self, s: &Session, keep: bool) -> Result<()> {
+    async fn close(&self, s: &Session, keep: bool) -> Result<Option<String>> {
         let h = self.head(s).await?;
         let slab = self.read.accounts(&[s.slab], None).await?.remove(0).map_or(0, |a| a.data.len());
         let me = self.payer.pubkey();
@@ -765,7 +889,7 @@ impl Chain {
         let data = client::close_session(keep.then_some(receipt.1));
         let ixs = [Instruction { program_id: self.pid, accounts, data }];
         let keys = s.scratch();
-        self.land("CloseSession", &[&self.payer], &ixs, client::CLOSE_CU, self.data_limit(slab), || async {
+        let sig = self.land("CloseSession", &[&self.payer], &ixs, client::CLOSE_CU, self.data_limit(slab), || async {
             Ok(self.read.accounts(&keys, Some(0)).await?.iter().all(|a| a.is_none()))
         })
         .await?;
@@ -773,7 +897,7 @@ impl Chain {
         if keep {
             println!("receipt account  {}", receipt.0);
         }
-        Ok(())
+        Ok(sig)
     }
 }
 
@@ -907,6 +1031,7 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
             for wire in wires {
                 let class = class.clone();
                 let permit = gate.clone().acquire_owned().await?;
+                chain.pace.wait().await;
                 let (tx, stats) = (chain.tx.clone(), chain.stats.clone());
                 tokio::spawn(async move {
                     match tx.send_txv1_wire(&wire).await {
@@ -955,6 +1080,11 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
     }
 }
 
+/// Before the experts of the current layer are chosen: router matrix, or the on-chain top-8.
+fn routing(h: &Header) -> bool {
+    matches!(h.op(), Op::Mat(Mat::Router) | Op::Vec(VecOp::Route))
+}
+
 impl Chain {
     fn slab_len(&self, h: &Header) -> usize {
         Regions::new(&h.cfg, h.positions()).bytes()
@@ -966,12 +1096,28 @@ impl Chain {
         ensure!(!steps.is_empty(), "no step fits a transaction at {:?}", h.op());
         let ixs: Vec<_> = steps.iter().map(|&st| s.step_ix(&self.pid, ix, st)).collect();
         let from = (h.cursor(), h.epoch);
-        self.land("barrier", &[&self.payer], &ixs, cu, self.data_limit(self.slab_len(h)), || async {
+        let sig = self.land("barrier", &[&self.payer], &ixs, cu, self.data_limit(self.slab_len(h)), || async {
             let a = self.read.accounts(&[s.header], Some(SNAP)).await?.remove(0);
             let n: Header = view(&a.context("session is gone")?.data)?;
             Ok((n.cursor(), n.epoch) != from)
         })
-        .await
+        .await?;
+        let place = match h.stage {
+            0 => "embedding".to_string(),
+            st if st > h.cfg.n_layer => "lm head".into(),
+            st => format!("layer {st}"),
+        };
+        let after = self.head(s).await?;
+        let (kind, label) = if after.mode == MODE_DONE {
+            let id = after.tokens[(after.prompt_len + after.n_out - 1) as usize];
+            ("token", format!("token {} chosen on chain (argmax of {} logits)", id, h.cfg.n_vocab))
+        } else if routing(h) && !(routing(&after) && after.stage == h.stage && after.tok == h.tok) {
+            ("router", format!("{place}: experts {:?} chosen on chain", &after.selected[..h.cfg.n_used as usize]))
+        } else {
+            ("barrier", format!("{place}: {:?}, {} steps", h.op(), ixs.len()))
+        };
+        self.record(kind, &label, sig.as_deref(), json!({ "position": h.tok, "stage": h.stage, "tiles_verified": after.total_tiles }));
+        Ok(())
     }
 }
 
@@ -980,8 +1126,21 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
     let mut p = Progress { start: Instant::now(), tiles: 0, cu: 0 };
     let (mut phases, mut shown) = (0u64, 0);
     let mut topped_up = 0;
-    let per_payer = fund_per_payer(g, ix, &chain.head(s).await?, a.wallets)?;
+    let first = chain.head(s).await?;
+    let per_payer = fund_per_payer(g, ix, &first, a.wallets)?;
+    let cap = match a.max_fee_sol {
+        Some(x) => (x * 1e9) as u64,
+        None => planned_fees(g, ix, &first)? * 11 / 10,
+    };
+    let held = chain.holdings(s).await?;
     loop {
+        let spent = held.saturating_sub(chain.holdings(s).await?);
+        ensure!(
+            spent <= cap,
+            "fee cap reached: {} SOL paid, cap {} SOL. Nothing is lost; continue with `resume` and a higher --max-fee-sol",
+            sol(spent),
+            sol(cap)
+        );
         let snap = chain.snapshot(s).await?;
         let h = snap.head;
         ensure!(h.gguf_sha256 == ix.gguf_sha256, "session uses another model");
@@ -1016,6 +1175,14 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
     }
 }
 
+/// Base fees of the work a session still has: one signature per tile, about 1,400 barrier
+/// transactions per position, plus a fixed allowance for funding and sweeping the payers.
+fn planned_fees(g: &Gguf, ix: &Index, h: &Header) -> Result<u64> {
+    let per_position: u64 = token_budget(g, &ix.cfg)?.iter().map(|r| r.2).sum();
+    let left = (h.positions() - h.tok) as u64;
+    Ok((per_position + 1_400) * left * SIG_FEE + 2_000_000)
+}
+
 /// Lamports one fee payer needs for its share of the tiles, with room for retries.
 fn fund_per_payer(g: &Gguf, ix: &Index, h: &Header, wallets: usize) -> Result<u64> {
     let per_position: u64 = token_budget(g, &ix.cfg)?.iter().map(|r| r.2).sum();
@@ -1029,6 +1196,8 @@ fn print_receipt(g: &Gguf, h: &Header) {
     let r = &h.receipt;
     println!("manifest         {}", Address::new_from_array(r.manifest));
     println!("gguf sha256      {}", hex::encode(r.gguf_sha256));
+    println!("tensor index     {}", Address::new_from_array(r.index));
+    println!("start slot       {}", r.start_slot);
     println!("completed slot   {}", r.completed_slot);
 }
 
@@ -1036,6 +1205,7 @@ fn print_output(g: &Gguf, h: &Header) {
     let r = &h.receipt;
     let n = (r.prompt_len as usize, (r.prompt_len + r.n_out) as usize);
     let text: String = r.tokens[n.0..n.1].iter().map(|&t| g.token_text(t)).collect();
+    println!("input tokens     {:?}", &r.tokens[..n.0]);
     println!("output tokens    {:?}", &r.tokens[n.0..n.1]);
     println!("output text      {text:?}");
     println!("logits sha256    {}", hex::encode(r.logits_sha256));
@@ -1044,7 +1214,7 @@ fn print_output(g: &Gguf, h: &Header) {
 
 async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], max_new: u32, nonce: Option<u64>) -> Result<()> {
     load_manifest_key(&a.index_dir)?;
-    let chain = Chain::connect(&net, a.wallets).await?;
+    let chain = Chain::connect(&net, a.wallets, a.send_rate).await?;
     let nonce = match nonce {
         Some(n) => n,
         None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64,
@@ -1057,9 +1227,11 @@ async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], 
     let rent = chain.read.rent(slab).await? + chain.read.rent(HEADER_SIZE).await? + LANES as u64 * chain.read.rent(LANE_SIZE).await?;
     let need = rent + fund_per_payer(g, &ix, &plan, a.wallets)? * a.wallets as u64 + plan.positions() as u64 * 2_000 * SIG_FEE;
     ensure!(before >= need, "wallet holds {} SOL but the session can need {}", sol(before), sol(need));
-    let s = chain.new_session(&ix, tokens, max_new, nonce).await?;
+    let (s, init) = chain.new_session(&ix, tokens, max_new, nonce).await?;
     println!("session          {}", s.header);
     println!("prompt tokens    {tokens:?}");
+    chain.open_log(&transcript_path(a, &s))?;
+    chain.record("start", "InitSession: session opened", init.as_deref(), json!({ "prompt_tokens": tokens, "session": s.header.to_string() }));
     finish_session(&chain, a, g, &ix, s).await?;
     if a.stop_after_phases.is_none() {
         tokio::time::sleep(chain.stall).await;
@@ -1069,7 +1241,51 @@ async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], 
     Ok(())
 }
 
+fn transcript_path(a: &CrankArgs, s: &Session) -> PathBuf {
+    a.transcript.clone().unwrap_or_else(|| {
+        a.index_dir.parent().unwrap_or(Path::new(".")).join("runs").join(format!("{}.json", s.header))
+    })
+}
+
+/// Writes `<transcript>.json` from the `.jsonl` lines of every attempt of the session.
+fn write_summary(chain: &Chain, s: &Session, h: &Header, extra: Value) -> Result<PathBuf> {
+    let path = chain.log.lock().unwrap().as_ref().map(|(p, _)| p.clone()).context("no transcript open")?;
+    let lines: Vec<Value> = std::fs::read_to_string(path.with_extension("jsonl"))?
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let pick = |k: &str| lines.iter().filter(|e| e["kind"] == k).cloned().collect::<Vec<_>>();
+    let receipt = Address::find_program_address(&[RECEIPT_SEED, s.header.as_ref()], &chain.pid).0;
+    let r = &h.receipt;
+    let n = (r.prompt_len as usize, (r.prompt_len + r.n_out) as usize);
+    let mut v = json!({
+        "cluster": if chain.mainnet { "mainnet-beta" } else { "local" },
+        "program": chain.pid.to_string(),
+        "session": s.header.to_string(),
+        "receipt": { "address": receipt.to_string(), "solscan": chain.link("account", &receipt.to_string()),
+            "manifest": Address::new_from_array(r.manifest).to_string(), "tensor_index": Address::new_from_array(r.index).to_string(),
+            "input_tokens": &r.tokens[..n.0], "output_tokens": &r.tokens[n.0..n.1], "tiles_verified": r.total_tiles,
+            "start_slot": r.start_slot, "completed_slot": r.completed_slot, "logits_sha256": hex::encode(r.logits_sha256) },
+        "session_start": pick("start").into_iter().next(),
+        "router_checkpoints": pick("router"),
+        "final_token": pick("token").into_iter().next(),
+        "close": pick("close").into_iter().next(),
+        "barrier_transactions": lines.iter().filter(|e| ["barrier", "router", "token"].contains(&e["kind"].as_str().unwrap_or(""))).count(),
+        "tile_transaction_samples": chain.stats.samples.lock().unwrap().iter().filter(|(k, _)| k.starts_with("StreamTile"))
+            .map(|(k, sig)| json!({ "class": k, "signature": sig, "solscan": chain.link("tx", sig) })).collect::<Vec<_>>(),
+    });
+    if let (Value::Object(m), Value::Object(x)) = (&mut v, extra) {
+        m.extend(x);
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    Ok(path)
+}
+
 async fn finish_session(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: Session) -> Result<()> {
+    if chain.log.lock().unwrap().is_none() {
+        chain.open_log(&transcript_path(a, &s))?;
+    }
+    let held = chain.holdings(&s).await?;
     let h = chain.head(&s).await?;
     chain.fund(fund_per_payer(g, ix, &h, a.wallets)?).await?;
     let t = Instant::now();
@@ -1096,9 +1312,13 @@ async fn finish_session(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: S
     }
     chain.print_samples().await?;
     print_receipt(g, &h);
+    let paid = held.saturating_sub(chain.holdings(&s).await?);
     let same = if a.check { Some(check_against_host(g, &h)) } else { None };
-    chain.close(&s, a.keep_receipt).await?;
+    let close_sig = chain.close(&s, !a.no_receipt).await?;
+    chain.record("close", "CloseSession: rent refunded", close_sig.as_deref(), json!({}));
     chain.sweep().await?;
+    let path = write_summary(chain, &s, &h, json!({ "fees_paid_lamports_this_attempt": paid, "priority_fee_lamports": PRIORITY_FEE_LAMPORTS }))?;
+    println!("transcript       {}", path.display());
     match same {
         Some(r) => r,
         None => Ok(()),
@@ -1126,7 +1346,7 @@ async fn freeze_index(net: Net, gguf: &Path, dir: &Path) -> Result<()> {
     let g = Gguf::open(gguf)?;
     let ix = Index::load(&g, &dir.join(INDEX_FILE))?;
     load_manifest_key(dir)?;
-    let chain = Chain::connect(&net, 1).await?;
+    let chain = Chain::connect(&net, 1, None).await?;
     let manifest = chain.manifest(&ix).await?;
     let (at, bump) = Address::find_program_address(&[INDEX_SEED, manifest.as_ref()], &chain.pid);
     println!("index account    {at}");
@@ -1265,7 +1485,7 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
     println!("net of rebate    {} SOL if your own validator led every slot (half of each base fee is burned)", sol(gross / 2));
 
     let slab = Regions::new(&v.cfg, v.positions()).bytes();
-    let read = Reader::new(&net.rpc)?;
+    let read = Reader::new(&net.rpc_urls()?)?;
     let mut rent = [0u64; 5];
     for (r, n) in rent.iter_mut().zip([slab, HEADER_SIZE, LANE_SIZE, INDEX_SIZE, RECEIPT_SIZE]) {
         *r = read.rent(n).await?;
@@ -1331,7 +1551,7 @@ mod tests {
     async fn execute_local_refuses_mainnet() {
         let url = mainnet_lookalike().await;
         let n = net(&["--execute-local", "--rpc", &url]).unwrap();
-        let e = Chain::connect(&n, 1).await.err().unwrap().to_string();
+        let e = Chain::connect(&n, 1, None).await.err().unwrap().to_string();
         assert!(e.contains("refuses to send to Mainnet"), "{e}");
     }
 

@@ -89,7 +89,7 @@ ARGS=(--rpc "${RPC}" --program-id "${PID_KEY}" --payer "${KEYS}/payer.json" --ex
 T0=$(date +%s)
 "${CLI}" vminfer run "${ARGS[@]}" --prompt-tokens "${TOKENS}" --max-new-tokens "${NEW}" --stop-after-phases "${STOP}" | tee "${KEYS}/first.txt"
 SESSION="$(awk '$1=="session"{print $2}' "${KEYS}/first.txt")"
-"${CLI}" vminfer resume "${ARGS[@]}" --session "${SESSION}" --check --keep-receipt | tee "${KEYS}/second.txt"
+"${CLI}" vminfer resume "${ARGS[@]}" --session "${SESSION}" --check | tee "${KEYS}/second.txt"
 echo "  wall time $(( $(date +%s) - T0 )) s"
 
 echo "  abandoned session: start, then close-session"
@@ -103,6 +103,19 @@ grep -q "^host check       identical" "${KEYS}/second.txt"
 grep -q "^rent returned" "${KEYS}/second.txt"
 grep -q "swept to 0 lamports" "${KEYS}/second.txt"
 LEFT="$(solana program show "${PID_KEY}" --url "${RPC}" >/dev/null 2>&1; curl -s "${RPC}" -H 'Content-Type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccounts\",\"params\":[\"${PID_KEY}\",{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":0},\"commitment\":\"confirmed\"}]}" | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(sorted(a["account"]["space"] for a in r))')"
-[[ "${LEFT}" == "[128, 192]" ]] || { echo "FATAL: program still owns accounts of sizes ${LEFT}" >&2; exit 1; }
-echo "  program owns only the frozen index (128 bytes) and the kept receipt (192 bytes)"
+[[ "${LEFT}" == "[128, 232]" ]] || { echo "FATAL: program still owns accounts of sizes ${LEFT}" >&2; exit 1; }
+echo "  program owns only the frozen index (128 bytes) and the kept receipt (232 bytes)"
+TRANSCRIPT="$(awk '$1=="transcript"{print $2}' "${KEYS}/second.txt")"
+python3 -I - "${TRANSCRIPT}" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+r = t["receipt"]
+assert len(t["router_checkpoints"]) == 40, len(t["router_checkpoints"])
+assert all(e["signature"] for e in t["router_checkpoints"] + [t["final_token"], t["close"]]), "missing signature"
+assert t["session_start"] and t["session_start"]["signature"], "the first attempt's InitSession is missing"
+assert r["manifest"] == "56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66" and r["tiles_verified"] == 661813, r
+assert 0 < r["start_slot"] <= r["completed_slot"] and t["priority_fee_lamports"] == 0, r
+print(f"  transcript: start, {len(t['router_checkpoints'])} router checkpoints, final token {r['output_tokens']}, close; "
+      f"{t['barrier_transactions']} barrier transactions logged; receipt slots {r['start_slot']}..{r['completed_slot']}")
+PY
 echo "PASS"

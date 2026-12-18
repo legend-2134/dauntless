@@ -395,6 +395,8 @@ fn shuffled_tiles_with_replays_match_the_host_bit_for_bit() {
     assert_eq!(rc.tokens, hr.tokens);
     assert_eq!((rc.n_out, rc.prompt_len, rc.disc), (3, 3, RECEIPT_DISC));
     assert_eq!((rc.gguf_sha256, rc.manifest), (m.ix.gguf_sha256, e.manifest.to_bytes()));
+    assert_eq!(rc.index, e.index.to_bytes());
+    assert!(rc.start_slot > 0 && rc.start_slot <= rc.completed_slot, "{} {}", rc.start_slot, rc.completed_slot);
 
     let receipt = Address::find_program_address(&[RECEIPT_SEED, e.header.as_ref()], &e.pid);
     let payer = e.payer.pubkey();
