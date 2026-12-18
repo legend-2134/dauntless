@@ -86,8 +86,12 @@ if [[ "${EXECUTE}" != 1 ]]; then
   exit 0
 fi
 echo "Deploying to Mainnet..."
+# our own buffer keypair, so the CLI never prints a recovery phrase for an ephemeral one; it
+# lives in the private temporary folder, and the deploy closes the buffer
+solana-keygen new --no-bip39-passphrase --silent --outfile "${TMP}/buffer.json" >/dev/null 2>&1
 solana -C "${CONFIG}" program deploy "${SO}" --program-id "${PROGRAM_KEY}" --max-len "${LEN}" \
-  --upgrade-authority "${DEPLOYER}" --fee-payer "${DEPLOYER}" --with-compute-unit-price 0
+  --buffer "${TMP}/buffer.json" --upgrade-authority "${DEPLOYER}" --fee-payer "${DEPLOYER}" --with-compute-unit-price 0 |
+  grep -viE "seed phrase|^[a-z]+( [a-z]+){11}$"
 solana -C "${CONFIG}" program dump "${PROGRAM}" "${TMP}/onchain.so" >/dev/null
 head -c "${LEN}" "${TMP}/onchain.so" | cmp - "${SO}" && echo "on-chain ELF matches ${SO}"
 echo "deployer after   $(sol "$(solana -C "${CONFIG}" balance "${PAYER}" --lamports | awk '{print $1}')") SOL"
