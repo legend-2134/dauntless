@@ -142,6 +142,11 @@ pub struct Net {
     /// Send transactions to a test validator on this machine.
     #[arg(long)]
     execute_local: bool,
+    /// Requests per second (reads and sends) on the endpoint that the env file also names as
+    /// `MAINNET_RPC`, the one live keepers use, so they are never starved. Other endpoints follow
+    /// the send rate.
+    #[arg(long, default_value_t = 6.0)]
+    shared_rpc_rate: f64,
 }
 
 #[derive(Args)]
@@ -313,6 +318,26 @@ impl Net {
         get("MAINNET_RPCS=").or_else(|| get("MAINNET_RPC=")).with_context(|| format!("no MAINNET_RPCS= or MAINNET_RPC= line in {}", p.display()))
     }
 
+    /// The pool, with the endpoint that live keepers share (the env file's `MAINNET_RPC`) held to
+    /// `--shared-rpc-rate` requests per second.
+    fn endpoints(&self) -> Result<Endpoints> {
+        let mut ep = Endpoints::new(&self.rpc_urls()?)?;
+        if let Some(p) = &self.rpc_env_file {
+            let text = std::fs::read_to_string(p)?;
+            let shared = text
+                .lines()
+                .filter_map(|l| l.trim().trim_start_matches("export ").trim().strip_prefix("MAINNET_RPC="))
+                .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                .find(|v| v.starts_with("http"));
+            if let Some(u) = shared {
+                if let Some(i) = ep.limit(&u, self.shared_rpc_rate) {
+                    eprintln!("RPC endpoint #{} is shared with live keepers: at most {} requests/s", i + 1, self.shared_rpc_rate);
+                }
+            }
+        }
+        Ok(ep)
+    }
+
     fn sends(&self) -> bool {
         self.execute_mainnet || self.execute_local
     }
@@ -330,6 +355,8 @@ struct AccountData {
 /// `resume` continues it. Endpoints carry API keys, so messages name them by position only.
 struct Endpoints {
     urls: Vec<String>,
+    /// Least time between two requests on an endpoint, if it has its own cap.
+    gaps: Vec<Option<Duration>>,
     health: std::sync::Mutex<Vec<Health>>,
     rr: AtomicUsize,
     http: reqwest::Client,
@@ -338,6 +365,8 @@ struct Endpoints {
 #[derive(Clone, Default)]
 struct Health {
     rest_until: Option<Instant>,
+    /// Earliest next request under the endpoint's own cap.
+    next_ok: Option<Instant>,
     strikes: u32,
     dropped: bool,
 }
@@ -376,10 +405,29 @@ impl Endpoints {
         ensure!(!urls.is_empty(), "no RPC endpoint");
         Ok(Self {
             health: std::sync::Mutex::new(vec![Health::default(); urls.len()]),
+            gaps: vec![None; urls.len()],
             urls,
             rr: AtomicUsize::new(0),
             http: reqwest::Client::builder().timeout(Duration::from_secs(20)).pool_max_idle_per_host(256).build()?,
         })
+    }
+
+    /// Caps endpoint `url` at `per_sec` requests per second; its index, if it is in the pool.
+    fn limit(&mut self, url: &str, per_sec: f64) -> Option<usize> {
+        let i = self.urls.iter().position(|u| u == url)?;
+        self.gaps[i] = Some(Duration::from_secs_f64(1.0 / per_sec.max(0.1)));
+        Some(i)
+    }
+
+    /// Sends per second the usable endpoints take: `per_key` each, less on a capped one.
+    fn rate(&self, per_key: f64) -> f64 {
+        let now = Instant::now();
+        let hs = self.health.lock().unwrap();
+        let r: f64 = (0..hs.len())
+            .filter(|&k| !hs[k].dropped && hs[k].rest_until.is_none_or(|t| t <= now))
+            .map(|k| self.gaps[k].map_or(per_key, |g| per_key.min(1.0 / g.as_secs_f64())))
+            .sum();
+        r.max(per_key.min(1.0))
     }
 
     /// Endpoints neither dropped nor resting.
@@ -391,20 +439,28 @@ impl Endpoints {
     /// The next endpoint in turn that may be used now; if all live ones rest, waits for the first.
     async fn ready(&self) -> Result<usize> {
         let (i, wait) = {
-            let hs = self.health.lock().unwrap();
+            let mut hs = self.health.lock().unwrap();
             let now = Instant::now();
             let n = hs.len();
             let start = self.rr.fetch_add(1, Ordering::Relaxed);
-            let live = (0..n).map(|k| (start + k) % n).filter(|&k| !hs[k].dropped);
-            match live.clone().find(|&k| hs[k].rest_until.is_none_or(|t| t <= now)) {
-                Some(k) => (k, None),
-                None => match live.min_by_key(|&k| hs[k].rest_until) {
-                    Some(k) => (k, hs[k].rest_until),
-                    None => bail!(
-                        "all {n} RPC endpoints are dropped (out of credits or key refused). The session is safe on chain: \
-                         add credits or keys, then run `resume`"
-                    ),
-                },
+            let free = |h: &Health| h.rest_until.max(h.next_ok);
+            let live: Vec<usize> = (0..n).map(|k| (start + k) % n).filter(|&k| !hs[k].dropped).collect();
+            let pick = match live.iter().copied().find(|&k| free(&hs[k]).is_none_or(|t| t <= now)) {
+                Some(k) => Some((k, None)),
+                None => live.iter().copied().min_by_key(|&k| free(&hs[k])).map(|k| (k, free(&hs[k]))),
+            };
+            if let Some((k, at)) = pick {
+                // a capped endpoint's next turn is booked now, so parallel callers spread out
+                if let Some(g) = self.gaps[k] {
+                    hs[k].next_ok = Some(at.unwrap_or(now).max(now) + g);
+                }
+            }
+            match pick {
+                Some(p) => p,
+                None => bail!(
+                    "all {n} RPC endpoints are dropped (out of credits or key refused). The session is safe on chain: \
+                     add credits or keys, then run `resume`"
+                ),
             }
         };
         if let Some(t) = wait {
@@ -690,7 +746,7 @@ impl Pace {
         if self.per_key <= 0.0 {
             return;
         }
-        let every = Duration::from_secs_f64(1.0 / (self.per_key * self.ep.usable().max(1) as f64));
+        let every = Duration::from_secs_f64(1.0 / self.ep.rate(self.per_key));
         let at = {
             let mut n = self.next.lock().await;
             let at = (*n).max(Instant::now());
@@ -710,7 +766,7 @@ struct Snapshot {
 impl Chain {
     async fn connect(net: &Net, wallets: usize, send_rate: Option<f64>) -> Result<Self> {
         let rpc = net.rpc_urls()?;
-        let read = Reader::new(&rpc)?;
+        let read = Reader { ep: Arc::new(net.endpoints()?) };
         let genesis = read.call("getGenesisHash", json!([])).await?;
         if net.execute_local {
             let host = |u: &String| {
@@ -1736,7 +1792,7 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
     println!("net of rebate    {} SOL if your own validator led every slot (half of each base fee is burned)", sol(gross / 2));
 
     let slab = v.regions().bytes();
-    let read = Reader::new(&net.rpc_urls()?)?;
+    let read = Reader { ep: Arc::new(net.endpoints()?) };
     let mut rent = [0u64; 5];
     for (r, n) in rent.iter_mut().zip([slab, HEADER_SIZE, LANE_SIZE, INDEX_SIZE, RECEIPT_SIZE]) {
         *r = read.rent(n).await?;
@@ -1866,6 +1922,29 @@ mod tests {
         let e = gone.call("getSlot", json!([])).await.unwrap_err().to_string();
         assert!(e.contains("all 1 RPC endpoints are dropped") && e.contains("resume"), "{e}");
         assert!(!e.contains("127.0.0.1"), "messages never name an endpoint's address: {e}");
+    }
+
+    /// The endpoint live keepers share gets at most its own rate, also under parallel callers,
+    /// and the pace counts it at that rate; the others take the rest.
+    #[tokio::test]
+    async fn a_shared_endpoint_keeps_to_its_cap() {
+        let ok = r#"{"jsonrpc":"2.0","result":1,"id":1}"#;
+        let (shared, shared_hits) = endpoint(200, ok).await;
+        let (other, other_hits) = endpoint(200, ok).await;
+        let mut ep = Endpoints::new(&format!("{shared},{other}")).unwrap();
+        assert_eq!(ep.limit(&shared, 6.0), Some(0));
+        assert_eq!(ep.limit("http://not-in-the-pool", 6.0), None);
+        let ep = Arc::new(ep);
+        assert!((ep.rate(10.0) - 16.0).abs() < 1e-6);
+        let t = Instant::now();
+        let calls: Vec<_> = (0..40).map(|_| { let ep = ep.clone(); tokio::spawn(async move { ep.call("getSlot", json!([])).await }) }).collect();
+        for c in calls {
+            c.await.unwrap().unwrap();
+        }
+        let secs = t.elapsed().as_secs_f64();
+        let n = shared_hits.load(Ordering::Relaxed) as f64;
+        assert!(n <= 1.0 + 6.0 * secs, "{n} requests in {secs:.2} s on the shared endpoint");
+        assert_eq!(n as usize + other_hits.load(Ordering::Relaxed), 40);
     }
 
     #[tokio::test]
