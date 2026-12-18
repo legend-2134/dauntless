@@ -2,6 +2,8 @@
 
 pub mod onchain;
 pub mod propamm;
+#[cfg(feature = "vminfer")]
+pub mod vminfer;
 
 #[cfg(feature = "std")]
 pub mod archive;

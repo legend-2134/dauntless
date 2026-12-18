@@ -130,6 +130,12 @@ enum Command {
         #[command(subcommand)]
         sub: unbound_cli::propamm::PropammCmd,
     },
+    /// In-VM model inference: build-index, verify-index, freeze-index, run, resume, close-session.
+    /// Everything that sends transactions is a dry run unless told otherwise.
+    Vminfer {
+        #[command(subcommand)]
+        sub: unbound_cli::vminfer::VminferCmd,
+    },
     /// Submit an async 35B smart-contract oracle prompt request (`0x01 RequestInference`) via txv1.
     OracleAsk {
         #[arg(long)]
@@ -226,6 +232,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::Propamm { sub } => unbound_cli::propamm::run(sub).await?,
+        Command::Vminfer { sub } => unbound_cli::vminfer::run(sub).await?,
         Command::Pull {
             manifest,
             model,

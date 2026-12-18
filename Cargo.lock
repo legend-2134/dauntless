@@ -5859,6 +5859,8 @@ dependencies = [
  "hex",
  "litesvm",
  "rand 0.8.8",
+ "rayon",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -5871,6 +5873,7 @@ dependencies = [
  "solana-message",
  "solana-signature",
  "solana-signer",
+ "solana-system-interface",
  "solana-transaction",
  "tempfile",
  "tokio",
@@ -5889,6 +5892,7 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek 2.2.0",
  "hex",
+ "memmap2",
  "rand 0.8.8",
  "rayon",
  "serde",
@@ -6013,6 +6017,28 @@ dependencies = [
  "solana-keypair",
  "solana-message",
  "solana-signer",
+ "solana-transaction",
+ "unbound-common",
+ "wincode",
+]
+
+[[package]]
+name = "unbound-vminfer-prog"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "litesvm",
+ "pinocchio",
+ "pinocchio-system",
+ "rand 0.8.8",
+ "solana-account 4.7.0",
+ "solana-address 2.8.0",
+ "solana-hash",
+ "solana-instruction 3.5.1",
+ "solana-keypair",
+ "solana-message",
+ "solana-signer",
+ "solana-system-interface",
  "solana-transaction",
  "unbound-common",
  "wincode",

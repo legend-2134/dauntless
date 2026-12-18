@@ -1,0 +1,1378 @@
+//! `dauntless vminfer`: index builder and session runner for in-VM inference.
+
+use crate::tokenizer::Tokenizer;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use clap::{Args, Subcommand};
+use rayon::prelude::*;
+use serde_json::{json, Value};
+use solana_address::Address;
+use solana_hash::Hash;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_message::{
+    v1::{Message, TransactionConfig},
+    VersionedMessage,
+};
+use solana_signer::Signer;
+use solana_transaction::versioned::VersionedTransaction;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+use unbound_blaster::{
+    derive_ephemeral_wallets, fund_ephemeral_wallets, load_keypair_file, sweep_ephemeral_wallets,
+    RpcTransport, TxTransport,
+};
+use unbound_common::{
+    onchain::CANONICAL_PROTOCOL_AUTHORITY,
+    vminfer::{
+        arch::*,
+        client::{self, Step},
+        gguf::{Gguf, Source},
+        host::HostSession,
+        index::{lane_tree, token_budget, Index, Tree},
+        layout::*,
+    },
+};
+
+pub const INDEX_FILE: &str = "index.vmidx";
+
+#[derive(Subcommand)]
+pub enum VminferCmd {
+    /// Hash the whole GGUF into the two-tier tile index.
+    BuildIndex {
+        #[arg(long)]
+        gguf: PathBuf,
+        /// Frozen manifest account the index will be anchored to.
+        #[arg(long)]
+        manifest: Address,
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// Rebuild the index from the GGUF and compare it with the saved one.
+    VerifyIndex {
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long)]
+        index_dir: PathBuf,
+    },
+    /// Freeze the index account on chain. Needs the protocol authority's signature.
+    FreezeIndex {
+        #[command(flatten)]
+        net: Net,
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long)]
+        index_dir: PathBuf,
+    },
+    /// Generate tokens inside the VM and print the on-chain receipt.
+    Run {
+        #[command(flatten)]
+        net: Net,
+        #[command(flatten)]
+        crank: CrankArgs,
+        #[arg(long, required_unless_present = "prompt_tokens")]
+        prompt: Option<String>,
+        /// Token ids, instead of --prompt.
+        #[arg(long, value_delimiter = ',', conflicts_with = "prompt")]
+        prompt_tokens: Option<Vec<u32>>,
+        #[arg(long, default_value_t = 1)]
+        max_new_tokens: u32,
+        /// Session number under this payer; defaults to the current time.
+        #[arg(long)]
+        nonce: Option<u64>,
+    },
+    /// Continue an interrupted session from its on-chain state, then close it.
+    Resume {
+        #[command(flatten)]
+        net: Net,
+        #[command(flatten)]
+        crank: CrankArgs,
+        #[arg(long)]
+        session: Address,
+    },
+    /// Close a session in any state and reclaim all of its rent.
+    CloseSession {
+        #[command(flatten)]
+        net: Net,
+        #[arg(long)]
+        session: Address,
+        #[arg(long, default_value_t = 128)]
+        wallets: usize,
+        /// Keep a permanent 192-byte receipt account (finished sessions only).
+        #[arg(long)]
+        keep_receipt: bool,
+    },
+    /// Show how a prompt is split into tokens.
+    Tokenize {
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long)]
+        prompt: String,
+    },
+}
+
+#[derive(Args)]
+pub struct Net {
+    /// RPC endpoint, or several separated by commas.
+    #[arg(long, default_value = "https://api.mainnet-beta.solana.com")]
+    rpc: String,
+    #[arg(long)]
+    program_id: Option<Address>,
+    /// Keypair file that pays, owns the session and gets every refund.
+    #[arg(long)]
+    payer: Option<PathBuf>,
+    /// Plan and price the work without sending anything (the default).
+    #[arg(long, conflicts_with_all = ["execute_mainnet", "execute_local"])]
+    dry_run: bool,
+    /// Send real transactions to the cluster behind --rpc. Spends SOL.
+    #[arg(long, conflicts_with = "execute_local")]
+    execute_mainnet: bool,
+    /// Send transactions to a test validator on this machine.
+    #[arg(long)]
+    execute_local: bool,
+}
+
+#[derive(Args)]
+pub struct CrankArgs {
+    #[arg(long)]
+    gguf: PathBuf,
+    #[arg(long)]
+    index_dir: PathBuf,
+    /// Lane accounts per session; fixed by the program.
+    #[arg(long, default_value_t = LANES)]
+    lanes: usize,
+    /// Fee payers that send tiles in parallel.
+    #[arg(long, default_value_t = 128)]
+    wallets: usize,
+    /// Tiles that may be unconfirmed at any time.
+    #[arg(long, default_value_t = 4096)]
+    window: usize,
+    /// Run the host engine too and require the same tokens and logits hash.
+    #[arg(long)]
+    check: bool,
+    /// Leave a permanent receipt account behind.
+    #[arg(long)]
+    keep_receipt: bool,
+    /// Stop after this many phases, leaving the session open for `resume`.
+    #[arg(long)]
+    stop_after_phases: Option<u64>,
+}
+
+pub async fn run(cmd: VminferCmd) -> Result<()> {
+    match cmd {
+        VminferCmd::BuildIndex { gguf, manifest, out_dir } => build_index(&gguf, &manifest, &out_dir),
+        VminferCmd::VerifyIndex { gguf, index_dir } => verify_index(&gguf, &index_dir),
+        VminferCmd::FreezeIndex { net, gguf, index_dir } => freeze_index(net, &gguf, &index_dir).await,
+        VminferCmd::Run { net, crank, prompt, prompt_tokens, max_new_tokens, nonce } => {
+            let g = Gguf::open(&crank.gguf)?;
+            let ix = Index::load(&g, &crank.index_dir.join(INDEX_FILE))?;
+            let tokens = match (prompt_tokens, prompt) {
+                (Some(t), _) => t,
+                (_, Some(p)) => Tokenizer::new(&g)?.encode(&p)?,
+                _ => bail!("no prompt"),
+            };
+            let total = tokens.len() + max_new_tokens as usize;
+            ensure!(
+                !tokens.is_empty() && max_new_tokens > 0 && total <= MAX_TOKENS,
+                "prompt ({}) plus new tokens ({max_new_tokens}) must be between 2 and {MAX_TOKENS}",
+                tokens.len()
+            );
+            ensure!(crank.lanes == LANES, "the program uses exactly {LANES} lanes");
+            if net.sends() {
+                generate(net, &crank, &g, ix, &tokens, max_new_tokens, nonce).await
+            } else {
+                dry_run(&net, &crank, &g, &ix, &tokens, max_new_tokens).await
+            }
+        }
+        VminferCmd::Resume { net, crank, session } => {
+            let g = Gguf::open(&crank.gguf)?;
+            let ix = Index::load(&g, &crank.index_dir.join(INDEX_FILE))?;
+            load_manifest_key(&crank.index_dir)?;
+            let chain = Chain::connect(&net, crank.wallets).await?;
+            let s = chain.open_session(session).await?;
+            if !net.sends() {
+                println!("dry run: would continue from {}", s.describe(&chain.head(&s).await?));
+                return Ok(());
+            }
+            finish_session(&chain, &crank, &g, &ix, s).await
+        }
+        VminferCmd::CloseSession { net, session, wallets, keep_receipt } => {
+            let chain = Chain::connect(&net, wallets).await?;
+            let s = chain.open_session(session).await?;
+            if !net.sends() {
+                let locked = chain.locked(&s).await?;
+                println!("dry run: closing would return {} SOL", sol(locked));
+                return Ok(());
+            }
+            chain.close(&s, keep_receipt).await?;
+            chain.sweep().await
+        }
+        VminferCmd::Tokenize { gguf, prompt } => {
+            let g = Gguf::open(&gguf)?;
+            println!("{:?}", Tokenizer::new(&g)?.encode(&prompt)?);
+            Ok(())
+        }
+    }
+}
+
+fn hash_model(g: &Gguf) -> Result<Index> {
+    let t = std::time::Instant::now();
+    let ix = Index::build(g, &|done, all| {
+        if done == all || done / 96 % 20 == 0 {
+            eprintln!("[index] {done}/{all} phases, {:.0}s", t.elapsed().as_secs_f64());
+        }
+    })?;
+    Ok(ix)
+}
+
+fn describe(g: &Gguf, ix: &Index) -> Result<()> {
+    println!("gguf_sha256      {}", hex::encode(ix.gguf_sha256));
+    println!("phases           {} (proof depth {})", ix.cfg.n_phases(), ix.depth());
+    println!("max tile proof   {} nodes", ix.max_tile_depth(g)?);
+    println!("phase tree root  {}", hex::encode(ix.tree.root()));
+    println!("bound root       {}", hex::encode(ix.account([0; 32], 0).phase_root));
+    Ok(())
+}
+
+fn build_index(gguf: &Path, manifest: &Address, out: &Path) -> Result<()> {
+    let g = Gguf::open(gguf)?;
+    let ix = hash_model(&g)?;
+    std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
+    ix.save(&out.join(INDEX_FILE))?;
+    let info = serde_json::json!({
+        "manifest": manifest.to_string(),
+        "gguf_sha256": hex::encode(ix.gguf_sha256),
+        "phases": ix.cfg.n_phases(),
+        "phase_tree_root": hex::encode(ix.tree.root()),
+        "bound_root": hex::encode(ix.account([0; 32], 0).phase_root),
+    });
+    std::fs::write(out.join("index.json"), serde_json::to_vec_pretty(&info)?)?;
+    describe(&g, &ix)?;
+    println!("written          {}", out.display());
+    Ok(())
+}
+
+fn verify_index(gguf: &Path, dir: &Path) -> Result<()> {
+    let g = Gguf::open(gguf)?;
+    let saved = Index::load(&g, &dir.join(INDEX_FILE))?;
+    let fresh = hash_model(&g)?;
+    if let Some(p) = (0..saved.roots.len()).find(|&p| saved.roots[p] != fresh.roots[p]) {
+        bail!("phase {p} differs from the model file");
+    }
+    ensure!(saved.gguf_sha256 == fresh.gguf_sha256, "model file hash differs");
+    ensure!(saved.tree.root() == fresh.tree.root(), "phase tree differs");
+    describe(&g, &saved)?;
+    println!("index matches the model file");
+    Ok(())
+}
+
+const SYSTEM: Address = Address::new_from_array([0; 32]);
+const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const SIG_FEE: u64 = 5_000;
+/// The header up to its lane roots: everything that changes while a session runs.
+const SNAP: usize = std::mem::offset_of!(Header, receipt);
+
+fn sol(l: u64) -> String {
+    format!("{}.{:09}", l / 1_000_000_000, l % 1_000_000_000)
+}
+
+impl Net {
+    fn sends(&self) -> bool {
+        self.execute_mainnet || self.execute_local
+    }
+}
+
+struct AccountData {
+    lamports: u64,
+    owner: Address,
+    data: Vec<u8>,
+}
+
+/// Account reads over JSON-RPC, trying each endpoint in turn.
+struct Reader {
+    urls: Vec<String>,
+    http: reqwest::Client,
+}
+
+impl Reader {
+    fn new(rpc: &str) -> Result<Self> {
+        let urls = rpc.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        Ok(Self { urls, http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build()? })
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut last = anyhow!("no RPC endpoint");
+        for round in 0..4u64 {
+            for (i, url) in self.urls.iter().enumerate() {
+                // endpoints may carry API keys, so errors name them by position
+                let r = async {
+                    let r = self.http.post(url).json(&body).send().await.map_err(|e| e.without_url())?;
+                    let v: Value = r.error_for_status().map_err(|e| e.without_url())?.json().await.map_err(|e| e.without_url())?;
+                    match v.get("error") {
+                        Some(e) => bail!("{e}"),
+                        None => Ok(v["result"].clone()),
+                    }
+                };
+                match r.await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last = anyhow!("{method} on endpoint {i}: {e}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150 << round)).await;
+        }
+        Err(last)
+    }
+
+    async fn accounts(&self, keys: &[Address], len: Option<usize>) -> Result<Vec<Option<AccountData>>> {
+        use base64::Engine;
+        let mut out = Vec::new();
+        for part in keys.chunks(100) {
+            let mut opt = json!({"encoding": "base64", "commitment": "processed"});
+            if let Some(n) = len {
+                opt["dataSlice"] = json!({"offset": 0, "length": n});
+            }
+            let keys: Vec<String> = part.iter().map(|k| k.to_string()).collect();
+            let v = self.call("getMultipleAccounts", json!([keys, opt])).await?;
+            for a in v["value"].as_array().context("malformed getMultipleAccounts reply")? {
+                out.push(if a.is_null() {
+                    None
+                } else {
+                    Some(AccountData {
+                        lamports: a["lamports"].as_u64().context("lamports")?,
+                        owner: a["owner"].as_str().context("owner")?.parse()?,
+                        data: base64::engine::general_purpose::STANDARD.decode(a["data"][0].as_str().context("data")?)?,
+                    })
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn rent(&self, bytes: usize) -> Result<u64> {
+        let v = self.call("getMinimumBalanceForRentExemption", json!([bytes])).await?;
+        v.as_u64().context("malformed rent reply")
+    }
+}
+
+/// Copies account bytes into an aligned struct; missing tail bytes read as zero.
+fn view<T: Pod + Copy>(b: &[u8]) -> Result<T> {
+    let size = std::mem::size_of::<T>();
+    let mut w = vec![0u64; size.div_ceil(8)];
+    // SAFETY: u64 memory viewed as bytes.
+    let raw = unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().cast::<u8>(), w.len() * 8) };
+    let n = b.len().min(size);
+    raw[..n].copy_from_slice(&b[..n]);
+    Ok(*cast::<T>(&raw[..size]).context("account layout")?)
+}
+
+struct Session {
+    header: Address,
+    slab: Address,
+    lanes: Vec<Address>,
+}
+
+impl Session {
+    fn describe(&self, h: &Header) -> String {
+        format!(
+            "session {} · position {}/{} · stage {}/{} · {} tiles verified",
+            self.header,
+            h.tok + 1,
+            h.positions(),
+            h.stage,
+            h.cfg.n_layer + 1,
+            h.total_tiles
+        )
+    }
+
+    fn scratch(&self) -> Vec<Address> {
+        [self.header, self.slab].into_iter().chain(self.lanes.iter().copied()).collect()
+    }
+
+    fn step_ix(&self, pid: &Address, ix: &Index, s: Step) -> Instruction {
+        let mut accounts = vec![AccountMeta::new(self.header, false), AccountMeta::new(self.slab, false)];
+        let data = match s {
+            Step::Begin { phase, cursor } => {
+                accounts.extend(self.lanes.iter().map(|l| AccountMeta::new(*l, false)));
+                client::begin_phase(ix, phase, cursor)
+            }
+            Step::Advance { cursor, lanes } => {
+                if lanes {
+                    accounts.extend(self.lanes.iter().map(|l| AccountMeta::new_readonly(*l, false)));
+                }
+                client::advance(cursor)
+            }
+        };
+        Instruction { program_id: *pid, accounts, data }
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    /// Tile transactions sent; also whose turn it is to pay, so fees spread over all payers.
+    tile_txs: AtomicU64,
+    step_txs: AtomicU64,
+    send_errors: AtomicU64,
+    /// One sent transaction per instruction class, to read back what the chain charged.
+    samples: std::sync::Mutex<BTreeMap<String, String>>,
+}
+
+impl Stats {
+    fn sample(&self, class: &str, sig: impl ToString) {
+        let mut m = self.samples.lock().unwrap();
+        if !m.contains_key(class) {
+            m.insert(class.into(), sig.to_string());
+        }
+    }
+}
+
+struct Chain {
+    read: Reader,
+    tx: Arc<RpcTransport>,
+    pid: Address,
+    payer: Keypair,
+    payers: Vec<Keypair>,
+    local: bool,
+    /// Bytes the program itself adds to a transaction's loaded account data.
+    program_bytes: u32,
+    blockhash: tokio::sync::Mutex<Option<(Hash, Instant)>>,
+    stats: Arc<Stats>,
+    poll: Duration,
+    stall: Duration,
+}
+
+struct Snapshot {
+    head: Header,
+    /// Tiles done and bitmap of each lane, zero for lanes of an older phase.
+    lanes: Vec<(u32, [u64; 4])>,
+}
+
+impl Chain {
+    async fn connect(net: &Net, wallets: usize) -> Result<Self> {
+        let read = Reader::new(&net.rpc)?;
+        let genesis = read.call("getGenesisHash", json!([])).await?;
+        if net.execute_local {
+            let host = |u: &String| {
+                reqwest::Url::parse(u).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
+            };
+            ensure!(
+                read.urls.iter().all(|u| ["127.0.0.1", "localhost", "[::1]"].contains(&host(u).as_str())),
+                "--execute-local only talks to this machine"
+            );
+            ensure!(genesis != MAINNET_GENESIS, "--execute-local refuses to send to Mainnet");
+        }
+        let pid = net.program_id.context("--program-id is required")?;
+        let payer = match &net.payer {
+            Some(p) => load_keypair_file(p)?,
+            None if !net.sends() => Keypair::new(),
+            None => bail!("--payer is required to send transactions"),
+        };
+        ensure!((1..=1024).contains(&wallets), "--wallets must be between 1 and 1024");
+        let prog = read.accounts(&[pid], Some(36)).await?.remove(0).context("program is not deployed")?;
+        let mut program_bytes = 64 * 1024;
+        if prog.data.len() == 36 && prog.data[0] == 2 {
+            // upgradeable: the code lives in a second account
+            let at = Address::new_from_array(prog.data[4..36].try_into()?);
+            program_bytes += read.accounts(&[at], None).await?.remove(0).map_or(0, |a| a.data.len()) as u32;
+        }
+        program_bytes += read.accounts(&[pid], None).await?.remove(0).map_or(0, |a| a.data.len()) as u32;
+        Ok(Self {
+            payers: derive_ephemeral_wallets(&payer, wallets),
+            tx: Arc::new(RpcTransport::new(net.rpc.clone(), None)),
+            read,
+            pid,
+            payer,
+            local: net.execute_local,
+            program_bytes,
+            blockhash: Default::default(),
+            stats: Default::default(),
+            poll: Duration::from_millis(if net.execute_local { 40 } else { 200 }),
+            stall: Duration::from_millis(if net.execute_local { 1_500 } else { 5_000 }),
+        })
+    }
+
+    /// Recent blockhash, at most two seconds old.
+    async fn blockhash(&self) -> Result<Hash> {
+        let mut c = self.blockhash.lock().await;
+        if let Some((h, at)) = *c {
+            if at.elapsed() < Duration::from_secs(if self.local { 1 } else { 2 }) {
+                return Ok(h);
+            }
+        }
+        match self.tx.get_latest_blockhash().await {
+            Ok(h) => {
+                *c = Some((h, Instant::now()));
+                Ok(h)
+            }
+            // an older hash stays valid for about a minute
+            Err(e) => match *c {
+                Some((h, at)) if at.elapsed() < Duration::from_secs(20) => Ok(h),
+                _ => Err(e),
+            },
+        }
+    }
+
+    fn compile(&self, signers: &[&Keypair], ixs: &[Instruction], cu: u32, data: u32, bh: Hash) -> Result<Vec<u8>> {
+        let cfg = TransactionConfig::empty()
+            .with_compute_unit_limit(client::with_margin(cu))
+            .with_loaded_accounts_data_size_limit(data + self.program_bytes);
+        let msg = Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, cfg)?;
+        let tx = VersionedTransaction::try_new(VersionedMessage::V1(msg), signers)?;
+        let wire = wincode::serialize(&tx)?;
+        ensure!(wire[0] == 0x81 && wire.len() <= 4096, "transaction is {} bytes", wire.len());
+        Ok(wire)
+    }
+
+    /// Why a transaction fails, according to a simulation, or `None` if it would succeed.
+    async fn diagnose(&self, wire: &[u8]) -> Result<Option<String>> {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(wire);
+        let opt = json!({"encoding": "base64", "commitment": "processed"});
+        let v = self.read.call("simulateTransaction", json!([b64, opt])).await?;
+        Ok(match &v["value"]["err"] {
+            Value::Null => None,
+            e => Some(format!("{e}, {} CU used", v["value"]["unitsConsumed"])),
+        })
+    }
+
+    /// What the chain charged for the sampled transactions.
+    async fn print_samples(&self) -> Result<()> {
+        let samples = self.stats.samples.lock().unwrap().clone();
+        println!("\n{:<34} {:>10} {:>8}", "landed transaction", "CU", "fee");
+        for (class, sig) in samples {
+            // version 1 transactions are only returned to clients that ask for them
+            let opt = json!({"encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1});
+            let v = self.read.call("getTransaction", json!([sig, opt])).await?;
+            let m = &v["meta"];
+            match (m["computeUnitsConsumed"].as_u64(), m["fee"].as_u64()) {
+                (Some(cu), Some(fee)) => println!("{class:<34} {cu:>10} {fee:>8}"),
+                _ => println!("{class:<34} not in this node's history"),
+            }
+        }
+        println!();
+        Ok(())
+    }
+
+    /// Sends from the main payer, again with a fresh blockhash until `done` says it landed.
+    async fn land<F, Fut>(&self, what: &str, signers: &[&Keypair], ixs: &[Instruction], cu: u32, data: u32, done: F) -> Result<()>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        for _ in 0..20 {
+            let wire = self.compile(signers, ixs, cu, data, self.blockhash().await?)?;
+            let sent = self.tx.send_txv1_wire(&wire).await;
+            if sent.is_err() {
+                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            self.stats.step_txs.fetch_add(1, Ordering::Relaxed);
+            let t = Instant::now();
+            while t.elapsed() < self.stall {
+                tokio::time::sleep(self.poll).await;
+                if done().await? {
+                    if let Ok(sig) = sent {
+                        self.stats.sample(&format!("{what}, {} instructions", ixs.len()), sig);
+                    }
+                    return Ok(());
+                }
+            }
+            if let Ok(sig) = sent {
+                let v = self.read.call("getSignatureStatuses", json!([[sig.to_string()]])).await?;
+                let err = &v["value"][0]["err"];
+                if !err.is_null() {
+                    // the state may have moved between the last poll and this answer
+                    if done().await? {
+                        return Ok(());
+                    }
+                    bail!("{what} was rejected on chain: {err}");
+                }
+            }
+            *self.blockhash.lock().await = None;
+        }
+        bail!("{what} did not land after 20 attempts")
+    }
+
+    async fn head(&self, s: &Session) -> Result<Header> {
+        let a = self.read.accounts(&[s.header], None).await?.remove(0).context("session does not exist")?;
+        view(&a.data)
+    }
+
+    async fn locked(&self, s: &Session) -> Result<u64> {
+        Ok(self.read.accounts(&s.scratch(), Some(0)).await?.into_iter().flatten().map(|a| a.lamports).sum())
+    }
+
+    /// Header cursor and lane progress, all from one slot.
+    async fn snapshot(&self, s: &Session) -> Result<Snapshot> {
+        let keys: Vec<Address> = std::iter::once(s.header).chain(s.lanes.iter().copied()).collect();
+        let a = self.read.accounts(&keys, Some(SNAP)).await?;
+        let get = |i: usize| a[i].as_ref().map(|a| a.data.as_slice()).context("session account is gone");
+        let head: Header = view(get(0)?)?;
+        let lanes = (1..a.len())
+            .map(|i| {
+                let l: LaneHead = view(&get(i)?[..LANE_HEAD])?;
+                Ok(if l.epoch == head.epoch { (l.completed, l.bitmap) } else { (0, [0; 4]) })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Snapshot { head, lanes })
+    }
+
+    async fn open_session(&self, header: Address) -> Result<Session> {
+        let a = self.read.accounts(&[header], None).await?.remove(0).context("session does not exist")?;
+        ensure!(a.owner == self.pid && a.data.len() == HEADER_SIZE, "{header} is not a session of this program");
+        let h: Header = view(&a.data)?;
+        ensure!(h.disc == HEADER_DISC, "{header} is not a session");
+        let lanes = (0..LANES as u8)
+            .map(|k| Address::find_program_address(&[LANE_SEED, header.as_ref(), &[k]], &self.pid).0)
+            .collect();
+        Ok(Session { header, slab: Address::new_from_array(h.slab), lanes })
+    }
+
+    async fn new_session(&self, ix: &Index, prompt: &[u32], max_new: u32, nonce: u64) -> Result<Session> {
+        let me = self.payer.pubkey();
+        let (header, header_bump) =
+            Address::find_program_address(&[HEADER_SEED, me.as_ref(), &nonce.to_le_bytes()], &self.pid);
+        let lanes: Vec<(Address, u8)> = (0..LANES as u8)
+            .map(|k| Address::find_program_address(&[LANE_SEED, header.as_ref(), &[k]], &self.pid))
+            .collect();
+        let index = self.find_index(ix).await?;
+        // derived, so nothing secret has to be written to disk
+        let seed: [u8; 32] = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(b"vminfer slab");
+            h.update(&self.payer.to_bytes()[..32]);
+            h.update(nonce.to_le_bytes());
+            h.finalize().into()
+        };
+        let slab = Keypair::new_from_array(seed);
+        let space = Regions::new(&ix.cfg, prompt.len() as u32 + max_new - 1).bytes();
+        let rent = self.read.rent(space).await?;
+        let args = client::InitArgs {
+            nonce,
+            header_bump,
+            lane_bumps: std::array::from_fn(|k| lanes[k].1),
+            prompt,
+            max_new: max_new as u8,
+            refund_to: me.to_bytes(),
+        };
+        let mut accounts = vec![
+            AccountMeta::new(me, true),
+            AccountMeta::new(header, false),
+            AccountMeta::new(slab.pubkey(), true),
+            AccountMeta::new_readonly(index, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+        ];
+        accounts.extend(lanes.iter().map(|l| AccountMeta::new(l.0, false)));
+        let ixs = [
+            solana_system_interface::instruction::create_account(&me, &slab.pubkey(), rent, space as u64, &self.pid),
+            Instruction { program_id: self.pid, accounts, data: client::init_session(&args, &ix.cfg, &ix.tree.root()) },
+        ];
+        let s = Session { header, slab: slab.pubkey(), lanes: lanes.iter().map(|l| l.0).collect() };
+        let key = [header];
+        self.land("InitSession", &[&self.payer, &slab], &ixs, client::INIT_CU, self.data_limit(space), || async {
+            Ok(self.read.accounts(&key, Some(8)).await?[0].is_some())
+        })
+        .await?;
+        Ok(s)
+    }
+
+    fn data_limit(&self, slab: usize) -> u32 {
+        (slab + HEADER_SIZE + LANES * LANE_SIZE + INDEX_SIZE + 64 * 40) as u32
+    }
+
+    /// Address of the frozen index, after checking that it commits to exactly our weights.
+    async fn find_index(&self, ix: &Index) -> Result<Address> {
+        let manifest = self.manifest(ix).await?;
+        let (at, bump) = Address::find_program_address(&[INDEX_SEED, manifest.as_ref()], &self.pid);
+        let a = self.read.accounts(&[at], None).await?.remove(0);
+        let a = a.with_context(|| format!("index {at} is not frozen yet; run freeze-index"))?;
+        ensure!(a.owner == self.pid, "index account has the wrong owner");
+        ensure!(a.data == bytes_of(&ix.account(manifest.to_bytes(), bump)), "on-chain index commits to other weights");
+        Ok(at)
+    }
+
+    /// Manifest recorded when the index was built, checked against the chain.
+    async fn manifest(&self, ix: &Index) -> Result<Address> {
+        let at: Address = MANIFEST.get().context("index directory has no manifest")?.parse()?;
+        let a = self.read.accounts(&[at], None).await?.remove(0).context("manifest account does not exist")?;
+        ensure!(a.data.len() == 144 && a.data[10] == 1, "manifest is not frozen");
+        ensure!(a.data[72..104] == ix.gguf_sha256, "manifest commits to another model file");
+        Ok(at)
+    }
+
+    async fn fund(&self, each: u64) -> Result<()> {
+        let keys: Vec<Address> = self.payers.iter().map(|k| k.pubkey()).collect();
+        for _ in 0..15 {
+            let have = self.read.accounts(&keys, Some(0)).await?;
+            let low: Vec<Keypair> = self
+                .payers
+                .iter()
+                .zip(&have)
+                .filter(|(_, a)| a.as_ref().map_or(0, |a| a.lamports) < each / 2)
+                .map(|(k, _)| k.insecure_clone())
+                .collect();
+            if low.is_empty() {
+                return Ok(());
+            }
+            fund_ephemeral_wallets(&*self.tx, &self.payer, &low, each).await?;
+            tokio::time::sleep(self.stall).await;
+        }
+        bail!("could not fund all fee payers")
+    }
+
+    async fn sweep(&self) -> Result<()> {
+        let keys: Vec<Address> = self.payers.iter().map(|k| k.pubkey()).collect();
+        let mut back = 0;
+        for _ in 0..15 {
+            // late tile transactions would leave dust behind a sweep, so let them expire or land
+            tokio::time::sleep(self.stall).await;
+            let left: u64 = self.read.accounts(&keys, Some(0)).await?.iter().flatten().map(|a| a.lamports).sum();
+            if left == 0 {
+                println!("fee payers       {} swept to 0 lamports, {} SOL returned", keys.len(), sol(back));
+                return Ok(());
+            }
+            back = back.max(sweep_ephemeral_wallets(&*self.tx, &self.payers, &self.payer.pubkey()).await?.0);
+        }
+        bail!("fee payers still hold lamports; run close-session or resume again to sweep")
+    }
+
+    async fn close(&self, s: &Session, keep: bool) -> Result<()> {
+        let h = self.head(s).await?;
+        let slab = self.read.accounts(&[s.slab], None).await?.remove(0).map_or(0, |a| a.data.len());
+        let me = self.payer.pubkey();
+        ensure!(h.authority == me.to_bytes(), "only the session's payer can close it");
+        ensure!(!keep || h.mode == MODE_DONE, "an unfinished session has no receipt to keep");
+        let locked = self.locked(s).await?;
+        let mut accounts = vec![
+            AccountMeta::new(me, true),
+            AccountMeta::new(Address::new_from_array(h.refund_to), false),
+            AccountMeta::new(s.header, false),
+            AccountMeta::new(s.slab, false),
+        ];
+        accounts.extend(s.lanes.iter().map(|l| AccountMeta::new(*l, false)));
+        let receipt = Address::find_program_address(&[RECEIPT_SEED, s.header.as_ref()], &self.pid);
+        if keep {
+            accounts.push(AccountMeta::new(receipt.0, false));
+            accounts.push(AccountMeta::new_readonly(SYSTEM, false));
+        }
+        let data = client::close_session(keep.then_some(receipt.1));
+        let ixs = [Instruction { program_id: self.pid, accounts, data }];
+        let keys = s.scratch();
+        self.land("CloseSession", &[&self.payer], &ixs, client::CLOSE_CU, self.data_limit(slab), || async {
+            Ok(self.read.accounts(&keys, Some(0)).await?.iter().all(|a| a.is_none()))
+        })
+        .await?;
+        println!("rent returned    {} SOL, all {} scratch accounts are gone", sol(locked), keys.len());
+        if keep {
+            println!("receipt account  {}", receipt.0);
+        }
+        Ok(())
+    }
+}
+
+static MANIFEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn load_manifest_key(dir: &Path) -> Result<()> {
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join("index.json"))?)?;
+    let _ = MANIFEST.set(v["manifest"].as_str().context("index.json has no manifest")?.into());
+    Ok(())
+}
+
+/// Tiles of one phase that still have to land.
+struct Job<'a> {
+    g: &'a Gguf,
+    src: Source,
+    trees: Vec<Tree>,
+    /// Tiles each lane has to receive.
+    want: Vec<u32>,
+    only: Option<(u32, u32)>,
+}
+
+impl<'a> Job<'a> {
+    fn new(g: &'a Gguf, h: &Header, mat: Mat) -> Result<Self> {
+        let src = g.source(&h.cfg, h.stage.saturating_sub(1), mat, h.emb_phase())?;
+        let want = (0..LANES as u32).map(|k| h.expected(&src.shape, &src.cut, k)).collect();
+        let trees = (0..LANES as u32).into_par_iter().map(|k| lane_tree(g, &src, k)).collect();
+        let only = (src.shape.kind == Kind::Row).then_some((h.only_lane, h.only_tile));
+        Ok(Self { g, src, trees, want, only })
+    }
+
+    fn missing(&self, s: &Snapshot) -> VecDeque<(u32, u32)> {
+        let lacks = |k: u32, t: u32| s.lanes[k as usize].1[t as usize / 64] >> (t % 64) & 1 == 0;
+        if let Some((k, t)) = self.only {
+            return [(k, t)].into_iter().filter(|&(k, t)| lacks(k, t)).collect();
+        }
+        // round robin over lanes, so no single lane account becomes the bottleneck
+        let most = self.want.iter().copied().max().unwrap_or(0);
+        (0..most)
+            .flat_map(|t| (0..LANES as u32).map(move |k| (k, t)))
+            .filter(|&(k, t)| t < self.want[k as usize] && lacks(k, t))
+            .collect()
+    }
+
+    fn data(&self, (k, t): (u32, u32)) -> Vec<u8> {
+        client::stream_tile(self.g, &self.src, &self.trees[k as usize], k, t)
+    }
+}
+
+struct Progress {
+    start: Instant,
+    tiles: u64,
+    cu: u64,
+}
+
+impl Progress {
+    fn line(&self, h: &Header, done: u32, want: u32) {
+        let c = &h.cfg;
+        let place = match h.stage {
+            0 => "Embedding".to_string(),
+            s if s > c.n_layer => "LM head".into(),
+            s => format!("Layer {s}/{}", c.n_layer),
+        };
+        let what = match h.op() {
+            Op::Mat(Mat::ExpGateUp(e) | Mat::ExpDown(e)) => {
+                let slot = h.selected[..c.n_used as usize].iter().position(|&x| x == e).unwrap_or(0) + 1;
+                format!("MoE Expert {slot}/{} (#{e})", c.n_used)
+            }
+            Op::Mat(m) => format!("{m:?}"),
+            o => format!("{o:?}"),
+        };
+        let secs = self.start.elapsed().as_secs_f64();
+        eprintln!(
+            "[Token {}/{} · {place} · {what} · {:.1}% tiles · {} CUs/tx · {} tiles · {:.0}/s · {secs:.0}s]",
+            h.tok + 1,
+            h.positions(),
+            100.0 * done as f64 / want.max(1) as f64,
+            self.cu,
+            self.tiles,
+            self.tiles as f64 / secs
+        );
+    }
+}
+
+/// Matrix name without its expert or segment number.
+fn step_name(m: Mat) -> String {
+    format!("{m:?}").split('(').next().unwrap_or_default().to_string()
+}
+
+/// Streams everything the open phase still needs. Returns when the chain has all of it or has
+/// moved on.
+async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat, window: usize, p: &mut Progress) -> Result<()> {
+    let job = tokio::task::block_in_place(|| Job::new(g, h, mat))?;
+    let want: u32 = job.want.iter().sum();
+    let data = (chain.slab_len(h) + HEADER_SIZE + LANE_SIZE + 64 * 5) as u32;
+    let cu = client::tile_cu(mat, job.src.ty);
+    let gate = Arc::new(Semaphore::new(256));
+    let mut snap = chain.snapshot(s).await?;
+    let mut queue = job.missing(&snap);
+    let (mut done, mut in_flight) = (want - queue.len() as u32, 0usize);
+    let first = done;
+    let mut last_progress = Instant::now();
+    let mut last_line = Instant::now();
+    let mut stalls = 0;
+    let compile = |turn: usize, (k, t): (u32, u32), bh: Hash| {
+        let ix = Instruction {
+            program_id: chain.pid,
+            accounts: vec![
+                AccountMeta::new_readonly(s.header, false),
+                AccountMeta::new_readonly(s.slab, false),
+                AccountMeta::new(s.lanes[k as usize], false),
+            ],
+            data: job.data((k, t)),
+        };
+        chain.compile(&[&chain.payers[turn % chain.payers.len()]], &[ix], cu, data, bh)
+    };
+    loop {
+        while !queue.is_empty() && in_flight < window {
+            let n = queue.len().min(384).min(window - in_flight);
+            let batch: Vec<_> = queue.drain(..n).collect();
+            let bh = chain.blockhash().await?;
+            let turn = chain.stats.tile_txs.fetch_add(n as u64, Ordering::Relaxed) as usize;
+            let wires: Vec<Vec<u8>> = tokio::task::block_in_place(|| {
+                batch
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, &at)| compile(turn + i, at, bh))
+                    .collect::<Result<_>>()
+            })?;
+            in_flight += n;
+            let class = format!("StreamTile {} type {}", step_name(mat), job.src.ty);
+            for wire in wires {
+                let class = class.clone();
+                let permit = gate.clone().acquire_owned().await?;
+                let (tx, stats) = (chain.tx.clone(), chain.stats.clone());
+                tokio::spawn(async move {
+                    match tx.send_txv1_wire(&wire).await {
+                        Ok(sig) => stats.sample(&class, sig),
+                        Err(_) => drop(stats.send_errors.fetch_add(1, Ordering::Relaxed)),
+                    }
+                    drop(permit);
+                });
+            }
+        }
+        tokio::time::sleep(chain.poll).await;
+        snap = chain.snapshot(s).await?;
+        if snap.head.epoch != h.epoch || snap.head.mode != MODE_STREAM {
+            return Ok(());
+        }
+        let now: u32 = snap.lanes.iter().map(|l| l.0).sum();
+        if now > done {
+            in_flight = in_flight.saturating_sub((now - done) as usize);
+            last_progress = Instant::now();
+            stalls = 0;
+        }
+        done = now;
+        if done >= want {
+            p.tiles += (want - first) as u64;
+            p.line(h, done, want);
+            return Ok(());
+        }
+        if last_line.elapsed() > Duration::from_secs(5) {
+            p.line(h, done, want);
+            last_line = Instant::now();
+        }
+        if last_progress.elapsed() > chain.stall {
+            queue = job.missing(&snap);
+            in_flight = 0;
+            last_progress = Instant::now();
+            *chain.blockhash.lock().await = None;
+            stalls += 1;
+            // lost packets are normal, but a tile that can only fail must not be paid for forever
+            if let (true, Some(&at)) = (stalls % 3 == 0, queue.front()) {
+                let wire = compile(0, at, chain.blockhash().await?)?;
+                if let Some(why) = chain.diagnose(&wire).await? {
+                    bail!("tile {at:?} of {mat:?} fails on chain: {why}");
+                }
+            }
+        }
+    }
+}
+
+impl Chain {
+    fn slab_len(&self, h: &Header) -> usize {
+        Regions::new(&h.cfg, h.positions()).bytes()
+    }
+
+    async fn barrier(&self, s: &Session, ix: &Index, h: &Header) -> Result<()> {
+        let begin = 10 + 32 * LANES + 32 * ix.depth() as usize;
+        let (steps, cu) = client::plan(h, begin);
+        ensure!(!steps.is_empty(), "no step fits a transaction at {:?}", h.op());
+        let ixs: Vec<_> = steps.iter().map(|&st| s.step_ix(&self.pid, ix, st)).collect();
+        let from = (h.cursor(), h.epoch);
+        self.land("barrier", &[&self.payer], &ixs, cu, self.data_limit(self.slab_len(h)), || async {
+            let a = self.read.accounts(&[s.header], Some(SNAP)).await?.remove(0);
+            let n: Header = view(&a.context("session is gone")?.data)?;
+            Ok((n.cursor(), n.epoch) != from)
+        })
+        .await
+    }
+}
+
+/// Drives a session from whatever state it is in until it is done.
+async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) -> Result<bool> {
+    let mut p = Progress { start: Instant::now(), tiles: 0, cu: 0 };
+    let (mut phases, mut shown) = (0u64, 0);
+    let mut topped_up = 0;
+    let per_payer = fund_per_payer(g, ix, &chain.head(s).await?, a.wallets)?;
+    loop {
+        let snap = chain.snapshot(s).await?;
+        let h = snap.head;
+        ensure!(h.gguf_sha256 == ix.gguf_sha256, "session uses another model");
+        while shown < h.n_out {
+            let id = h.tokens[(h.prompt_len + shown) as usize];
+            println!("token {:<10} {id} {:?}", shown + 1, g.token_text(id));
+            shown += 1;
+        }
+        if h.mode == MODE_DONE {
+            return Ok(true);
+        }
+        if let (MODE_STREAM, Op::Mat(m)) = (h.mode, h.op()) {
+            let src = g.source(&h.cfg, h.stage.saturating_sub(1), m, h.emb_phase())?;
+            let want: u32 = (0..LANES as u32).map(|k| h.expected(&src.shape, &src.cut, k)).sum();
+            if h.chunk == 0 && snap.lanes.iter().map(|l| l.0).sum::<u32>() < want {
+                if a.stop_after_phases.is_some_and(|n| phases >= n) {
+                    return Ok(false);
+                }
+                // retries can use more fees than planned
+                let used = chain.stats.tile_txs.load(Ordering::Relaxed) * SIG_FEE / a.wallets as u64;
+                if used > topped_up + per_payer / 3 {
+                    topped_up = used;
+                    chain.fund(per_payer).await?;
+                }
+                p.cu = client::tile_cu(m, src.ty) as u64;
+                stream_phase(chain, g, s, &h, m, a.window, &mut p).await?;
+                phases += 1;
+                continue;
+            }
+        }
+        chain.barrier(s, ix, &h).await?;
+    }
+}
+
+/// Lamports one fee payer needs for its share of the tiles, with room for retries.
+fn fund_per_payer(g: &Gguf, ix: &Index, h: &Header, wallets: usize) -> Result<u64> {
+    let per_position: u64 = token_budget(g, &ix.cfg)?.iter().map(|r| r.2).sum();
+    let tiles = per_position * (h.positions() - h.tok) as u64;
+    // 890,880 keeps a system account rent-exempt under every rent schedule so far
+    Ok(tiles.div_ceil(wallets as u64) * SIG_FEE * 13 / 10 + 890_880 + 2 * SIG_FEE)
+}
+
+fn print_receipt(g: &Gguf, h: &Header) {
+    print_output(g, h);
+    let r = &h.receipt;
+    println!("manifest         {}", Address::new_from_array(r.manifest));
+    println!("gguf sha256      {}", hex::encode(r.gguf_sha256));
+    println!("completed slot   {}", r.completed_slot);
+}
+
+fn print_output(g: &Gguf, h: &Header) {
+    let r = &h.receipt;
+    let n = (r.prompt_len as usize, (r.prompt_len + r.n_out) as usize);
+    let text: String = r.tokens[n.0..n.1].iter().map(|&t| g.token_text(t)).collect();
+    println!("output tokens    {:?}", &r.tokens[n.0..n.1]);
+    println!("output text      {text:?}");
+    println!("logits sha256    {}", hex::encode(r.logits_sha256));
+    println!("tiles verified   {}", r.total_tiles);
+}
+
+async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], max_new: u32, nonce: Option<u64>) -> Result<()> {
+    load_manifest_key(&a.index_dir)?;
+    let chain = Chain::connect(&net, a.wallets).await?;
+    let nonce = match nonce {
+        Some(n) => n,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64,
+    };
+    chain.find_index(&ix).await?;
+    let before = chain.tx.get_balance(&chain.payer.pubkey()).await?;
+    // refuse before anything is created if the wallet cannot finish the job
+    let plan = *HostSession::new(g, &ix.cfg, tokens, max_new)?.head();
+    let slab = Regions::new(&ix.cfg, plan.positions()).bytes();
+    let rent = chain.read.rent(slab).await? + chain.read.rent(HEADER_SIZE).await? + LANES as u64 * chain.read.rent(LANE_SIZE).await?;
+    let need = rent + fund_per_payer(g, &ix, &plan, a.wallets)? * a.wallets as u64 + plan.positions() as u64 * 2_000 * SIG_FEE;
+    ensure!(before >= need, "wallet holds {} SOL but the session can need {}", sol(before), sol(need));
+    let s = chain.new_session(&ix, tokens, max_new, nonce).await?;
+    println!("session          {}", s.header);
+    println!("prompt tokens    {tokens:?}");
+    finish_session(&chain, a, g, &ix, s).await?;
+    if a.stop_after_phases.is_none() {
+        tokio::time::sleep(chain.stall).await;
+        let after = chain.tx.get_balance(&chain.payer.pubkey()).await?;
+        println!("net cost         {} SOL", sol(before.saturating_sub(after)));
+    }
+    Ok(())
+}
+
+async fn finish_session(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: Session) -> Result<()> {
+    let h = chain.head(&s).await?;
+    chain.fund(fund_per_payer(g, ix, &h, a.wallets)?).await?;
+    let t = Instant::now();
+    let done = crank(chain, a, g, ix, &s).await;
+    let done = match done {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("stopped: {e:#}\ncontinue with: resume --session {}", s.header);
+            return Err(e);
+        }
+    };
+    let st = &chain.stats;
+    println!(
+        "transactions     {} tiles, {} barriers, {} send errors, {:.0} s",
+        st.tile_txs.load(Ordering::Relaxed),
+        st.step_txs.load(Ordering::Relaxed),
+        st.send_errors.load(Ordering::Relaxed),
+        t.elapsed().as_secs_f64()
+    );
+    let h = chain.head(&s).await?;
+    if !done {
+        println!("left open        {}", s.describe(&h));
+        return Ok(());
+    }
+    chain.print_samples().await?;
+    print_receipt(g, &h);
+    let same = if a.check { Some(check_against_host(g, &h)) } else { None };
+    chain.close(&s, a.keep_receipt).await?;
+    chain.sweep().await?;
+    match same {
+        Some(r) => r,
+        None => Ok(()),
+    }
+}
+
+/// Repeats the session on the host engine and compares everything the receipt commits to.
+fn check_against_host(g: &Gguf, h: &Header) -> Result<()> {
+    let r = tokio::task::block_in_place(|| {
+        let mut host = HostSession::new(g, &h.cfg, &h.tokens[..h.prompt_len as usize], h.max_new)?;
+        host.run(&mut |_, _, _, _| {})
+    })?;
+    ensure!(
+        (r.tokens, r.n_out, r.logits_sha256, r.total_tiles)
+            == (h.receipt.tokens, h.receipt.n_out, h.receipt.logits_sha256, h.receipt.total_tiles),
+        "chain and host disagree: host tokens {:?}, logits {}",
+        r.tokens,
+        hex::encode(r.logits_sha256)
+    );
+    println!("host check       identical tokens, logits hash and tile count");
+    Ok(())
+}
+
+async fn freeze_index(net: Net, gguf: &Path, dir: &Path) -> Result<()> {
+    let g = Gguf::open(gguf)?;
+    let ix = Index::load(&g, &dir.join(INDEX_FILE))?;
+    load_manifest_key(dir)?;
+    let chain = Chain::connect(&net, 1).await?;
+    let manifest = chain.manifest(&ix).await?;
+    let (at, bump) = Address::find_program_address(&[INDEX_SEED, manifest.as_ref()], &chain.pid);
+    println!("index account    {at}");
+    println!("bound root       {}", hex::encode(ix.account([0; 32], 0).phase_root));
+    if !net.sends() {
+        println!("rent             {} SOL, permanent", sol(chain.read.rent(INDEX_SIZE).await?));
+        println!("dry run: nothing sent");
+        return Ok(());
+    }
+    let me = chain.payer.pubkey();
+    ensure!(me.to_bytes() == CANONICAL_PROTOCOL_AUTHORITY, "--payer must be the protocol authority");
+    let ixs = [Instruction {
+        program_id: chain.pid,
+        accounts: vec![
+            AccountMeta::new(me, true),
+            AccountMeta::new(at, false),
+            AccountMeta::new_readonly(manifest, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+        ],
+        data: client::freeze_index(&ix, bump),
+    }];
+    chain
+        .land("FreezeTensorIndex", &[&chain.payer], &ixs, client::FREEZE_CU, 4096, || async {
+            Ok(chain.read.accounts(&[at], Some(0)).await?[0].is_some())
+        })
+        .await?;
+    chain.find_index(&ix).await?;
+    println!("frozen");
+    Ok(())
+}
+
+#[derive(Default)]
+struct Cost {
+    /// Class -> transactions, compute units at their measured maximum, requested units.
+    classes: BTreeMap<&'static str, (u64, u64, u64)>,
+    phases: u64,
+    batches: u64,
+}
+
+impl Cost {
+    fn add(&mut self, class: &'static str, n: u64, cu: u32) {
+        let e = self.classes.entry(class).or_default();
+        e.0 += n;
+        e.1 += n * cu as u64;
+        e.2 += n * client::with_margin(cu) as u64;
+    }
+
+    fn tiles(&mut self, g: &Gguf, h: &Header, m: Mat) -> Result<()> {
+        let src = g.source(&h.cfg, h.stage.saturating_sub(1), m, h.emb_phase())?;
+        let n = match src.shape.kind {
+            Kind::Row => 1,
+            _ => (0..LANES as u32).map(|k| src.cut.lane_tiles(&src.shape, k) as u64).sum(),
+        };
+        let class = match src.ty {
+            12 => "StreamTile Q4_K",
+            14 => "StreamTile Q6_K",
+            0 => "StreamTile F32",
+            _ => "StreamTile other",
+        };
+        self.add(class, n, client::tile_cu(m, src.ty));
+        self.phases += 1;
+        Ok(())
+    }
+}
+
+/// Plays the crank against a virtual header and prices the exact transactions it would send. The
+/// host engine supplies what only the chain knows otherwise: routed experts and sampled tokens.
+async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32], max_new: u32) -> Result<()> {
+    println!("DRY RUN: nothing is sent");
+    println!("prompt tokens    {tokens:?}");
+    let begin = 10 + 32 * LANES + 32 * ix.depth() as usize;
+    let t = Instant::now();
+    let mut cost = Cost::default();
+    cost.add("CreateSlab + InitSession", 1, client::INIT_CU);
+    let mut host = HostSession::new(g, &ix.cfg, tokens, max_new)?;
+    let mut v = *host.head();
+    let at = |h: &Header| (h.tok, h.stage, h.pc);
+    tokio::task::block_in_place(|| -> Result<()> {
+        while v.mode != MODE_DONE {
+            let (steps, cu) = client::plan(&v, begin);
+            ensure!(!steps.is_empty(), "no step fits a transaction at {:?}", v.op());
+            cost.add("barrier (Advance + Begin)", 1, cu);
+            cost.batches += 1;
+            for step in steps {
+                let op = v.op();
+                match (step, op) {
+                    (Step::Begin { phase, .. }, Op::Mat(m)) => {
+                        cost.tiles(g, &v, m)?;
+                        v.mode = MODE_STREAM;
+                        v.ty = ix.types[phase as usize];
+                        continue;
+                    }
+                    (_, Op::Vec(VecOp::Route | VecOp::Finish)) => {
+                        while host.head().mode != MODE_DONE && at(host.head()) <= at(&v) {
+                            host.step()?;
+                        }
+                        if op == Op::Vec(VecOp::Finish) {
+                            v = *host.head();
+                            break;
+                        }
+                        v.selected = host.head().selected;
+                    }
+                    _ => {}
+                }
+                if v.chunk + 1 < v.chunks() {
+                    v.chunk += 1;
+                } else {
+                    v.step_done();
+                }
+            }
+        }
+        Ok(())
+    })?;
+    cost.add("CloseSession", 1, client::CLOSE_CU);
+    cost.add("fund payers", a.wallets.div_ceil(16) as u64, 24_000);
+    cost.add("sweep payers", a.wallets as u64, 1_500);
+    print_output(g, host.head());
+    println!("host run         {:.1} s", t.elapsed().as_secs_f64());
+
+    println!("\n{:<28} {:>10} {:>16} {:>16}", "transactions", "count", "CU", "CU requested");
+    let mut sum = (0u64, 0u64, 0u64);
+    for (k, c) in &cost.classes {
+        println!("{k:<28} {:>10} {:>16} {:>16}", c.0, c.1, c.2);
+        sum = (sum.0 + c.0, sum.1 + c.1, sum.2 + c.2);
+    }
+    println!("{:<28} {:>10} {:>16} {:>16}", "total", sum.0, sum.1, sum.2);
+    let streamed = v.receipt.total_tiles;
+    ensure!(
+        streamed == cost.classes.iter().filter(|c| c.0.starts_with("Stream")).map(|c| c.1 .0).sum::<u64>(),
+        "plan and engine disagree on the number of tiles"
+    );
+    // InitSession carries a second signature for the slab
+    let gross = (sum.0 + 1) * SIG_FEE;
+    println!("\nphases           {} in {} barrier transactions", cost.phases, cost.batches);
+    println!("gross fees       {} SOL (5,000 lamports per signature, no priority fee)", sol(gross));
+    println!("net of rebate    {} SOL if your own validator led every slot (half of each base fee is burned)", sol(gross / 2));
+
+    let slab = Regions::new(&v.cfg, v.positions()).bytes();
+    let read = Reader::new(&net.rpc)?;
+    let mut rent = [0u64; 5];
+    for (r, n) in rent.iter_mut().zip([slab, HEADER_SIZE, LANE_SIZE, INDEX_SIZE, RECEIPT_SIZE]) {
+        *r = read.rent(n).await?;
+    }
+    println!("refundable rent  {} SOL (slab {slab} bytes, header, {LANES} lanes)", sol(rent[0] + rent[1] + LANES as u64 * rent[2]));
+    println!("permanent rent   {} SOL once for the index, {} SOL per kept receipt", sol(rent[3]), sol(rent[4]));
+    println!("payer float      {} SOL, unused part returns in the sweep", sol(fund_per_payer(g, ix, &HostSession::new(g, &ix.cfg, tokens, max_new)?.head().clone(), a.wallets)? * a.wallets as u64));
+    let v = read.call("getRecentPerformanceSamples", json!([5])).await?;
+    let total = |k: &str| v.as_array().into_iter().flatten().filter_map(|s| s[k].as_f64()).sum::<f64>();
+    let (secs, slots) = (total("samplePeriodSecs"), total("numSlots"));
+    let slot = if slots > 0.0 { secs / slots } else { 0.4 };
+    let tx = sum.0 as f64;
+    println!("\nslot time        {:.0} ms now; the whole cluster lands {:.0} non-vote tx/s", slot * 1000.0, total("numNonVoteTransactions") / secs.max(1.0));
+    println!("duration at a landed rate of");
+    // each phase waits for its barrier and then for its last tile, about two slots together
+    let wait = cost.batches as f64 * 2.0 * slot;
+    for tps in [50.0, 100.0, 500.0, 1_000.0] {
+        println!("  {tps:>5.0} tx/s     {:>6.0} min ({:.0} sending, {:.0} in barriers)", (tx / tps + wait) / 60.0, tx / tps / 60.0, wait / 60.0);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: VminferCmd,
+    }
+
+    fn net(extra: &[&str]) -> Result<Net, clap::Error> {
+        let base = ["x", "close-session", "--session", "11111111111111111111111111111111"];
+        Cli::try_parse_from(base.iter().chain(extra)).map(|c| match c.cmd {
+            VminferCmd::CloseSession { net, .. } => net,
+            _ => unreachable!(),
+        })
+    }
+
+    #[test]
+    fn nothing_is_sent_unless_asked_for() {
+        assert!(!net(&[]).unwrap().sends());
+        assert!(!net(&["--dry-run"]).unwrap().sends());
+        assert!(net(&["--execute-mainnet"]).unwrap().sends());
+        for clash in [["--dry-run", "--execute-mainnet"], ["--dry-run", "--execute-local"], ["--execute-local", "--execute-mainnet"]] {
+            assert!(net(&clash).is_err(), "{clash:?}");
+        }
+    }
+
+    /// Any answer looks like Mainnet, and only `--execute-mainnet` may go past that.
+    async fn mainnet_lookalike() -> String {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route("/", post(|| async { Json(json!({"jsonrpc": "2.0", "id": 1, "result": MAINNET_GENESIS})) }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        url
+    }
+
+    #[tokio::test]
+    async fn execute_local_refuses_mainnet() {
+        let url = mainnet_lookalike().await;
+        let n = net(&["--execute-local", "--rpc", &url]).unwrap();
+        let e = Chain::connect(&n, 1).await.err().unwrap().to_string();
+        assert!(e.contains("refuses to send to Mainnet"), "{e}");
+    }
+
+    /// The planner must walk the whole schedule, with every transaction inside the limits.
+    #[test]
+    fn plans_cover_a_session_within_transaction_limits() {
+        let cfg = Cfg {
+            eps_q60: 1, n_layer: 40, n_embd: 2048, n_vocab: 248_320, hc: 4, hc_rank: 256, full_interval: 4,
+            n_head: 16, n_kv: 2, head_dim: 256, rope_dim: 64, rope_base: 10_000_000, d_conv: 4, d_state: 128,
+            k_heads: 16, v_heads: 32, n_expert: 256, n_used: 8, n_ff: 512, n_ff_sh: 512, qsa_top_k: 2048,
+            qsa_block: 4, eos: 248_046, reserved: [0; 4],
+        };
+        let mut h = view::<Header>(&[]).unwrap();
+        h.start(&cfg, &[1; 15], 1).unwrap();
+        h.selected = [3, 1, 4, 15, 92, 65, 35, 89];
+        let (mut begins, mut finished) = (0, false);
+        while !finished {
+            let (steps, cu) = client::plan(&h, 10 + 32 * LANES + 32 * 15);
+            assert!(!steps.is_empty() && client::with_margin(cu) < client::TX_CU);
+            for s in steps {
+                match s {
+                    Step::Begin { cursor, .. } => {
+                        assert_eq!(cursor, h.cursor());
+                        begins += 1;
+                        h.mode = MODE_STREAM;
+                        h.ty = if matches!(h.op(), Op::Mat(Mat::HcNorm(_) | Mat::AuxGdn | Mat::AuxQsa | Mat::Conv | Mat::Router)) { 0 } else { 12 };
+                    }
+                    Step::Advance { cursor, lanes } => {
+                        assert_eq!((cursor, lanes), (h.cursor(), h.mode == MODE_STREAM));
+                        if h.op() == Op::Vec(VecOp::Finish) {
+                            finished = true;
+                        } else if h.chunk + 1 < h.chunks() {
+                            h.chunk += 1;
+                        } else {
+                            h.step_done();
+                        }
+                    }
+                }
+            }
+        }
+        // the head's matrices only run at the last of the 15 positions
+        assert!(begins > 15 * 1_200 && begins < 15 * 1_235, "{begins}");
+    }
+}

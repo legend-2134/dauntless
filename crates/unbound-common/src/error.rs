@@ -37,4 +37,7 @@ pub enum CommonError {
 
     #[error("dead-drop encryption/decryption failed: {0}")]
     DeadDrop(String),
+
+    #[error("vminfer: {0}")]
+    Vminfer(String),
 }

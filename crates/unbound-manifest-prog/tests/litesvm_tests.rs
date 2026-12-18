@@ -451,6 +451,7 @@ fn m10_opsec_zero_string_scan_across_all_sbpfv3_binaries() {
         "unbound_reflex_prog.so",
         "unbound_oracle_prog.so",
         "unbound_propamm_prog.so",
+        "unbound_vminfer_prog.so",
     ];
     for bin in binaries {
         let path = deploy_dir.join(bin);

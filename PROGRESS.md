@@ -30,6 +30,7 @@
 | **M10** | Anti-Sniper OpSec Cloak, Zero-String `.so` Hardening & Offline Validator Drill | DONE | 3 `.so` OpSec-clean (`Flags: 0x3`), 26 Rust + 4 Py + 4 Vitest + 7 routes + live offline `solana-test-validator` drill passed |
 | **M11** | `DAUNTLESS-PROPAMM` Open-Weight Darwinian Neural Market Maker | DONE (pre-Mainnet) | 60 Rust + 35 Py + 201 Vitest + 8 routes; 50-swap LiteSVM exact parity; offline Agave drill (WSOL + USDC) passed; Mainnet `--dry-run` only |
 | **M11** | `DAUNTLESS` Rebrand, Dual-World Galaxy + `#000000` Sideview Site & Guarded Mainnet Launcher | DONE | 26 Rust (0 warnings, `"dauntless"` OpSec scan clean) + 4 Py + 4 Vitest + 7 Next.js routes (`/` = 18.1 kB, lazy wallet chunk) + 7 scripts + `mainnet_launch.sh --dry-run` passed |
+| **VMINFER** | 100% in-VM `sBPFv3` inference of ARK #0001 (`V0`-`V5`) | DONE (local; not deployed) | One real 40-layer token in a local validator, 661,813 tiles, bit-identical to the host engine; LiteSVM 5/5; Mainnet `--dry-run` only |
 
 ---
 
@@ -468,3 +469,158 @@ Design and changelog: `PROPAMM_V2_UPGRADE_SPEC.md`. In-place program upgrade plu
 - Rollback: recenter to `virtual_quote_offset = 0` (already the case), then
   `solana program deploy deploy/propamm/v1_6c866713.so --program-id 9hdUf…pbpy` with the deployer key. Gen #0001
   remains in brain slot 1.
+
+## DAUNTLESS-VMINFER (2026-12-17): ARK #0001 generates tokens inside the Solana VM
+
+Status: V0-V5 done on `Qwen-Hub`. Nothing was sent to Mainnet, nothing is committed. The program is not deployed
+and the index is not frozen on Mainnet; both need operator keys.
+
+### V0: disk, model, graph
+- `df -h`: `/` 40 GB free (96% used), `/mnt/archive` 7.9 TB free. All caches and ledgers live under
+  `/mnt/archive/dauntless-vminfer/` (`chattr +C`).
+- GGUF: 21,428,825,280 bytes, sha256 `9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0` (PASS,
+  equals the frozen ManifestPDA `56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66`).
+- 875 tensors: Q4_K 453, Q6_K 81, F32 321, BF16 20. No MTP weights and no per-layer embeddings in the file.
+- Op order checked against llama.cpp `qwen4exp.cpp` (`inspect-gguf-graph`, then activation dumps in V1).
+
+State machine of one position. "Phase" = one streamed matrix; everything else is an `AdvanceBarrier` step.
+
+| Stage | Steps |
+| :--- | :--- |
+| 0 embedding | Embed row -> 4 residual streams |
+| each block, twice (attention, FFN) | RmsRes x4, HcNorm, HcDown, LoInj, HcUp, MixGate x4 ... block ..., Combine x4 |
+| 30 delta-net blocks | QkvGate, BetaAlpha, ConvPrep, Conv, AuxGdn, GdnK, GdnV, SsmOut |
+| 10 attention blocks (every 4th) | Q, K, V, AuxQsa, KvPush, AttnHead x16, AttnOut |
+| 40 MoE blocks | Router, Route (top 8 of 256, on chain), ShGateUp, SwiGlu, ShDown, Accum, then 8 x (ExpGateUp, SwiGlu, ExpDown, Accum) |
+| 41 head | gated residual, LmHead x31 segments, Finish (argmax, receipt) |
+
+| Weights streamed for one token | Phases | Tiles | Bytes |
+| :--- | ---: | ---: | ---: |
+| token_embd row | 1 | 1 | 1,152 |
+| gated residual | 243 | 62,676 | 206,214,144 |
+| gated delta net | 150 | 196,672 | 663,230,976 |
+| router | 40 | 25,120 | 84,213,760 |
+| shared expert | 80 | 23,040 | 76,185,600 |
+| routed experts | 640 | 184,320 | 609,484,800 |
+| sparse attention | 50 | 45,824 | 154,996,736 |
+| lm_head | 31 | 124,160 | 417,177,600 |
+| **total** | **1,235** | **661,813** | **2,211,504,768** |
+
+### V1: integer engine (`crates/unbound-common/src/vminfer/`)
+- `no_std`, no floats: Q24 activations, 20-bit block-scaled phase inputs, exact 128-bit accumulators. The host runner,
+  index builder and program all call the same code.
+- Parity with llama.cpp on CPU (`CUDA_VISIBLE_DEVICES=""`), greedy:
+
+| Prompt | llama.cpp | Integer engine | Logits cosine per step | Lowest residual cosine |
+| :--- | :--- | :--- | :--- | :--- |
+| token 760 ("The") | ` following` | same | 0.999450 | 0.997853 |
+| "Hello" | `,` ` I` `'m` | same (3/3) | 0.998749, 0.998662, 0.999303 | 0.998026 |
+| "The capital of France is" | ` Paris` `.` ` The` | same (3/3) | 0.998382, 0.997093, 0.997497 | 0.982828 |
+
+- Seven greedy tokens are evidence of parity, not proof for every prompt. Close calls can flip: expert choices
+  agree with llama.cpp in 2,119 of 2,208 cases on the third prompt.
+- `cargo test -p unbound-common`: 28 unit tests + 9 vminfer tests. They cover scalar functions (max error 3e-6), exact
+  `isqrt`, all F16 values, every kernel against independent float decoders in random tile order, and a full synthetic model against
+  an f64 forward pass (residual cosine 0.999999998). One test found a real saturation bug in `acc_round`, fixed.
+
+### V2: program `unbound-vminfer-prog`
+- `./scripts/build_all_sbf.sh`: `Flags: 0x3`, no stack warnings, 144,408 bytes,
+  sha256 `a275ceac6e72e00c5271f72634d793a8097ae8470dbdfa3da5235290c35e9346`. Zero-string scan extended and clean.
+- The four older programs and two mocks are byte-identical to before (propamm = `5e37d1ed…`, the live Mainnet hash). That needs the script's own
+  PATH: the `cargo-build-sbf` in `~/.local/bin` produces different bytes than the one in `~/.cargo/bin`.
+- Index of the real model: 21,135 phases, depth 15, tree root
+  `d7850b39b2f25a28ab378193dce221ff4721daabb5e64e5d2a6baa1903b6906f`, bound root (stored in the PDA)
+  `0d58cc0391d3f6fa86df964e7e233ab12efc8fecd1a7d5614334963efe672fc5`.
+- The program proves every tile against the frozen root. That the root belongs to the manifest's GGUF is asserted by the
+  protocol authority at freeze time; anyone can check it with `dauntless vminfer verify-index`.
+- Found in review and fixed: `CreateAccount` fails on an address that already holds lamports, so anyone could have blocked
+  the predictable index PDA with 1 lamport. Covered by `prefunded_addresses_cannot_block_creation`.
+
+### V3: LiteSVM (`cargo test -p unbound-vminfer-prog`: 5 passed, plus the real-model profile)
+- Synthetic model, 3 prompt + 3 generated tokens, tiles shuffled over 32 lanes, 10% replayed: header and slab equal the host after
+  each of 384 steps. Output `[91, 279, 399]`.
+- Rejected: flipped weight bits, flipped proof bit, wrong lane, wrong lane account, wrong index, short tile, unselected expert, expert out
+  of turn, early barrier with one tile missing, stale cursor, foreign slab, stranger closing, receipt for an unfinished run, unfrozen manifest,
+  wrong authority, second freeze, changed geometry, reused slab. Close returns every lamport, also mid-run.
+
+Measured with the real 40-layer geometry and real tiles (`real_geometry_compute_units`, 16 s):
+
+| Instruction | Average CU | Max CU |
+| :--- | ---: | ---: |
+| StreamTile Q4_K (full tile) | 42,000-54,200 | 54,171 |
+| StreamTile Q6_K | 63,800-64,700 | 64,707 |
+| StreamTile F32 (router / conv / norms) | 1,100-39,000 | 65,816 |
+| StreamTile embedding (one per position) | 206,646 | 206,646 |
+| BeginPhase | 45,657 | 182,495 |
+| AdvanceBarrier, first position | 926-185,700 | 187,899 |
+| AdvanceBarrier, position 15 (longest session) | - | 238,494 |
+| FreezeTensorIndex / InitSession / CloseSession | 3,740 / 47,495 / 5,198 | - |
+
+### V4: CLI and the local validator proof
+- `dauntless vminfer build-index | verify-index | freeze-index | run | resume | close-session | tokenize`. All progress is on chain
+  (header cursor, lane bitmaps), so `resume` only needs the session address.
+- The tokenizer reads the GGUF vocabulary; 6 of 6 test strings equal the live server's `/tokenize`.
+- `scripts/local_ark0001_vminfer_proof.sh` (`--mini` for a 30 s self-test):
+
+| Local `solana-test-validator`, ARK #0001, prompt token 760 | Result |
+| :--- | :--- |
+| Output | token 2614 ` following`, logits sha256 `737e27cdb7deb38e7ac628624a22f994666d0418a85bc2e9de3f6742c1c36fc2` |
+| Compared with the host engine | identical tokens, logits hash and tile count |
+| Tiles verified | 661,813 (662,128 sent, 315 resends) |
+| Barrier transactions | 1,267, up to 20 instructions and 1,041,774 CU each |
+| Wall time | 285 s, about 2,400 tiles/s, including one interruption and `resume` |
+| Refund | all 34 scratch accounts gone, 100% of their lamports returned, 128 fee payers at 0 |
+| Left on chain | frozen index (128 bytes) and receipt (192 bytes) |
+
+- The full proof ran twice (329 s with a pre-release binary, 285 s with `a275ceac…`). CU charged by the validator, read back with
+  `maxSupportedTransactionVersion: 1`, match the LiteSVM profile.
+- Two bugs only showed up against the validator, both fixed: fee payers rotated from zero in every phase and ran dry, and the CU limit of the
+  embedding tile was too low. A tile that can only fail now stops the run instead of being resent.
+- Closing an abandoned session with `close-session` is drilled in the `--mini` run. `verify-index` on the real file: match.
+
+### V5: regression
+- `cargo test --workspace`: 155 passed, 0 failed, 1 ignored (the real-model profile, run separately). The 3 CLI tests added
+  afterwards also pass.
+- `pytest python/forge`: 39 passed. `npm run typecheck`, `npm run test` (300 passed), `npm run build`: OK.
+- `node`, `llama-server`, `sd-server` and the other services kept running; no GPU was used.
+
+### Mainnet Execution Cost & Timing Report
+From `dauntless vminfer run` in dry-run mode, with Mainnet rent and slot time read live:
+
+| | 1-token prompt, 1 new token | 5-token prompt, 1 new token |
+| :--- | ---: | ---: |
+| Output | ` following` | ` Paris` |
+| Positions evaluated | 1 | 5 |
+| StreamTile transactions | 661,813 | 2,809,481 |
+| Barrier transactions | 1,266 | 6,240 |
+| All transactions | 663,217 | 2,815,859 |
+| Compute units | 39.0 billion | 162.8 billion |
+| **Gross fee** (5,000 lamports per signature, no priority fee) | **3.316 SOL** | **14.079 SOL** |
+| Net if your own validator led every slot (half of base fees is burned) | 1.658 SOL | 7.040 SOL |
+| Refundable rent | 3.654 SOL | 11.779 SOL |
+| Payer float, rest returns in the sweep | 4.418 SOL | 21.625 SOL |
+| Duration at 100 / 500 landed tx/s | 2.0 h / 31 min | 8.6 h / 2.3 h |
+
+- One-time: program rent 0.373 SOL (non-upgradeable size; more with `--max-len`), index rent 0.000659 SOL. Receipt 0.000824 SOL each.
+- The whole cluster currently lands about 1,600 non-vote tx/s. One token at 500 tx/s would be a third of all Mainnet traffic for half an hour.
+  Expect priority fees and public RPC rate limits; real cost will be above the base fee shown.
+- A wallet for the 1-token run needs about 8.1 SOL, of which about 4.8 SOL comes back.
+
+Before the first run the operator has to deploy the program and run
+`dauntless vminfer freeze-index --program-id <ID> --payer <AUTHORITY.json> --gguf <GGUF> --index-dir <DIR> --execute-mainnet`. Then one command:
+
+```
+dauntless vminfer run --execute-mainnet --rpc <RPC> --program-id <ID> --payer <PAYER.json> \
+  --gguf /mnt/archive/dauntless-forge/unbound-forge/unbound-35b-q4_k_m.gguf \
+  --index-dir /mnt/archive/dauntless-vminfer/ark0001-index \
+  --prompt-tokens 760 --max-new-tokens 1 --check --keep-receipt
+```
+
+### Differences from the mission text
+- Tile proofs go up to 8 nodes (mission: 4-7) for the two largest matrices; the transactions still fit in 4,096 bytes.
+- Activations are 20-bit integers rather than ggml's Q8_K, so logits are close to llama.cpp, not equal. "Bit for bit" refers to program vs. host engine.
+- The sparse-attention indexer weights (20 BF16 tensors) are not streamed. They only choose among blocks beyond 2,048 tokens;
+  a session holds at most 16, so every block is always selected. `Cfg::valid` enforces this.
+- In the local proof the index account is preloaded. Its bytes come from running the real `FreezeTensorIndex` in LiteSVM without signature checks,
+  because the authority's key stays out of drills. The validator ran 50 ms slots (`--ticks-per-slot 8`).
+- Implementation was not delegated to flash-code: the local model stopped after 6 tokens on the first attempt.

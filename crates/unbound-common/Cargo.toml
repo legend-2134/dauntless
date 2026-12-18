@@ -6,7 +6,12 @@ license.workspace = true
 
 [features]
 default = ["std"]
+# Pure-integer in-VM inference core. Off for the other on-chain programs so their
+# reproducible .so hashes do not move.
+vminfer = []
 std = [
+    "vminfer",
+    "dep:memmap2",
     "dep:bs58",
     "dep:chacha20poly1305",
     "dep:ed25519-dalek",
@@ -26,6 +31,7 @@ bs58 = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
+memmap2 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -48,4 +54,14 @@ required-features = ["std"]
 [[bin]]
 name = "unbound-reflex-verify"
 path = "src/bin/unbound_reflex_verify.rs"
+required-features = ["std"]
+
+[[bin]]
+name = "inspect-gguf-graph"
+path = "src/bin/inspect_gguf_graph.rs"
+required-features = ["std"]
+
+[[bin]]
+name = "vminfer-parity"
+path = "src/bin/vminfer_parity.rs"
 required-features = ["std"]
