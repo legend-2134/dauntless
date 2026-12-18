@@ -644,3 +644,16 @@ dauntless vminfer run --execute-mainnet --rpc <RPC> --program-id <ID> --payer <P
 - 12-word preview (CPU, `CUDA_VISIBLE_DEVICES=""`): 11/12 match llama.cpp; Crypto differs (ours "zo" 11.54 vs
   " is" 11.46; llama " is" 11.50 vs "zo" 11.21). Solana, Sovereign and Unstoppable are not one token; replaced by
   Genesis, Proof, Infinity.
+
+### Mainnet word and deploy prep (2026-12-17, 0 SOL)
+- No spelling of "dauntless" is one token: `dauntless`/`Dauntless`/` dauntless`/` Dauntless` are 3, `DAUNTLESS` 3,
+  `Daunt`/`daunt` 2. Both engines agree on all 7: `Daunt` -> "less" (lead 2.99 ours, 3.48 llama.cpp), `daunt` ->
+  "less", the four full spellings -> " task" (` Dauntless` -> " "), `DAUNTLESS` -> ",".
+- Fees (Mainnet dry run): 1 prompt token 3.316 SOL, 2 tokens 6.007 SOL (1,201,365 tx), 3 tokens 8.698 SOL (1,739,513 tx).
+- `unbound_vminfer_prog.so` sha256 `e1deff1f8e3f225153e1f36ee5fd417acc6533c4bc8ad0e614231f2ff9517062` built with
+  `scripts/build_all_sbf.sh` at two different paths (same bytes; PropAMM from the same build = live `5e37d1ed`).
+  Zero-string scan passes (0 x "dauntless", "unbound", "qwen", "gguf", home paths). Program id
+  `wfpDbkSXHM1L6DCzWGVacGmRn7Xw16HzN3R3XVT6Y5J` (unused on Mainnet), keypair backed up to `~/.dauntless-keys/` (600).
+- RPC pool (`Endpoints` in vminfer.rs): rate-limited endpoints rest 2 s doubling to 60 s, ones answering "max usage
+  reached" / 401-403 are dropped for the run, pace = 10/s x usable endpoints, all dropped = resumable stop. Tested
+  against mock endpoints; full local proof PASS again.

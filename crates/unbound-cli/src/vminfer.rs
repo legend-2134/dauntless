@@ -19,7 +19,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -27,7 +27,8 @@ use std::{
 use tokio::sync::Semaphore;
 use unbound_blaster::{
     derive_ephemeral_wallets, fund_ephemeral_wallets, load_keypair_file, sweep_ephemeral_wallets,
-    RpcTransport, TxTransport,
+    transport::{BoxFuture, TxStatus},
+    TxTransport,
 };
 use unbound_common::{
     onchain::CANONICAL_PROTOCOL_AUTHORITY,
@@ -161,7 +162,8 @@ pub struct CrankArgs {
     /// Run the host engine too and require the same tokens and logits hash.
     #[arg(long)]
     check: bool,
-    /// Sends per second over all RPC endpoints. Default on Mainnet: 10 per endpoint.
+    /// Sends per second per usable RPC endpoint (Mainnet; default 10). Endpoints that rate-limit
+    /// rest and ones out of credits are dropped, and the total follows.
     #[arg(long)]
     send_rate: Option<f64>,
     /// Close without leaving the permanent receipt account (it is kept by default).
@@ -322,40 +324,233 @@ struct AccountData {
     data: Vec<u8>,
 }
 
-/// Account reads over JSON-RPC, trying each endpoint in turn.
-struct Reader {
+/// The RPC endpoints of a run, shared by reads and sends. An endpoint that rate-limits rests
+/// (2 s, doubling up to 60 s); one that is out of credits or refuses its key is dropped for the
+/// rest of the run, and the session goes on with the others. With none left the run stops, and
+/// `resume` continues it. Endpoints carry API keys, so messages name them by position only.
+struct Endpoints {
     urls: Vec<String>,
+    health: std::sync::Mutex<Vec<Health>>,
+    rr: AtomicUsize,
     http: reqwest::Client,
+}
+
+#[derive(Clone, Default)]
+struct Health {
+    rest_until: Option<Instant>,
+    strikes: u32,
+    dropped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    /// The endpoint answered (possibly with a JSON-RPC error about the request itself).
+    Good,
+    /// Rate limited.
+    Busy,
+    /// Out of credits, or the key is refused: no use for the rest of the run.
+    Dead,
+    /// Network error or server error.
+    Flaky,
+}
+
+/// How an endpoint answered. Helius answers 429 both for its rate limit and, with "max usage
+/// reached", for exhausted credits, so the message decides. For a 2xx answer only the JSON-RPC
+/// error message counts, never account data.
+fn verdict(status: u16, message: &str) -> Verdict {
+    let m = message.to_ascii_lowercase();
+    let out_of_credits = ["max usage", "credits", "quota", "api key", "unauthorized", "forbidden"].iter().any(|w| m.contains(w));
+    match status {
+        401..=403 => Verdict::Dead,
+        _ if out_of_credits => Verdict::Dead,
+        429 => Verdict::Busy,
+        200..=299 if m.contains("rate limit") || m.contains("too many requests") => Verdict::Busy,
+        200..=299 => Verdict::Good,
+        _ => Verdict::Flaky,
+    }
+}
+
+impl Endpoints {
+    fn new(rpc: &str) -> Result<Self> {
+        let urls: Vec<String> = rpc.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        ensure!(!urls.is_empty(), "no RPC endpoint");
+        Ok(Self {
+            health: std::sync::Mutex::new(vec![Health::default(); urls.len()]),
+            urls,
+            rr: AtomicUsize::new(0),
+            http: reqwest::Client::builder().timeout(Duration::from_secs(20)).pool_max_idle_per_host(256).build()?,
+        })
+    }
+
+    /// Endpoints neither dropped nor resting.
+    fn usable(&self) -> usize {
+        let now = Instant::now();
+        self.health.lock().unwrap().iter().filter(|h| !h.dropped && h.rest_until.is_none_or(|t| t <= now)).count()
+    }
+
+    /// The next endpoint in turn that may be used now; if all live ones rest, waits for the first.
+    async fn ready(&self) -> Result<usize> {
+        let (i, wait) = {
+            let hs = self.health.lock().unwrap();
+            let now = Instant::now();
+            let n = hs.len();
+            let start = self.rr.fetch_add(1, Ordering::Relaxed);
+            let live = (0..n).map(|k| (start + k) % n).filter(|&k| !hs[k].dropped);
+            match live.clone().find(|&k| hs[k].rest_until.is_none_or(|t| t <= now)) {
+                Some(k) => (k, None),
+                None => match live.min_by_key(|&k| hs[k].rest_until) {
+                    Some(k) => (k, hs[k].rest_until),
+                    None => bail!(
+                        "all {n} RPC endpoints are dropped (out of credits or key refused). The session is safe on chain: \
+                         add credits or keys, then run `resume`"
+                    ),
+                },
+            }
+        };
+        if let Some(t) = wait {
+            tokio::time::sleep_until(t.into()).await;
+        }
+        Ok(i)
+    }
+
+    fn mark(&self, i: usize, v: Verdict) {
+        let mut hs = self.health.lock().unwrap();
+        let h = &mut hs[i];
+        match v {
+            Verdict::Good => {
+                h.strikes = 0;
+                h.rest_until = None;
+            }
+            Verdict::Busy | Verdict::Flaky => {
+                h.strikes = (h.strikes + 1).min(6);
+                h.rest_until = Some(Instant::now() + Duration::from_secs(2 << (h.strikes - 1)).min(Duration::from_secs(60)));
+            }
+            Verdict::Dead if !h.dropped => {
+                h.dropped = true;
+                let left = hs.iter().filter(|h| !h.dropped).count();
+                eprintln!("RPC endpoint #{} dropped for the rest of the run (out of credits or key refused); {left} left", i + 1);
+            }
+            Verdict::Dead => {}
+        }
+    }
+
+    /// One request to endpoint `i`, judged and recorded.
+    async fn call_on(&self, i: usize, method: &str, params: &Value) -> Result<Value> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let sent = self.http.post(&self.urls[i]).json(&body).send().await;
+        let (status, text) = match sent {
+            Ok(r) => (r.status().as_u16(), r.text().await.unwrap_or_default()),
+            Err(e) => {
+                self.mark(i, Verdict::Flaky);
+                bail!("{method} on endpoint #{}: {}", i + 1, e.without_url());
+            }
+        };
+        let v: Option<Value> = serde_json::from_str(&text).ok();
+        let message = match &v {
+            Some(v) if (200..300).contains(&status) => v.get("error").map(|e| e.to_string()).unwrap_or_default(),
+            _ => text.chars().take(300).collect(),
+        };
+        let judged = verdict(status, &message);
+        self.mark(i, judged);
+        match (judged, v) {
+            (Verdict::Good, Some(v)) if v.get("error").is_none() => Ok(v["result"].clone()),
+            (Verdict::Good, Some(_)) => bail!("{method} on endpoint #{}: {}", i + 1, message.chars().take(300).collect::<String>()),
+            _ => bail!("{method} on endpoint #{}: HTTP {status} {}", i + 1, message.chars().take(160).collect::<String>()),
+        }
+    }
+
+    /// A read, retried over the endpoints.
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let n = self.urls.len();
+        let mut last = anyhow!("no RPC endpoint");
+        for attempt in 0..4 * n {
+            let i = self.ready().await?;
+            match self.call_on(i, method, &params).await {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e,
+            }
+            if attempt % n == n - 1 {
+                tokio::time::sleep(Duration::from_millis(150 << (attempt / n))).await;
+            }
+        }
+        Err(last)
+    }
+
+    /// One send attempt on the next usable endpoint; callers resend what does not land.
+    async fn send(&self, wire: &[u8]) -> Result<String> {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(wire);
+        let i = self.ready().await?;
+        let r = self.call_on(i, "sendTransaction", &json!([b64, {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}])).await?;
+        r.as_str().map(str::to_string).context("sendTransaction answered without a signature")
+    }
+}
+
+/// Funding and sweeping the fee payers go through the same endpoints.
+impl TxTransport for Endpoints {
+    fn get_latest_blockhash(&self) -> BoxFuture<'_, Result<Hash>> {
+        Box::pin(async move {
+            let v = self.call("getLatestBlockhash", json!([{"commitment": "confirmed"}])).await?;
+            Ok(v["value"]["blockhash"].as_str().context("no blockhash")?.parse()?)
+        })
+    }
+
+    fn get_slot(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move { self.call("getSlot", json!([{"commitment": "processed"}])).await?.as_u64().context("bad slot") })
+    }
+
+    fn get_balance(&self, key: &Address) -> BoxFuture<'_, Result<u64>> {
+        let key = key.to_string();
+        Box::pin(async move {
+            self.call("getBalance", json!([key, {"commitment": "confirmed"}])).await?["value"].as_u64().context("bad balance")
+        })
+    }
+
+    fn send_txv1_wire(&self, wire: &[u8]) -> BoxFuture<'_, Result<solana_signature::Signature>> {
+        let wire = wire.to_vec();
+        Box::pin(async move { Ok(self.send(&wire).await?.parse()?) })
+    }
+
+    /// Batches of 256, the most one call takes.
+    fn get_signature_statuses(&self, sigs: &[solana_signature::Signature]) -> BoxFuture<'_, Result<Vec<TxStatus>>> {
+        let sigs: Vec<String> = sigs.iter().map(|s| s.to_string()).collect();
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(sigs.len());
+            for part in sigs.chunks(256) {
+                let v = self.call("getSignatureStatuses", json!([part, {"searchTransactionHistory": false}])).await?;
+                for st in v["value"].as_array().context("bad getSignatureStatuses answer")? {
+                    out.push(if st.is_null() {
+                        TxStatus::Pending
+                    } else if !st["err"].is_null() {
+                        TxStatus::Failed
+                    } else if matches!(st["confirmationStatus"].as_str(), Some("confirmed" | "finalized")) {
+                        TxStatus::Confirmed { slot: st["slot"].as_u64().unwrap_or(0) }
+                    } else {
+                        TxStatus::Pending
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_leader_schedule_slots(&self, _: &Address) -> BoxFuture<'_, Result<Option<(u64, Vec<u64>)>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Account reads over the run's endpoints.
+struct Reader {
+    ep: Arc<Endpoints>,
 }
 
 impl Reader {
     fn new(rpc: &str) -> Result<Self> {
-        let urls = rpc.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        Ok(Self { urls, http: reqwest::Client::builder().timeout(Duration::from_secs(20)).build()? })
+        Ok(Self { ep: Arc::new(Endpoints::new(rpc)?) })
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let mut last = anyhow!("no RPC endpoint");
-        for round in 0..4u64 {
-            for (i, url) in self.urls.iter().enumerate() {
-                // endpoints may carry API keys, so errors name them by position
-                let r = async {
-                    let r = self.http.post(url).json(&body).send().await.map_err(|e| e.without_url())?;
-                    let v: Value = r.error_for_status().map_err(|e| e.without_url())?.json().await.map_err(|e| e.without_url())?;
-                    match v.get("error") {
-                        Some(e) => bail!("{e}"),
-                        None => Ok(v["result"].clone()),
-                    }
-                };
-                match r.await {
-                    Ok(v) => return Ok(v),
-                    Err(e) => last = anyhow!("{method} on endpoint {i}: {e}"),
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(150 << round)).await;
-        }
-        Err(last)
+        self.ep.call(method, params).await
     }
 
     async fn accounts(&self, keys: &[Address], len: Option<usize>) -> Result<Vec<Option<AccountData>>> {
@@ -462,7 +657,6 @@ impl Stats {
 
 struct Chain {
     read: Reader,
-    tx: Arc<RpcTransport>,
     pid: Address,
     payer: Keypair,
     payers: Vec<Keypair>,
@@ -478,27 +672,29 @@ struct Chain {
     log: std::sync::Mutex<Option<(PathBuf, std::fs::File)>>,
 }
 
-/// Spreads sends evenly over time. RPC providers refuse sends above a per-key rate (measured on
-/// the configured Helius keys: about 10-14 per second each), and a refused send only costs time.
+/// Spreads sends evenly over time: `per_key` sends per second for each endpoint usable now, so
+/// the rate follows the endpoints that rest or are dropped. RPC providers refuse sends above a
+/// per-key rate (measured on the configured Helius keys: about 10-14 per second each).
 struct Pace {
-    every: Duration,
+    per_key: f64,
+    ep: Arc<Endpoints>,
     next: tokio::sync::Mutex<Instant>,
 }
 
 impl Pace {
-    fn new(per_sec: f64) -> Self {
-        let every = if per_sec > 0.0 { Duration::from_secs_f64(1.0 / per_sec) } else { Duration::ZERO };
-        Self { every, next: tokio::sync::Mutex::new(Instant::now()) }
+    fn new(per_key: f64, ep: Arc<Endpoints>) -> Self {
+        Self { per_key, ep, next: tokio::sync::Mutex::new(Instant::now()) }
     }
 
     async fn wait(&self) {
-        if self.every.is_zero() {
+        if self.per_key <= 0.0 {
             return;
         }
+        let every = Duration::from_secs_f64(1.0 / (self.per_key * self.ep.usable().max(1) as f64));
         let at = {
             let mut n = self.next.lock().await;
             let at = (*n).max(Instant::now());
-            *n = at + self.every;
+            *n = at + every;
             at
         };
         tokio::time::sleep_until(at.into()).await;
@@ -521,7 +717,7 @@ impl Chain {
                 reqwest::Url::parse(u).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
             };
             ensure!(
-                read.urls.iter().all(|u| ["127.0.0.1", "localhost", "[::1]"].contains(&host(u).as_str())),
+                read.ep.urls.iter().all(|u| ["127.0.0.1", "localhost", "[::1]"].contains(&host(u).as_str())),
                 "--execute-local only talks to this machine"
             );
             ensure!(genesis != MAINNET_GENESIS, "--execute-local refuses to send to Mainnet");
@@ -543,8 +739,7 @@ impl Chain {
         program_bytes += read.accounts(&[pid], None).await?.remove(0).map_or(0, |a| a.data.len()) as u32;
         Ok(Self {
             payers: derive_ephemeral_wallets(&payer, wallets),
-            tx: Arc::new(RpcTransport::new(rpc.clone(), None)),
-            pace: Pace::new(if net.execute_local { 0.0 } else { send_rate.unwrap_or(10.0 * read.urls.len() as f64) }),
+            pace: Pace::new(if net.execute_local { 0.0 } else { send_rate.unwrap_or(10.0) }, read.ep.clone()),
             read,
             pid,
             payer,
@@ -567,7 +762,7 @@ impl Chain {
                 return Ok(h);
             }
         }
-        match self.tx.get_latest_blockhash().await {
+        match self.read.ep.get_latest_blockhash().await {
             Ok(h) => {
                 *c = Some((h, Instant::now()));
                 Ok(h)
@@ -633,7 +828,7 @@ impl Chain {
         for _ in 0..20 {
             let wire = self.compile(signers, ixs, cu, data, self.blockhash().await?)?;
             self.pace.wait().await;
-            let sent = self.tx.send_txv1_wire(&wire).await;
+            let sent = self.read.ep.send(&wire).await;
             match &sent {
                 Ok(sig) => tried.push(sig.to_string()),
                 Err(_) => drop(self.stats.send_errors.fetch_add(1, Ordering::Relaxed)),
@@ -845,7 +1040,7 @@ impl Chain {
             if low.is_empty() {
                 return Ok(());
             }
-            fund_ephemeral_wallets(&*self.tx, &self.payer, &low, each).await?;
+            fund_ephemeral_wallets(&*self.read.ep, &self.payer, &low, each).await?;
             tokio::time::sleep(self.stall).await;
         }
         bail!("could not fund all fee payers")
@@ -862,7 +1057,7 @@ impl Chain {
                 println!("fee payers       {} swept to 0 lamports, {} SOL returned", keys.len(), sol(back));
                 return Ok(());
             }
-            back = back.max(sweep_ephemeral_wallets(&*self.tx, &self.payers, &self.payer.pubkey()).await?.0);
+            back = back.max(sweep_ephemeral_wallets(&*self.read.ep, &self.payers, &self.payer.pubkey()).await?.0);
         }
         bail!("fee payers still hold lamports; run close-session or resume again to sweep")
     }
@@ -1032,9 +1227,9 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
                 let class = class.clone();
                 let permit = gate.clone().acquire_owned().await?;
                 chain.pace.wait().await;
-                let (tx, stats) = (chain.tx.clone(), chain.stats.clone());
+                let (ep, stats) = (chain.read.ep.clone(), chain.stats.clone());
                 tokio::spawn(async move {
-                    match tx.send_txv1_wire(&wire).await {
+                    match ep.send(&wire).await {
                         Ok(sig) => stats.sample(&class, sig),
                         Err(_) => drop(stats.send_errors.fetch_add(1, Ordering::Relaxed)),
                     }
@@ -1220,7 +1415,7 @@ async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], 
         None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64,
     };
     chain.find_index(&ix).await?;
-    let before = chain.tx.get_balance(&chain.payer.pubkey()).await?;
+    let before = chain.read.ep.get_balance(&chain.payer.pubkey()).await?;
     // refuse before anything is created if the wallet cannot finish the job
     let plan = *HostSession::new(g, &ix.cfg, tokens, max_new)?.head();
     let slab = Regions::new(&ix.cfg, plan.positions()).bytes();
@@ -1235,7 +1430,7 @@ async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], 
     finish_session(&chain, a, g, &ix, s).await?;
     if a.stop_after_phases.is_none() {
         tokio::time::sleep(chain.stall).await;
-        let after = chain.tx.get_balance(&chain.payer.pubkey()).await?;
+        let after = chain.read.ep.get_balance(&chain.payer.pubkey()).await?;
         println!("net cost         {} SOL", sol(before.saturating_sub(after)));
     }
     Ok(())
@@ -1545,6 +1740,65 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await });
         url
+    }
+
+    /// An endpoint answering every request with `status` and `body`, counting requests.
+    async fn endpoint(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        use axum::{http::StatusCode, routing::post, Router};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = Router::new().route(
+            "/",
+            post(move || {
+                h.fetch_add(1, Ordering::Relaxed);
+                async move { (StatusCode::from_u16(status).unwrap(), body) }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        (url, hits)
+    }
+
+    #[test]
+    fn verdicts() {
+        assert_eq!(verdict(429, r#"{"jsonrpc":"2.0","error":{"code":-32429,"message":"max usage reached"}}"#), Verdict::Dead);
+        assert_eq!(verdict(429, "Too Many Requests"), Verdict::Busy);
+        assert_eq!(verdict(401, "invalid api key provided"), Verdict::Dead);
+        assert_eq!(verdict(403, ""), Verdict::Dead);
+        assert_eq!(verdict(502, "bad gateway"), Verdict::Flaky);
+        assert_eq!(verdict(200, ""), Verdict::Good);
+        assert_eq!(verdict(200, r#"{"code":-32002,"message":"Transaction simulation failed"}"#), Verdict::Good);
+        assert_eq!(verdict(200, r#"{"code":-32429,"message":"rate limit exceeded"}"#), Verdict::Busy);
+    }
+
+    /// Out of credits: dropped for good. Rate limited: rests. The healthy one carries on, at the
+    /// rate of one endpoint. With every endpoint dropped the run stops with a resumable message.
+    #[tokio::test]
+    async fn endpoints_drop_and_rest_without_stopping() {
+        let (dead, dead_hits) = endpoint(429, r#"{"jsonrpc":"2.0","error":{"code":-32429,"message":"max usage reached"},"id":1}"#).await;
+        let (busy, busy_hits) = endpoint(429, "Too Many Requests").await;
+        let (good, good_hits) = endpoint(200, r#"{"jsonrpc":"2.0","result":"5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW","id":1}"#).await;
+        let ep = Arc::new(Endpoints::new(&format!("{dead},{busy},{good}")).unwrap());
+        for _ in 0..30 {
+            ep.send(&[0x81; 80]).await.ok();
+        }
+        assert_eq!(dead_hits.load(Ordering::Relaxed), 1, "an endpoint out of credits is asked once");
+        assert_eq!(busy_hits.load(Ordering::Relaxed), 1, "a rate-limited endpoint rests");
+        assert!(good_hits.load(Ordering::Relaxed) >= 27);
+        assert_eq!(ep.usable(), 1);
+        let pace = Pace::new(10.0, ep.clone());
+        let t = Instant::now();
+        for _ in 0..6 {
+            pace.wait().await;
+        }
+        assert!(t.elapsed() >= Duration::from_millis(450), "one usable endpoint: 10 sends per second");
+        let gone = Endpoints::new(&dead).unwrap();
+        let e = gone.call("getSlot", json!([])).await.unwrap_err().to_string();
+        assert!(e.contains("max usage") || e.contains("dropped"), "{e}");
+        let e = gone.call("getSlot", json!([])).await.unwrap_err().to_string();
+        assert!(e.contains("all 1 RPC endpoints are dropped") && e.contains("resume"), "{e}");
+        assert!(!e.contains("127.0.0.1"), "messages never name an endpoint's address: {e}");
     }
 
     #[tokio::test]
