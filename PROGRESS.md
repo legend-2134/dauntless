@@ -657,3 +657,60 @@ dauntless vminfer run --execute-mainnet --rpc <RPC> --program-id <ID> --payer <P
 - RPC pool (`Endpoints` in vminfer.rs): rate-limited endpoints rest 2 s doubling to 60 s, ones answering "max usage
   reached" / 401-403 are dropped for the run, pace = 10/s x usable endpoints, all dropped = resumable stop. Tested
   against mock endpoints; full local proof PASS again.
+
+### Squeezes for "Daunt" -> "less" (2026-12-17, 0 SOL on Mainnet)
+1. **Batched prompt positions.** Prompt positions now go through each layer in batches of two (`MAX_BATCH = 2`):
+   every dense matrix, norm, router and the shared expert stream once, with one i128 accumulator set per position
+   in each lane. The vector steps run per position inside AdvanceBarrier, tok_0 before tok_1 (causal). Routed
+   experts stream once for the union of both positions' choices, in slot order; each position adds only its own
+   experts with its own weights. Output head runs only for the last prompt position.
+2. **Smaller slab.** Per-position scratch (mixer, attention, feed-forward parts) overlays itself; the shared input
+   buffer is reused; a session with a prompt of at most 2 tokens and 1 new token keeps history for one layer
+   only. Slab: 1 token 605,440 B, Daunt 953,280 B (was 2,062,056 B). A test checks for every prompt/output length
+   that regions alive at the same time never overlap.
+3. **Tile packing: checked, not changed.** Tiles average 3,341 B on the wire, not ~3,050 B. One more block per tile
+   where it fits saves 2.8% (643,140 vs 661,812 tiles per position), trimming lane-boundary waste 2.1%; both need a
+   new TensorIndex, a re-freeze and program changes for under 3%, so the index stays as is.
+4. **Deploy at 1x and a tight float.** `scripts/vminfer_mainnet_deploy.sh` (dry run unless `--execute-mainnet`)
+   deploys with `--max-len` = ELF size. Fee payers get quarter installments refilled as they spend (at most
+   1.77 SOL out at a time for Daunt); the fee cap is planned fees + 0.35 SOL; the wallet pre-check asks for rent +
+   planned fees + 0.35 SOL + payer reserves.
+
+Lanes grew to 12,416 B (two accumulator sets), above the 10,240 B a program may give an account it creates in one
+instruction. InitSession opens lanes at 10,240 B funded for the full size; the new `GrowLanes` (0x06) instruction,
+in the same transaction, zero-extends them. Only full lanes take tiles; CloseSession accepts either size. The
+vminfer program now enables pinocchio's `account-resize` (PropAMM and reflex already did; PropAMM stays `5e37d1ed`).
+
+Compute units were refitted from the real model in LiteSVM (1- and 2-position prompts): a 10,000 CU transaction
+base, reduce chunks scaled by the accumulators they fold, BeginPhase 15,000 + 174,000 per position. The real
+geometry test now sends every transaction with exactly the budget the crank requests: all fit.
+
+Checks (all CPU, `CUDA_VISIBLE_DEVICES=""`):
+- Host engine, unchanged results: 760 -> " following" logits `737e27cd...`; "Daunt" -> "less" logits
+  `1412be6b...` (same hash as before batching); "daunt" -> "less"; 5-token Paris prompt vs llama.cpp: 3/3 greedy
+  match, 2119/2208 experts shared, lowest residual cosine 0.9828.
+- LiteSVM: 7/7 incl. shuffled tiles with replays bit-identical to host on a 3-token prompt (batch of 2, then 1),
+  and the new GrowLanes test; real geometry for 760 and Daunt: slab and logits identical to host.
+- Local validator (`scripts/local_ark0001_vminfer_proof.sh --prompt-tokens 29426,3722`, EXPECT_TILES=804118):
+  PASS. "less", logits `1412be6b...`, 804,118 tiles, host check identical, 40 router checkpoints, 2,005 barrier
+  transactions, interrupt + resume, all 34 scratch accounts closed, payers swept to 0, 421 s.
+- `unbound_vminfer_prog.so` 161,456 B, sha256 `a493a72581c8f06a002f605c8f073568e29bb8f396edb95b81b0901851db507f`
+  (worktree build; grew 16.9 KB from the batching code). OpSec zero-string scan passes.
+
+Mainnet dry run, "Daunt" -> "less" (2 prompt tokens, 1 new):
+
+| | Before | Now |
+| :--- | ---: | ---: |
+| Transactions | 1,201,365 | 806,317 |
+| Fees (burned) | 6.007 SOL | 4.032 SOL |
+| Refundable rent (slab, header, 32 lanes) | 6.012 SOL | 3.494 SOL |
+| Margin over fees | ~0.6 SOL | 0.350 SOL |
+| Payer reserves (128 x 890,880, swept back) | | 0.114 SOL |
+| Program, 1x (`--max-len` 161,456) | | 0.417 SOL once |
+| Index + receipt | | 0.0016 SOL |
+| **Wallet before the run** | 15.75 SOL | **8.41 SOL** (8.65 with the fee cap's upper bound) |
+| **Not returned** | 6.76 SOL | **4.45 SOL** (fees 4.03 + program 0.42) |
+
+The fee cap is 4.619 SOL: the planner cannot know beforehand which experts the two positions share, so it counts
+every expert for both. Rent below ~3.5 SOL is out of reach with two positions of i128 accumulators: the 32 lanes
+alone are 1.03 SOL, the slab holds two positions' working state.

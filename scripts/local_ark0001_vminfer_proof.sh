@@ -106,14 +106,17 @@ LEFT="$(solana program show "${PID_KEY}" --url "${RPC}" >/dev/null 2>&1; curl -s
 [[ "${LEFT}" == "[128, 232]" ]] || { echo "FATAL: program still owns accounts of sizes ${LEFT}" >&2; exit 1; }
 echo "  program owns only the frozen index (128 bytes) and the kept receipt (232 bytes)"
 TRANSCRIPT="$(awk '$1=="transcript"{print $2}' "${KEYS}/second.txt")"
-python3 -I - "${TRANSCRIPT}" <<'PY'
+# tiles the host engine streams for the prompt, and one router checkpoint per layer of each batch
+# of up to two prompt positions and of each generated position
+python3 -I - "${TRANSCRIPT}" "${EXPECT_TILES:-661813}" "${EXPECT_ROUTERS:-40}" <<'PY'
 import json, sys
 t = json.load(open(sys.argv[1]))
+tiles, routers = int(sys.argv[2]), int(sys.argv[3])
 r = t["receipt"]
-assert len(t["router_checkpoints"]) == 40, len(t["router_checkpoints"])
+assert len(t["router_checkpoints"]) == routers, len(t["router_checkpoints"])
 assert all(e["signature"] for e in t["router_checkpoints"] + [t["final_token"], t["close"]]), "missing signature"
 assert t["session_start"] and t["session_start"]["signature"], "the first attempt's InitSession is missing"
-assert r["manifest"] == "56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66" and r["tiles_verified"] == 661813, r
+assert r["manifest"] == "56CH51kouCqu9JZyKBxJpMWJPgyTUXwwPGY5c5pWAF66" and r["tiles_verified"] == tiles, r
 assert 0 < r["start_slot"] <= r["completed_slot"] and t["priority_fee_lamports"] == 0, r
 print(f"  transcript: start, {len(t['router_checkpoints'])} router checkpoints, final token {r['output_tokens']}, close; "
       f"{t['barrier_transactions']} barrier transactions logged; receipt slots {r['start_slot']}..{r['completed_slot']}")

@@ -67,44 +67,77 @@ pub fn advance(cursor: u64) -> Vec<u8> {
     d
 }
 
+/// Accounts: the 32 lanes of a session, writable.
+pub fn grow_lanes() -> Vec<u8> {
+    vec![IX_GROW_LANES]
+}
+
 pub fn close_session(receipt_bump: Option<u8>) -> Vec<u8> {
     vec![IX_CLOSE, receipt_bump.is_some() as u8, receipt_bump.unwrap_or(0)]
 }
 
-/// Highest compute units measured in the VM with the full-size model (see PROGRESS.md), by step.
-/// Attention and delta-net steps read one more history entry per position.
+/// Compute units of one step without the transaction's own overhead (`TX_BASE_CU`): the highest
+/// measured in the VM with the full-size model (see PROGRESS.md). Attention and delta-net steps
+/// read one more history entry per position. A reduce chunk folds `lanes_per_reduce(slots)` lanes
+/// of `slots` accumulator sets: small matrices fold every lane at once, so a batch of two doubles
+/// the chunk; wide ones fold fewer lanes per chunk and keep its cost.
 pub fn step_cu(h: &Header) -> u32 {
     match h.op() {
         Op::Vec(v) => match v {
-            VecOp::RmsRes => 67_000,
-            VecOp::LoInj(_) => 12_200,
-            VecOp::MixGate => 107_400,
+            VecOp::RmsRes => 67_300,
+            VecOp::LoInj(_) => 12_800,
+            VecOp::MixGate => 107_900,
             VecOp::ConvPrep => 128_700,
-            VecOp::GdnK => 90_700,
-            VecOp::GdnV => 53_100 + 13_300 * h.tok,
-            VecOp::KvPush => 26_200,
-            VecOp::AttnHead => 33_800 + 6_900 * h.tok,
-            VecOp::Route => 18_000,
-            VecOp::SwiGlu => 28_100,
-            VecOp::Accum(_) | VecOp::Combine => 31_700,
-            VecOp::Finish => 1_000,
+            VecOp::GdnK => 90_100,
+            VecOp::GdnV => 53_100 + 13_300 * h.pos(),
+            VecOp::KvPush => 26_700,
+            VecOp::AttnHead => 34_300 + 7_100 * h.pos(),
+            VecOp::Route => 19_700,
+            VecOp::SwiGlu => 29_000,
+            VecOp::Accum(_) | VecOp::Combine => 32_900,
+            VecOp::Finish => 1_100,
         },
-        Op::Mat(m) => match m {
-            Mat::Embed => 71_400,
-            Mat::HcNorm(_) | Mat::HcUp(_) | Mat::Q | Mat::Conv => 133_200,
-            Mat::QkvGate => 123_700,
-            Mat::K | Mat::V | Mat::AuxQsa => 24_800,
-            Mat::HcDown(_) | Mat::Router => 17_000,
-            Mat::BetaAlpha | Mat::AuxGdn => 14_500,
-            Mat::SsmOut | Mat::AttnOut | Mat::ShDown | Mat::ExpDown(_) => 70_700,
-            Mat::ShGateUp | Mat::ExpGateUp(_) => 40_300,
-            Mat::LmHead(_) => 187_900,
-        },
+        Op::Mat(m) => {
+            let one = match m {
+                Mat::Embed => 64_300,
+                Mat::HcNorm(_) => 125_000,
+                Mat::Conv => 126_900,
+                Mat::HcUp(_) => 130_200,
+                Mat::Q => 128_800,
+                Mat::QkvGate => 119_200,
+                Mat::K | Mat::V => 26_800,
+                Mat::AuxQsa => 22_200,
+                Mat::AuxGdn => 13_000,
+                Mat::BetaAlpha => 12_800,
+                Mat::HcDown(_) => 19_400,
+                Mat::Router => 19_400,
+                Mat::SsmOut | Mat::AttnOut | Mat::ShDown => 73_000,
+                Mat::ExpDown(_) => 76_500,
+                Mat::ShGateUp => 42_600,
+                Mat::ExpGateUp(_) => 46_000,
+                Mat::LmHead(_) => 180_700,
+            };
+            let slots = h.slots();
+            match Cut::new(&h.shape(m), h.ty) {
+                Some(c) if slots > 1 => {
+                    let (wide, one_set) = (c.lanes_per_reduce(slots) * slots, c.lanes_per_reduce(1));
+                    (one as u64 * wide as u64).div_ceil(one_set as u64) as u32
+                }
+                _ => one,
+            }
+        }
         Op::End => 0,
     }
 }
 
-pub const BEGIN_CU: u32 = 182_500;
+/// Instruction entry, account loading and the header checks every barrier transaction pays once.
+pub const TX_BASE_CU: u32 = 10_000;
+
+/// BeginPhase proves the phase and quantizes the input of each active position.
+pub fn begin_cu(h: &Header) -> u32 {
+    15_000 + 174_000 * h.slots()
+}
+
 pub const INIT_CU: u32 = 47_500;
 pub const FREEZE_CU: u32 = 3_800;
 pub const CLOSE_CU: u32 = 7_500;
@@ -112,8 +145,8 @@ pub const CLOSE_CU: u32 = 7_500;
 /// Highest compute units of one `StreamTile` for this matrix and weight type.
 pub fn tile_cu(m: Mat, ty: u32) -> u32 {
     match (m, ty) {
-        (Mat::Embed, _) => 206_700,
-        (Mat::HcNorm(_), _) => 33_500,
+        (Mat::Embed, _) => 214_000,
+        (Mat::HcNorm(_), _) => 33_800,
         (Mat::AuxGdn | Mat::AuxQsa, _) => 1_800,
         (Mat::Conv, _) => 65_900,
         (Mat::Router, _) => 50_500,
@@ -144,7 +177,7 @@ pub enum Step {
 pub fn plan(h: &Header, begin_bytes: usize) -> (Vec<Step>, u32) {
     // payer, program, session accounts, signature, message framing
     let mut bytes = 35 * 32 + 64 + 200;
-    let (mut steps, mut cu, mut routed) = (Vec::new(), 0, false);
+    let (mut steps, mut cu, mut routed) = (Vec::new(), TX_BASE_CU, false);
     let mut v = *h;
     let mut fits = |c: u32, b: usize, cu: &mut u32| {
         let ok = with_margin(*cu + c) < TX_CU && bytes + b <= 4096;
@@ -159,7 +192,7 @@ pub fn plan(h: &Header, begin_bytes: usize) -> (Vec<Step>, u32) {
         if v.mode == MODE_READY {
             if let Op::Mat(m) = op {
                 let unknown = routed && matches!(m, Mat::ExpGateUp(_) | Mat::ExpDown(_));
-                if !unknown && fits(BEGIN_CU, begin_bytes + 40, &mut cu) {
+                if !unknown && fits(begin_cu(&v), begin_bytes + 40, &mut cu) {
                     steps.push(Step::Begin { phase: v.phase_of(m), cursor: v.cursor() });
                 }
                 break;

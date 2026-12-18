@@ -12,7 +12,7 @@ default = []
 no-entrypoint = []
 
 [dependencies]
-pinocchio = { version = "0.12.0", default-features = false, features = ["cpi"] }
+pinocchio = { version = "0.12.0", default-features = false, features = ["cpi", "account-resize"] }
 pinocchio-system = "0.7.0"
 unbound-common = { path = "../unbound-common", default-features = false, features = ["vminfer"] }
 

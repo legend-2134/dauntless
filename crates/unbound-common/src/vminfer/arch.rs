@@ -8,6 +8,10 @@ pub const MAX_TOKENS: usize = 16;
 pub const LM_ROWS: u32 = 8192;
 pub const EMB_ROWS: u32 = 4096;
 pub const MAX_USED: usize = 8;
+/// Prompt positions that go through the layers together, one layer at a time.
+pub const MAX_BATCH: usize = 2;
+/// Experts a batch can stream in one layer: the union of every position's choice.
+pub const MAX_UNION: usize = MAX_BATCH * MAX_USED;
 pub const CFG_WORDS: usize = 28;
 pub const CFG_BYTES: usize = CFG_WORDS * 4;
 
@@ -270,9 +274,25 @@ impl Cfg {
         }
     }
 
-    /// The program of one token: stage 0 is the embedding, stages `1..=n_layer` are layers,
-    /// stage `n_layer + 1` is the output head. `sel` is the on-chain expert selection.
-    pub fn op(&self, stage: u32, pc: u32, sel: &[u32; MAX_USED]) -> Op {
+    /// Index of `pc` inside the feed-forward part of a layer, past its mixer.
+    fn ffn_k(&self, stage: u32, pc: u32) -> Option<u32> {
+        if stage == 0 || stage > self.n_layer || pc < 6 {
+            return None;
+        }
+        let attn = if self.is_full(stage - 1) { 8 } else { 9 };
+        (pc - 6).checked_sub(attn + 6)
+    }
+
+    /// Slot of the expert list that step `pc` works on, if it belongs to a routed expert.
+    pub fn routed_slot(&self, stage: u32, pc: u32, n_sel: u32) -> Option<u32> {
+        let k = self.ffn_k(stage, pc)?.checked_sub(6)?;
+        (k / 4 < n_sel).then_some(k / 4)
+    }
+
+    /// The program of one position: stage 0 is the embedding, stages `1..=n_layer` are layers,
+    /// stage `n_layer + 1` is the output head. `sel` lists the experts of the layer in the order
+    /// they stream (on chain: the union of the batch's choices).
+    pub fn op(&self, stage: u32, pc: u32, sel: &[u32]) -> Op {
         use VecOp::*;
         if stage == 0 {
             return if pc == 0 { Op::Mat(Mat::Embed) } else { Op::End };
@@ -336,7 +356,7 @@ impl Cfg {
             5 => Op::Vec(Accum(SHARED)),
             k => {
                 let (slot, part) = ((k - 6) / 4, (k - 6) % 4);
-                if slot < self.n_used {
+                if slot < sel.len() as u32 {
                     let e = sel[slot as usize];
                     match part {
                         0 => Op::Mat(Mat::ExpGateUp(e)),
@@ -344,7 +364,7 @@ impl Cfg {
                         2 => Op::Mat(Mat::ExpDown(e)),
                         _ => Op::Vec(Accum(slot)),
                     }
-                } else if k - 6 == 4 * self.n_used {
+                } else if k - 6 == 4 * sel.len() as u32 {
                     Op::Vec(Combine)
                 } else {
                     Op::End
@@ -414,7 +434,8 @@ impl Cut {
         (blocks - tile * self.tile_blocks).min(self.tile_blocks) * self.block_bytes
     }
 
-    pub fn lanes_per_reduce(&self) -> u32 {
-        (4096 / self.rows_per_lane).clamp(1, LANES as u32)
+    /// Lanes one reduce chunk folds, with `slots` accumulator sets per lane.
+    pub fn lanes_per_reduce(&self, slots: u32) -> u32 {
+        (4096 / (self.rows_per_lane * slots)).clamp(1, LANES as u32)
     }
 }

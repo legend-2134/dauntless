@@ -4,7 +4,7 @@
 
 use std::{path::Path, time::Instant};
 use unbound_common::vminfer::{
-    arch::{Mat, Op, VecOp, LM_ROWS},
+    arch::{Mat, Op, VecOp, LM_ROWS, MAX_BATCH},
     gguf::Gguf,
     host::HostSession,
     kernels::{acc_round, Acc},
@@ -41,8 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut worst = (1.0f64, 0, 0);
     let mut experts = (0, 0);
     let n = c.n_embd as usize;
+    let mut combines = std::collections::HashMap::new();
     let receipt = s.run(&mut |s, tok, stage, op| {
         let (step, pos, len) = if tok < np { (0, tok, np) } else { (tok - np + 1, 0, 1) };
+        // prompt positions go through the layers in batches from position 0, generated ones alone
+        let b = if tok < np { tok as usize % MAX_BATCH } else { 0 };
         // rows of a dump whose last layer keeps only the final position
         let row = |all: &[f32], w: usize| -> Option<Vec<f32>> {
             let rows = all.len() / w;
@@ -58,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let acc: &[Acc] = cast_slice(&l.bytes()[LANE_HEAD..]).unwrap();
                     for (i, v) in acc[..rows].iter().enumerate() {
                         let id = seg * LM_ROWS + k as u32 * per + i as u32;
-                        logits.push((acc_round(v, s.head().x_frac), id));
+                        logits.push((acc_round(v, s.head().x_frac[0]), id));
                     }
                 }
             }
@@ -84,19 +87,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Op::Vec(VecOp::Route) => {
                 let Some(r) = dir.as_ref().and_then(|d| read(d, &format!("s{step}_ffn_moe_topk-{}", stage - 1))) else { return };
                 if let Some(r) = row(&r, c.n_used as usize) {
-                    let sel = &s.head().selected[..c.n_used as usize];
+                    let sel = &s.head().selected[b][..c.n_used as usize];
                     experts.0 += sel.iter().filter(|&&e| r.contains(&(e as f32))).count();
                     experts.1 += sel.len();
                 }
             }
             Op::Vec(VecOp::Combine) => {
-                // the second combine of a layer leaves the program at the next stage
-                if s.head().stage == stage && s.head().tok == tok {
+                // the second combine of a position's layer ends it
+                let seen = combines.entry((tok, stage)).or_insert(0);
+                *seen += 1;
+                if *seen < 2 {
                     return;
                 }
                 let Some(r) = dir.as_ref().and_then(|d| read(d, &format!("s{step}_l_last-{}", stage - 1))) else { return };
                 if let Some(r) = row(&r, n * c.hc as usize) {
-                    let cs = cosine(s.region(s.regions().res), &r);
+                    let cs = cosine(s.region(s.regions().pos(b as u32).res), &r);
                     if cs < worst.0 {
                         worst = (cs, tok, stage - 1);
                     }

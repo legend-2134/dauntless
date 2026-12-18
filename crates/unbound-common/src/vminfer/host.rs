@@ -42,7 +42,8 @@ pub struct HostSession<'a> {
     pub lanes: Vec<Buf>,
 }
 
-/// Called after every completed program step with the step that just ran.
+/// Called after every completed program step with the position it ran for (the first of the
+/// batch for a batched matrix), its stage and the step.
 pub type Probe<'p> = dyn FnMut(&HostSession, u32, u32, Op) + 'p;
 
 impl<'a> HostSession<'a> {
@@ -50,7 +51,7 @@ impl<'a> HostSession<'a> {
         let mut header = Buf::zeroed(HEADER_SIZE);
         let h: &mut Header = cast_mut(header.bytes_mut()).unwrap();
         h.start(cfg, prompt, max_new).map_err(fault)?;
-        let slab = Buf::zeroed(Regions::new(cfg, h.positions()).bytes());
+        let slab = Buf::zeroed(h.regions().bytes());
         let lanes = (0..LANES as u32)
             .map(|k| {
                 let mut b = Buf::zeroed(LANE_SIZE);
@@ -73,7 +74,7 @@ impl<'a> HostSession<'a> {
     }
 
     pub fn regions(&self) -> Regions {
-        Regions::new(&self.head().cfg, self.head().positions())
+        self.head().regions()
     }
 
     /// Runs one whole program step: a full matrix, or every chunk of a vector op.
@@ -101,7 +102,7 @@ impl<'a> HostSession<'a> {
                 Ok(())
             }).map_err(fault)?;
         }
-        let at = (h.tok, h.stage, h.pc);
+        let at = (h.tok, h.stage, h.pc, h.bpos);
         loop {
             let hm: &mut Header = cast_mut(self.header.bytes_mut()).unwrap();
             let lanes: Vec<&[u8]> = self.lanes.iter().map(|l| l.bytes()).collect();
@@ -109,7 +110,7 @@ impl<'a> HostSession<'a> {
             if advance::<HostSha>(hm, self.slab.bytes_mut(), &lanes, cursor, 0).map_err(fault)? {
                 return Ok(true);
             }
-            if (hm.tok, hm.stage, hm.pc) != at {
+            if (hm.tok, hm.stage, hm.pc, hm.bpos) != at {
                 return Ok(false);
             }
         }
@@ -117,7 +118,7 @@ impl<'a> HostSession<'a> {
 
     pub fn run(&mut self, probe: &mut Probe) -> Result<Receipt, CommonError> {
         loop {
-            let (tok, stage, op) = (self.head().tok, self.head().stage, self.head().op());
+            let (tok, stage, op) = (self.head().pos(), self.head().stage, self.head().op());
             let done = self.step()?;
             probe(self, tok, stage, op);
             if done {

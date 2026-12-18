@@ -201,7 +201,7 @@ impl Env {
             .map(|k| Address::find_program_address(&[LANE_SEED, h.as_ref(), &[k]], &self.pid))
             .collect();
         let cfg = &self.m.ix.cfg;
-        let space = Regions::new(cfg, prompt.len() as u32 + max_new - 1).bytes();
+        let space = Regions::new(cfg, prompt.len() as u32, max_new).bytes();
         let rent = self.svm.minimum_balance_for_rent_exemption(space);
         let args = client::InitArgs {
             nonce,
@@ -223,6 +223,11 @@ impl Env {
         vec![
             solana_system_interface::instruction::create_account(&payer, &self.slab.pubkey(), rent, space as u64, &self.pid),
             Instruction { program_id: self.pid, accounts, data },
+            Instruction {
+                program_id: self.pid,
+                accounts: self.lanes.iter().map(|l| AccountMeta::new(l.0, false)).collect(),
+                data: client::grow_lanes(),
+            },
         ]
     }
 
@@ -331,7 +336,7 @@ impl Env {
         loop {
             self.advance(&name).unwrap();
             let n = self.head();
-            if n.mode == MODE_DONE || (n.tok, n.stage, n.pc) != (h.tok, h.stage, h.pc) {
+            if n.mode == MODE_DONE || (n.tok, n.stage, n.pc, n.bpos) != (h.tok, h.stage, h.pc, h.bpos) {
                 return;
             }
         }
@@ -492,7 +497,8 @@ fn hostile_tiles_phases_and_barriers_are_rejected() {
     // expert the router did not pick
     e.until(&mut r, |h| matches!(h.op(), Op::Mat(Mat::ExpGateUp(_))));
     let h = e.head();
-    let chosen = &h.selected[..h.cfg.n_used as usize];
+    // the batch's experts in streaming order
+    let chosen = &h.union[..h.n_union as usize];
     let other = (0..h.cfg.n_expert).find(|x| !chosen.contains(x)).unwrap();
     custom(&e.begin_forged(h.phase_of(Mat::ExpGateUp(other))), Fault::PhaseProof);
     // a routed expert, but out of turn
@@ -581,14 +587,22 @@ fn real_geometry_compute_units() {
     let m: &'static Model = Box::leak(Box::new(Model { g, ix }));
     let mut e = Env::with(m);
     e.freeze();
-    let prompt = [760u32];
+    // VMINFER_PROMPT=29426,3722 measures a batch of two positions
+    let prompt: Vec<u32> = std::env::var("VMINFER_PROMPT")
+        .unwrap_or_else(|_| "760".into())
+        .split(',')
+        .map(|t| t.trim().parse().unwrap())
+        .collect();
     e.open(&prompt, 1);
     let mut host = HostSession::new(&m.g, &m.ix.cfg, &prompt, 1).unwrap();
     loop {
         let h = e.head();
         let op = h.op();
+        // every transaction gets exactly the compute budget the crank would ask for
         if let Op::Mat(mat) = op {
-            e.begin(h.phase_of(mat)).unwrap();
+            let ix = e.begin_ix(client::begin_phase(&m.ix, h.phase_of(mat), h.cursor()));
+            let budget = client::with_margin(client::TX_BASE_CU + client::begin_cu(&h));
+            e.send("BeginPhase", &[ix], budget).unwrap();
             let h = e.head();
             let src = m.g.source(&h.cfg, h.stage.saturating_sub(1), mat, h.emb_phase()).unwrap();
             for k in [0u32, 17, 31, h.only_lane] {
@@ -604,7 +618,8 @@ fn real_geometry_compute_units() {
                 pick.dedup();
                 for t in pick {
                     let ix = e.tile_ix(k, client::stream_tile(&m.g, &src, &tree, k, t));
-                    e.send(&format!("StreamTile {} type {}", op_name(op), src.ty), &[ix], 1_400_000).unwrap();
+                    let budget = client::with_margin(client::tile_cu(mat, src.ty) * h.slots());
+                    e.send(&format!("StreamTile {} type {}", op_name(op), src.ty), &[ix], budget).unwrap();
                 }
             }
         }
@@ -617,10 +632,12 @@ fn real_geometry_compute_units() {
             }
         }
         loop {
-            let ix = e.advance_ix(&e.head());
-            e.send(&format!("AdvanceBarrier {}", op_name(op)), &[ix], 1_400_000).unwrap();
+            let at = e.head();
+            let ix = e.advance_ix(&at);
+            let budget = client::with_margin(client::TX_BASE_CU + client::step_cu(&at));
+            e.send(&format!("AdvanceBarrier {}", op_name(op)), &[ix], budget).unwrap();
             let n = e.head();
-            if n.mode == MODE_DONE || (n.tok, n.stage, n.pc) != (h.tok, h.stage, h.pc) {
+            if n.mode == MODE_DONE || (n.tok, n.stage, n.pc, n.bpos) != (h.tok, h.stage, h.pc, h.bpos) {
                 break;
             }
         }
@@ -653,7 +670,7 @@ fn longest_session_stays_within_the_step_budget() {
     e.open(&[1], 1);
     let mut h = e.head();
     h.start(&cfg, &[1; 15], 1).unwrap();
-    let r = Regions::new(&cfg, h.positions());
+    let r = h.regions();
     let mut words = vec![0i64; r.bytes() / 8];
     let mut rng = StdRng::seed_from_u64(12);
     words.iter_mut().for_each(|w| *w = rng.gen_range(-(3 << 24)..3 << 24));
@@ -665,7 +682,8 @@ fn longest_session_stays_within_the_step_budget() {
     let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let a = Account { lamports: 100_000_000_000, data, owner: e.pid, executable: false, rent_epoch: 0 };
     e.svm.set_account(e.slab.pubkey(), a).unwrap();
-    h.tok = 14;
+    // the last position, alone in its batch, reads the longest history
+    (h.tok, h.nb, h.bpos) = (14, 1, 0);
     for stage in [1, 4] {
         for pc in 0.. {
             (h.stage, h.pc, h.chunk, h.mode) = (stage, pc, 0, MODE_READY);
@@ -714,4 +732,61 @@ fn prefunded_addresses_cannot_block_creation() {
     let ix = e.close_ix(payer, None);
     e.send("x", &[ix], 400_000).unwrap();
     assert_eq!(e.lamports(&payer), had + locked - 5_000);
+}
+
+/// Lanes open at the 10,240 bytes a program may give a new account in one instruction, with the
+/// rent of a full lane. Until GrowLanes runs, nothing streams into them; a session closes at
+/// either size, so its rent is never stranded. Growing twice changes nothing, and only lanes grow.
+#[test]
+fn lanes_grow_once_to_full_size_and_close_at_either_size() {
+    assert!(LANE_SIZE > LANE_OPEN);
+    let mut e = Env::new();
+    e.freeze();
+    let mut ixs = e.init_ixs(1, &[1, 2], 1, true);
+    let grow = ixs.pop().unwrap();
+    e.send("x", &ixs, 1_400_000).unwrap();
+    let full = e.svm.minimum_balance_for_rent_exemption(LANE_SIZE);
+    for (l, _) in e.lanes.clone() {
+        let a = e.svm.get_account(&l).unwrap();
+        assert_eq!((a.data.len(), a.lamports), (LANE_OPEN, full));
+    }
+    // a lane that has not grown takes no tiles
+    let h = e.head();
+    let Op::Mat(m) = h.op() else { panic!() };
+    assert!(code(&e.begin(h.phase_of(m))).contains("InvalidAccountData"));
+
+    // only this program's lanes grow
+    let mut bad = grow.clone();
+    bad.accounts[0] = AccountMeta::new(e.header, false);
+    assert!(code(&e.send("x", &[bad], 200_000)).contains("InvalidAccountData"));
+    let mut bad = grow.clone();
+    bad.accounts[0] = AccountMeta::new(e.payer.pubkey(), false);
+    assert!(code(&e.send("x", &[bad], 200_000)).contains("IllegalOwner"));
+
+    // closing an ungrown session returns all its rent
+    let payer = e.payer.pubkey();
+    let before = e.lamports(&payer);
+    let locked: u64 = e.scratch().iter().map(|a| e.lamports(a)).sum();
+    let close = e.close_ix(payer, None);
+    e.send("x", &[close], 200_000).unwrap();
+    assert_eq!(e.lamports(&payer), before + locked - 5_000);
+    assert!(e.scratch().iter().all(|a| e.lamports(a) == 0));
+
+    // a grown session streams, and a second GrowLanes leaves its lanes as they are
+    e.slab = Keypair::new();
+    let ixs = e.init_ixs(2, &[1, 2], 1, true);
+    let grow = ixs.last().unwrap().clone();
+    e.send("x", &ixs, 1_400_000).unwrap();
+    let h = e.head();
+    let Op::Mat(m) = h.op() else { panic!() };
+    e.begin(h.phase_of(m)).unwrap();
+    let (lane, d) = e.tiles()[0].clone();
+    let ix = e.tile_ix(lane, d);
+    e.send("x", &[ix], 1_400_000).unwrap();
+    let k = e.lanes[lane as usize].0;
+    let had = e.svm.get_account(&k).unwrap().data;
+    e.svm.expire_blockhash();
+    e.send("x", &[grow], 200_000).unwrap();
+    assert_eq!(e.svm.get_account(&k).unwrap().data, had);
+    assert_eq!(had.len(), LANE_SIZE);
 }

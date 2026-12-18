@@ -229,18 +229,31 @@ fn mini_model_matches_an_f64_forward_pass() {
     let c = g.cfg().unwrap();
     let prompt = [3u32, 141, 59, 265, 358, 97];
     let mut s = HostSession::new(&g, &c, &prompt, 4).unwrap();
-    let mut dense = Dense::new(&g, &c);
-    let mut worst = 1.0f64;
+    // the engine runs prompt positions in batches, layer by layer: keep each position's residual
+    // after each layer, then replay the f64 model position by position
+    let mut seen = std::collections::HashMap::new();
+    let mut after = std::collections::HashMap::new();
+    let np = prompt.len() as u32;
     let rc = s
         .run(&mut |s, tok, stage, op| {
-            if op != Op::Vec(VecOp::Combine) || (s.head().stage == stage && s.head().tok == tok) {
+            if op != Op::Vec(VecOp::Combine) {
                 return;
             }
-            if stage == 1 {
-                dense.embed(s.head().tokens[tok as usize]);
+            let n = seen.entry((tok, stage)).or_insert(0);
+            *n += 1;
+            if *n == 2 {
+                let b = if tok < np { tok % MAX_BATCH as u32 } else { 0 };
+                after.insert((tok, stage), s.region(s.regions().pos(b).res).to_vec());
             }
-            dense.layer(stage - 1, tok as usize);
-            let mine = s.region(s.regions().res);
+        })
+        .unwrap();
+    let mut dense = Dense::new(&g, &c);
+    let mut worst = 1.0f64;
+    for t in 0..np + 3 {
+        dense.embed(rc.tokens[t as usize]);
+        for stage in 1..=c.n_layer {
+            dense.layer(stage - 1, t as usize);
+            let mine = &after[&(t, stage)];
             let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
             for (&x, y) in mine.iter().zip(dense.res.iter().flatten()) {
                 let x = x as f64 / Q;
@@ -249,8 +262,9 @@ fn mini_model_matches_an_f64_forward_pass() {
                 bb += y * y;
             }
             worst = worst.min(ab / (aa * bb).sqrt());
-        })
-        .unwrap();
+        }
+    }
+    assert_eq!(after.len() as u32, (np + 3) * c.n_layer);
     println!("mini tokens {:?}, lowest residual cosine vs f64 {worst:.9}", &rc.tokens[..10]);
     assert!(worst > 0.999_999, "{worst}");
     assert_eq!((rc.prompt_len, rc.n_out), (6, 4));
@@ -289,11 +303,59 @@ fn slab_regions_fit_one_account_for_every_session_length() {
     };
     assert!(c.valid());
     assert_eq!(Cfg::from_bytes(&c.to_bytes()), c);
-    for t in 1..MAX_TOKENS as u32 {
-        let bytes = Regions::new(&c, t).bytes();
-        assert!(bytes <= 10 * 1024 * 1024, "{t} positions need {bytes} bytes");
+    for prompt in 1..MAX_TOKENS as u32 {
+        for new in 1..=MAX_TOKENS as u32 - prompt {
+            let r = Regions::new(&c, prompt, new);
+            assert!(r.bytes() <= 10 * 1024 * 1024, "{prompt} + {new} positions need {} bytes", r.bytes());
+            regions_do_not_collide(&r, prompt.min(MAX_BATCH as u32));
+        }
     }
-    println!("slab: 1 position {} bytes, 15 positions {} bytes", Regions::new(&c, 1).bytes(), Regions::new(&c, 15).bytes());
+    println!(
+        "slab: 1 token {} bytes, 2-token prompt {} bytes, 15 positions {} bytes",
+        Regions::new(&c, 1, 1).bytes(),
+        Regions::new(&c, 2, 1).bytes(),
+        Regions::new(&c, 14, 2).bytes()
+    );
+}
+
+/// Regions that can be alive at the same time never overlap: the shared ones, each position's
+/// persistent ones, and within one position each of the three layer parts (mixer, attention,
+/// feed-forward) together with the persistent ones. History comes after everything else.
+fn regions_do_not_collide(r: &Regions, copies: u32) {
+    let disjoint = |regs: &[Reg], what: &str| {
+        for (i, a) in regs.iter().enumerate() {
+            for b in &regs[i + 1..] {
+                assert!(a.at + a.len <= b.at || b.at + b.len <= a.at, "{what}: {a:?} overlaps {b:?}");
+            }
+        }
+    };
+    let mut live = vec![r.x, r.bs, r.aux, r.tmp, r.conv_hist, r.gdn_k, r.gdn_u, r.gdn_g, r.kv];
+    for b in 0..copies {
+        let p = r.pos(b);
+        live.extend([p.res, p.inj, p.mix, p.blk, p.out]);
+        let persistent = [p.res, p.inj, p.mix, p.blk, p.out];
+        for (name, part) in [
+            ("mixer", vec![p.xn, p.gate, p.lo]),
+            ("attention", vec![p.proj, p.conv, p.ba, p.y]),
+            ("feed-forward", vec![p.logr, p.gu, p.h]),
+        ] {
+            let mut all = vec![r.x, r.bs, r.aux, r.tmp, r.conv_hist, r.gdn_k, r.gdn_u, r.gdn_g, r.kv];
+            all.extend(persistent);
+            all.extend(&part);
+            // the other positions' copies, whatever part they are in
+            for o in (0..copies).filter(|&o| o != b) {
+                let q = r.pos(o);
+                all.push(Reg { at: q.res.at, len: r.stride });
+            }
+            disjoint(&all, name);
+            for g in &part {
+                assert!(g.at >= p.res.at && g.at + g.len <= p.res.at + r.stride, "{name} leaves its position's copy");
+            }
+        }
+    }
+    disjoint(&live, "shared and persistent");
+    let end = [r.conv_hist, r.gdn_k, r.gdn_u, r.gdn_g, r.kv].iter().map(|g| g.at + g.len).max().unwrap();
+    assert_eq!(end, r.words);
 }
 
 /// Plain f64 model with a dense recurrent state.

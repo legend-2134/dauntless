@@ -218,7 +218,7 @@ pub fn token_budget(g: &Gguf, c: &Cfg) -> Result<Vec<(&'static str, u64, u64, u6
         }
     };
     // expert tensors of one layer share a size, so any selection costs the same
-    let sel = std::array::from_fn(|i| i as u32);
+    let sel: Vec<u32> = (0..c.n_used).collect();
     for stage in 0..=c.n_layer + 1 {
         for pc in 0.. {
             match c.op(stage, pc, &sel) {

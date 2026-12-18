@@ -37,7 +37,7 @@ use unbound_common::{
         client::{self, Step},
         gguf::{Gguf, Source},
         host::HostSession,
-        index::{lane_tree, token_budget, Index, Tree},
+        index::{lane_tree, Index, Tree},
         layout::*,
     },
 };
@@ -971,7 +971,7 @@ impl Chain {
             h.finalize().into()
         };
         let slab = Keypair::new_from_array(seed);
-        let space = Regions::new(&ix.cfg, prompt.len() as u32 + max_new - 1).bytes();
+        let space = Regions::new(&ix.cfg, prompt.len() as u32, max_new).bytes();
         let rent = self.read.rent(space).await?;
         let args = client::InitArgs {
             nonce,
@@ -992,6 +992,11 @@ impl Chain {
         let ixs = [
             solana_system_interface::instruction::create_account(&me, &slab.pubkey(), rent, space as u64, &self.pid),
             Instruction { program_id: self.pid, accounts, data: client::init_session(&args, &ix.cfg, &ix.tree.root()) },
+            Instruction {
+                program_id: self.pid,
+                accounts: lanes.iter().map(|l| AccountMeta::new(l.0, false)).collect(),
+                data: client::grow_lanes(),
+            },
         ];
         let s = Session { header, slab: slab.pubkey(), lanes: lanes.iter().map(|l| l.0).collect() };
         let key = [header];
@@ -1157,8 +1162,8 @@ impl Progress {
         };
         let what = match h.op() {
             Op::Mat(Mat::ExpGateUp(e) | Mat::ExpDown(e)) => {
-                let slot = h.selected[..c.n_used as usize].iter().position(|&x| x == e).unwrap_or(0) + 1;
-                format!("MoE Expert {slot}/{} (#{e})", c.n_used)
+                let slot = h.union[..h.n_union as usize].iter().position(|&x| x == e).unwrap_or(0) + 1;
+                format!("MoE Expert {slot}/{} (#{e})", h.n_union)
             }
             Op::Mat(m) => format!("{m:?}"),
             o => format!("{o:?}"),
@@ -1166,7 +1171,7 @@ impl Progress {
         let secs = self.start.elapsed().as_secs_f64();
         eprintln!(
             "[Token {}/{} · {place} · {what} · {:.1}% tiles · {} CUs/tx · {} tiles · {:.0}/s · {secs:.0}s]",
-            h.tok + 1,
+            if h.nb > 1 { format!("{}-{}", h.tok + 1, h.tok + h.nb) } else { (h.tok + 1).to_string() },
             h.positions(),
             100.0 * done as f64 / want.max(1) as f64,
             self.cu,
@@ -1187,7 +1192,7 @@ async fn stream_phase(chain: &Chain, g: &Gguf, s: &Session, h: &Header, mat: Mat
     let job = tokio::task::block_in_place(|| Job::new(g, h, mat))?;
     let want: u32 = job.want.iter().sum();
     let data = (chain.slab_len(h) + HEADER_SIZE + LANE_SIZE + 64 * 5) as u32;
-    let cu = client::tile_cu(mat, job.src.ty);
+    let cu = client::tile_cu(mat, job.src.ty) * h.slots();
     let gate = Arc::new(Semaphore::new(256));
     let mut snap = chain.snapshot(s).await?;
     let mut queue = job.missing(&snap);
@@ -1282,7 +1287,7 @@ fn routing(h: &Header) -> bool {
 
 impl Chain {
     fn slab_len(&self, h: &Header) -> usize {
-        Regions::new(&h.cfg, h.positions()).bytes()
+        h.regions().bytes()
     }
 
     async fn barrier(&self, s: &Session, ix: &Index, h: &Header) -> Result<()> {
@@ -1307,7 +1312,7 @@ impl Chain {
             let id = after.tokens[(after.prompt_len + after.n_out - 1) as usize];
             ("token", format!("token {} chosen on chain (argmax of {} logits)", id, h.cfg.n_vocab))
         } else if routing(h) && !(routing(&after) && after.stage == h.stage && after.tok == h.tok) {
-            ("router", format!("{place}: experts {:?} chosen on chain", &after.selected[..h.cfg.n_used as usize]))
+            ("router", format!("{place}: experts {:?} chosen on chain", &after.union[..after.n_union as usize]))
         } else {
             ("barrier", format!("{place}: {:?}, {} steps", h.op(), ixs.len()))
         };
@@ -1325,7 +1330,7 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
     let per_payer = fund_per_payer(g, ix, &first, a.wallets)?;
     let cap = match a.max_fee_sol {
         Some(x) => (x * 1e9) as u64,
-        None => planned_fees(g, ix, &first)? * 11 / 10,
+        None => planned_fees(g, ix, &first)? + FEE_MARGIN,
     };
     let held = chain.holdings(s).await?;
     loop {
@@ -1360,7 +1365,7 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
                     topped_up = used;
                     chain.fund(per_payer).await?;
                 }
-                p.cu = client::tile_cu(m, src.ty) as u64;
+                p.cu = (client::tile_cu(m, src.ty) * h.slots()) as u64;
                 stream_phase(chain, g, s, &h, m, a.window, &mut p).await?;
                 phases += 1;
                 continue;
@@ -1370,20 +1375,64 @@ async fn crank(chain: &Chain, a: &CrankArgs, g: &Gguf, ix: &Index, s: &Session) 
     }
 }
 
+/// Room above the planned fees for resent tiles, and what the wallet holds back for it.
+const FEE_MARGIN: u64 = 350_000_000;
+
+/// Tiles the session still streams, at most: a batched matrix once per batch, a routed expert
+/// once for every position that may choose it, a per-position matrix once per position, and the
+/// output head once at the end. Routed experts that several positions share stream once, so the
+/// run usually needs fewer.
+fn planned_tiles(g: &Gguf, ix: &Index, h: &Header) -> Result<u64> {
+    let c = &ix.cfg;
+    let sel: Vec<u32> = (0..c.n_used).collect();
+    let tiles = |stage: u32, m: Mat| -> Result<u64> {
+        let s = g.source(c, stage.saturating_sub(1), m, 0)?;
+        Ok(match s.shape.kind {
+            Kind::Row => 1,
+            _ => (0..LANES as u32).map(|k| s.cut.lane_tiles(&s.shape, k) as u64).sum(),
+        })
+    };
+    let (mut once, mut each, mut head) = (0, 0, 0);
+    for stage in 0..=c.n_layer + 1 {
+        for pc in 0.. {
+            let m = match c.op(stage, pc, &sel) {
+                Op::End => break,
+                Op::Vec(_) => continue,
+                Op::Mat(m) => m,
+            };
+            let n = tiles(stage, m)?;
+            let kind = c.shape(m, 0).kind;
+            match () {
+                _ if stage > c.n_layer => head += n,
+                _ if matches!(m, Mat::ExpGateUp(_) | Mat::ExpDown(_)) || stage == 0 || kind == Kind::Local => each += n,
+                _ => once += n,
+            }
+        }
+    }
+    let (mut tok, mut sum) = (h.tok, 0);
+    let mut nb = h.nb;
+    while tok < h.positions() {
+        sum += once + nb as u64 * each;
+        tok += nb;
+        nb = if tok < h.prompt_len { (h.prompt_len - tok).min(MAX_BATCH as u32) } else { 1 };
+    }
+    // the head runs for the last prompt position and for every generated one
+    Ok(sum + head * (h.positions() - h.prompt_len.max(h.tok + 1) + 1).max(1) as u64)
+}
+
 /// Base fees of the work a session still has: one signature per tile, about 1,400 barrier
 /// transactions per position, plus a fixed allowance for funding and sweeping the payers.
 fn planned_fees(g: &Gguf, ix: &Index, h: &Header) -> Result<u64> {
-    let per_position: u64 = token_budget(g, &ix.cfg)?.iter().map(|r| r.2).sum();
     let left = (h.positions() - h.tok) as u64;
-    Ok((per_position + 1_400) * left * SIG_FEE + 2_000_000)
+    Ok((planned_tiles(g, ix, h)? + 1_400 * left) * SIG_FEE + 2_000_000)
 }
 
-/// Lamports one fee payer needs for its share of the tiles, with room for retries.
+/// One installment per fee payer: a quarter of its share of the planned tile fees. The crank
+/// refills payers from the wallet as they spend, so the wallet never parks the whole float.
 fn fund_per_payer(g: &Gguf, ix: &Index, h: &Header, wallets: usize) -> Result<u64> {
-    let per_position: u64 = token_budget(g, &ix.cfg)?.iter().map(|r| r.2).sum();
-    let tiles = per_position * (h.positions() - h.tok) as u64;
+    let tiles = planned_tiles(g, ix, h)?;
     // 890,880 keeps a system account rent-exempt under every rent schedule so far
-    Ok(tiles.div_ceil(wallets as u64) * SIG_FEE * 13 / 10 + 890_880 + 2 * SIG_FEE)
+    Ok(tiles.div_ceil(wallets as u64 * 4) * SIG_FEE + 890_880 + 2 * SIG_FEE)
 }
 
 fn print_receipt(g: &Gguf, h: &Header) {
@@ -1418,9 +1467,9 @@ async fn generate(net: Net, a: &CrankArgs, g: &Gguf, ix: Index, tokens: &[u32], 
     let before = chain.read.ep.get_balance(&chain.payer.pubkey()).await?;
     // refuse before anything is created if the wallet cannot finish the job
     let plan = *HostSession::new(g, &ix.cfg, tokens, max_new)?.head();
-    let slab = Regions::new(&ix.cfg, plan.positions()).bytes();
+    let slab = plan.regions().bytes();
     let rent = chain.read.rent(slab).await? + chain.read.rent(HEADER_SIZE).await? + LANES as u64 * chain.read.rent(LANE_SIZE).await?;
-    let need = rent + fund_per_payer(g, &ix, &plan, a.wallets)? * a.wallets as u64 + plan.positions() as u64 * 2_000 * SIG_FEE;
+    let need = rent + planned_fees(g, &ix, &plan)? + FEE_MARGIN + 890_880 * a.wallets as u64;
     ensure!(before >= need, "wallet holds {} SOL but the session can need {}", sol(before), sol(need));
     let (s, init) = chain.new_session(&ix, tokens, max_new, nonce).await?;
     println!("session          {}", s.header);
@@ -1601,7 +1650,7 @@ impl Cost {
             0 => "StreamTile F32",
             _ => "StreamTile other",
         };
-        self.add(class, n, client::tile_cu(m, src.ty));
+        self.add(class, n, client::tile_cu(m, src.ty) * h.slots());
         self.phases += 1;
         Ok(())
     }
@@ -1618,7 +1667,7 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
     cost.add("CreateSlab + InitSession", 1, client::INIT_CU);
     let mut host = HostSession::new(g, &ix.cfg, tokens, max_new)?;
     let mut v = *host.head();
-    let at = |h: &Header| (h.tok, h.stage, h.pc);
+    let at = |h: &Header| (h.tok, h.stage, h.pc, h.bpos);
     tokio::task::block_in_place(|| -> Result<()> {
         while v.mode != MODE_DONE {
             let (steps, cu) = client::plan(&v, begin);
@@ -1642,7 +1691,9 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
                             v = *host.head();
                             break;
                         }
-                        v.selected = host.head().selected;
+                        let n = host.head();
+                        (v.selected, v.union, v.n_union, v.weights, v.shared_weight) =
+                            (n.selected, n.union, n.n_union, n.weights, n.shared_weight);
                     }
                     _ => {}
                 }
@@ -1656,7 +1707,12 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
         Ok(())
     })?;
     cost.add("CloseSession", 1, client::CLOSE_CU);
-    cost.add("fund payers", a.wallets.div_ceil(16) as u64, 24_000);
+    // the first installment, then a refill of every payer each time it spends about half of one
+    let start = *HostSession::new(g, &ix.cfg, tokens, max_new)?.head();
+    let each = fund_per_payer(g, ix, &start, a.wallets)?;
+    let tile_fees: u64 = cost.classes.iter().filter(|c| c.0.starts_with("Stream")).map(|c| c.1 .0).sum::<u64>() * SIG_FEE;
+    let rounds = 1 + (tile_fees / a.wallets as u64).div_ceil(each / 2);
+    cost.add("fund payers", rounds * a.wallets.div_ceil(16) as u64, 24_000);
     cost.add("sweep payers", a.wallets as u64, 1_500);
     print_output(g, host.head());
     println!("host run         {:.1} s", t.elapsed().as_secs_f64());
@@ -1679,7 +1735,7 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
     println!("gross fees       {} SOL (5,000 lamports per signature, no priority fee)", sol(gross));
     println!("net of rebate    {} SOL if your own validator led every slot (half of each base fee is burned)", sol(gross / 2));
 
-    let slab = Regions::new(&v.cfg, v.positions()).bytes();
+    let slab = v.regions().bytes();
     let read = Reader::new(&net.rpc_urls()?)?;
     let mut rent = [0u64; 5];
     for (r, n) in rent.iter_mut().zip([slab, HEADER_SIZE, LANE_SIZE, INDEX_SIZE, RECEIPT_SIZE]) {
@@ -1687,7 +1743,18 @@ async fn dry_run(net: &Net, a: &CrankArgs, g: &Gguf, ix: &Index, tokens: &[u32],
     }
     println!("refundable rent  {} SOL (slab {slab} bytes, header, {LANES} lanes)", sol(rent[0] + rent[1] + LANES as u64 * rent[2]));
     println!("permanent rent   {} SOL once for the index, {} SOL per kept receipt", sol(rent[3]), sol(rent[4]));
-    println!("payer float      {} SOL, unused part returns in the sweep", sol(fund_per_payer(g, ix, &HostSession::new(g, &ix.cfg, tokens, max_new)?.head().clone(), a.wallets)? * a.wallets as u64));
+    let need = gross + FEE_MARGIN + 890_880 * a.wallets as u64;
+    println!(
+        "payer float      {} SOL at most in the {} fee payers at a time ({} SOL installments, {rounds} rounds); it returns in the sweep",
+        sol(each * 3 / 2 * a.wallets as u64),
+        a.wallets,
+        sol(each)
+    );
+    println!("wallet needs     {} SOL besides the rent: fees, {} SOL margin, payer reserves", sol(need), sol(FEE_MARGIN));
+    println!(
+        "fee cap          {} SOL: planned fees with every routed expert streamed per position, plus the margin; the run stops, resumable, above it",
+        sol(planned_fees(g, ix, &start)? + FEE_MARGIN)
+    );
     let v = read.call("getRecentPerformanceSamples", json!([5])).await?;
     let total = |k: &str| v.as_array().into_iter().flatten().filter_map(|s| s[k].as_f64()).sum::<f64>();
     let (secs, slots) = (total("samplePeriodSecs"), total("numSlots"));
@@ -1820,7 +1887,10 @@ mod tests {
         };
         let mut h = view::<Header>(&[]).unwrap();
         h.start(&cfg, &[1; 15], 1).unwrap();
-        h.selected = [3, 1, 4, 15, 92, 65, 35, 89];
+        // two positions with nothing in common: the widest expert list a batch can have
+        h.selected = [[3, 1, 4, 15, 92, 65, 35, 89], [2, 7, 18, 28, 182, 84, 59, 45]];
+        h.union = [3, 1, 4, 15, 92, 65, 35, 89, 2, 7, 18, 28, 182, 84, 59, 45];
+        h.n_union = 16;
         let (mut begins, mut finished) = (0, false);
         while !finished {
             let (steps, cu) = client::plan(&h, 10 + 32 * LANES + 32 * 15);
@@ -1846,7 +1916,9 @@ mod tests {
                 }
             }
         }
-        // the head's matrices only run at the last of the 15 positions
-        assert!(begins > 15 * 1_200 && begins < 15 * 1_235, "{begins}");
+        // 15 positions go in seven batches of two and one of one. Per batch: the embedding and
+        // each layer's local matrices once per position (111 per position), every other layer
+        // matrix once (1,730 with 16 experts a layer). The head's 34 matrices run once, at the end.
+        assert_eq!(begins, 7 * (1_730 + 2 * 111) + (1_730 + 111) + 34);
     }
 }

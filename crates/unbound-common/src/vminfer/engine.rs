@@ -90,24 +90,85 @@ pub fn bind_root<S: Sha>(tree: &[u8; 32], cfg: &Cfg) -> [u8; 32] {
 
 impl Header {
     pub fn op(&self) -> Op {
-        self.cfg.op(self.stage, self.pc, &self.selected)
+        self.cfg.op(self.stage, self.pc, &self.union[..self.n_union as usize])
     }
 
     pub fn positions(&self) -> u32 {
         self.prompt_len + self.max_new - 1
     }
 
+    /// Position a per-position step works on.
+    pub fn pos(&self) -> u32 {
+        self.tok + self.bpos
+    }
+
+    pub fn regions(&self) -> Regions {
+        Regions::new(&self.cfg, self.prompt_len, self.max_new)
+    }
+
+    /// Each layer's history only lives while the layer runs.
+    pub fn single(&self) -> bool {
+        single_batch(self.prompt_len, self.max_new)
+    }
+
     /// Value an `AdvanceBarrier` must quote, so stale or reordered steps are rejected.
     pub fn cursor(&self) -> u64 {
         (self.tok as u64) << 48
             | (self.stage as u64) << 40
+            | (self.bpos as u64) << 32
             | (self.pc as u64) << 16
             | (self.mode as u64) << 14
             | self.chunk as u64
     }
 
     pub fn emb_phase(&self) -> u32 {
-        self.tokens[self.tok as usize] / EMB_ROWS
+        self.tokens[self.pos() as usize] / EMB_ROWS
+    }
+
+    /// The current matrix runs once for the whole batch: a layer matrix of row dot products.
+    /// Everything else runs once per position.
+    pub fn batched(&self) -> bool {
+        match self.op() {
+            Op::Mat(m) => self.stage >= 1 && self.stage <= self.cfg.n_layer && self.shape(m).kind == Kind::Dot,
+            _ => false,
+        }
+    }
+
+    /// Accumulator slots of the current matrix.
+    pub fn slots(&self) -> u32 {
+        if self.batched() {
+            self.nb
+        } else {
+            1
+        }
+    }
+
+    /// Whether position `b` of the batch takes part in the current step: only the last one
+    /// needs the output head, auxiliary weights load once, and a routed expert serves the
+    /// positions that chose it.
+    pub fn active(&self, b: u32) -> bool {
+        if b >= self.nb {
+            return false;
+        }
+        if self.stage > self.cfg.n_layer {
+            return b + 1 == self.nb;
+        }
+        if let Op::Mat(m) = self.op() {
+            if self.shape(m).kind == Kind::Load {
+                return b == 0;
+            }
+        }
+        match self.cfg.routed_slot(self.stage, self.pc, self.n_union) {
+            Some(slot) => {
+                let e = self.union[slot as usize];
+                self.selected[b as usize][..self.cfg.n_used as usize].contains(&e)
+            }
+            None => true,
+        }
+    }
+
+    fn next_active(&self, from: u32) -> Option<u32> {
+        (from..self.nb).find(|&b| self.active(b))
     }
 
     pub fn shape(&self, m: Mat) -> Shape {
@@ -124,7 +185,7 @@ impl Header {
             Op::Mat(m) => {
                 let shape = self.shape(m);
                 Cut::new(&shape, self.ty)
-                    .map_or(1, |c| (LANES as u32).div_ceil(c.lanes_per_reduce()))
+                    .map_or(1, |c| (LANES as u32).div_ceil(c.lanes_per_reduce(self.slots())))
             }
             Op::Vec(v) => self.cfg.vec_chunks(v),
             Op::End => 0,
@@ -154,26 +215,48 @@ impl Header {
         self.n_phases = cfg.n_phases();
         self.prompt_len = prompt.len() as u32;
         self.max_new = max_new;
+        self.nb = self.prompt_len.min(MAX_BATCH as u32);
         self.mode = MODE_READY;
         self.best_logit = i64::MIN;
         Ok(())
     }
 
     /// Moves the cursor to the next step of the schedule.
+    ///
+    /// A per-position step runs for every active position before the schedule moves on, except
+    /// the vector step that prepares a per-position matrix's input (`RmsRes` before `HcNorm`,
+    /// `ConvPrep` before `Conv`): the input area is shared, so that pair runs position by
+    /// position.
     pub fn step_done(&mut self) {
         self.chunk = 0;
-        self.pc += 1;
         self.mode = MODE_READY;
-        if self.op() != Op::End {
-            return;
+        if !self.batched() {
+            let local = |op: Op| matches!(op, Op::Mat(Mat::HcNorm(_) | Mat::Conv));
+            let next = self.cfg.op(self.stage, self.pc + 1, &self.union[..self.n_union as usize]);
+            if local(next) {
+                self.pc += 1;
+                return;
+            }
+            if let Some(b) = self.next_active(self.bpos + 1) {
+                if local(self.op()) {
+                    self.pc -= 1;
+                }
+                self.bpos = b;
+                return;
+            }
         }
-        self.pc = 0;
-        self.stage += 1;
-        if self.stage == self.cfg.n_layer + 1 && self.tok + 1 < self.prompt_len {
-            // only the last prompt position needs logits
-            self.tok += 1;
-            self.stage = 0;
+        self.pc += 1;
+        if self.op() == Op::End {
+            self.pc = 0;
+            self.stage += 1;
+            if self.stage == self.cfg.n_layer + 1 && self.tok + self.nb < self.prompt_len {
+                // only the last prompt position needs logits: on to the next batch
+                self.tok += self.nb;
+                self.nb = (self.prompt_len - self.tok).min(MAX_BATCH as u32);
+                self.stage = 0;
+            }
         }
+        self.bpos = self.next_active(0).unwrap_or(0);
     }
 }
 
@@ -248,16 +331,24 @@ pub fn begin_phase<S: Sha>(
             d.copy_from_slice(s);
         }
     }
-    let r = Regions::new(&h.cfg, h.positions());
+    let r = h.regions();
     let s = Slab::new(slab).ok_or(Fault::Layout)?;
-    h.x_frac = match wiring(&r, &h.cfg, m).0 {
-        // SAFETY: the input region is never `x` or `bs`.
-        Some(src) => unsafe { quantize(s.get(src), s.get(r.x), s.get(r.bs)) },
-        None if m == Mat::Conv => 16,
-        None => 20,
-    };
+    let batched = h.batched();
+    for slot in 0..h.slots() {
+        if batched && !h.active(slot) {
+            continue;
+        }
+        let rb = r.pos(if batched { slot } else { h.bpos });
+        let (x, bs) = r.x_slot(slot);
+        h.x_frac[slot as usize] = match wiring(&rb, &h.cfg, m).0 {
+            // SAFETY: the input region is never `x` or `bs`.
+            Some(src) => unsafe { quantize(s.get(src), s.get(x), s.get(bs)) },
+            None if m == Mat::Conv => 16,
+            None => 20,
+        };
+    }
     if shape.kind == Kind::Row {
-        let row = h.tokens[h.tok as usize] % EMB_ROWS;
+        let row = h.tokens[h.pos() as usize] % EMB_ROWS;
         h.only_lane = row / cut.rows_per_lane;
         h.only_tile = row % cut.rows_per_lane;
     }
@@ -276,7 +367,7 @@ pub fn begin_phase<S: Sha>(
 pub fn clear_lane(h: &Header, lane: &mut [u8]) -> Res {
     let used = match h.op() {
         Op::Mat(Mat::Embed) => 0,
-        _ => h.rows.div_ceil(LANES as u32) as usize * 16,
+        _ => h.rows.div_ceil(LANES as u32) as usize * 16 * h.slots() as usize,
     };
     let (head, data) = lane.split_at_mut(LANE_HEAD);
     let head: &mut LaneHead = cast_mut(head).ok_or(Fault::Layout)?;
@@ -337,21 +428,32 @@ pub fn stream_tile<S: Sha>(
             kernels::tile_load(h.ty, payload, first, cast_slice_mut(data).ok_or(Fault::Layout)?)
         }
         kind => {
-            let r = Regions::new(&h.cfg, h.positions());
+            let r = h.regions();
             let words: &[i64] = cast_slice(slab).ok_or(Fault::Layout)?;
             let reg = |g: Reg| words.get(g.at..g.at + g.len).ok_or(Fault::Layout);
             let local = kind == Kind::Local;
             let skip = if local { lane_id * cut.rows_per_lane * shape.ne0 } else { 0 };
-            kernels::tile_dot(
-                h.ty,
-                payload,
-                first,
-                cut.blocks_per_row as usize,
-                local,
-                &reg(r.x)?[skip as usize..],
-                reg(r.bs)?,
-                cast_slice_mut::<Acc>(data).ok_or(Fault::Layout)?,
-            );
+            let acc: &mut [Acc] = cast_slice_mut(data).ok_or(Fault::Layout)?;
+            let per = cut.rows_per_lane as usize;
+            let batched = h.batched();
+            for slot in 0..h.slots() {
+                if batched && !h.active(slot) {
+                    continue;
+                }
+                // a per-position matrix of local rows reads the whole input area
+                let (x, bs) = if local { (r.x, r.bs) } else { r.x_slot(slot) };
+                let at = slot as usize * per;
+                kernels::tile_dot(
+                    h.ty,
+                    payload,
+                    first,
+                    cut.blocks_per_row as usize,
+                    local,
+                    &reg(x)?[skip as usize..],
+                    reg(bs)?,
+                    acc.get_mut(at..at + per).ok_or(Fault::Layout)?,
+                );
+            }
         }
     }
     Ok(true)
@@ -370,7 +472,7 @@ pub fn advance<S: Sha>(
 ) -> Res<bool> {
     need(h.mode != MODE_DONE, Fault::Mode)?;
     need(cursor == h.cursor(), Fault::Cursor)?;
-    let r = Regions::new(&h.cfg, h.positions());
+    let r = h.regions();
     let s = Slab::new(slab).ok_or(Fault::Layout)?;
     let last = h.chunk + 1 >= h.chunks();
     match h.op() {
@@ -401,7 +503,9 @@ fn reduce<S: Sha>(h: &mut Header, s: &Slab, r: &Regions, m: Mat, lanes: &[&[u8]]
     let shape = h.shape(m);
     let cut = Cut::new(&shape, h.ty).ok_or(Fault::TensorType)?;
     let frac = type_info(h.ty).ok_or(Fault::TensorType)?.frac;
-    let per = cut.lanes_per_reduce();
+    let slots = h.slots();
+    let batched = h.batched();
+    let per = cut.lanes_per_reduce(slots);
     let from = h.chunk * per;
     let to = (from + per).min(LANES as u32);
     for k in from..to {
@@ -420,7 +524,7 @@ fn reduce<S: Sha>(h: &mut Header, s: &Slab, r: &Regions, m: Mat, lanes: &[&[u8]]
                 if want == 1 {
                     let src: &[i32] = cast_slice(data).ok_or(Fault::Layout)?;
                     // SAFETY: single live region.
-                    spread(src, unsafe { s.get(r.res) }, h.cfg.n_embd as usize);
+                    spread(src, unsafe { s.get(r.pos(h.bpos).res) }, h.cfg.n_embd as usize);
                 }
             }
             Mat::LmHead(seg) => {
@@ -429,10 +533,18 @@ fn reduce<S: Sha>(h: &mut Header, s: &Slab, r: &Regions, m: Mat, lanes: &[&[u8]]
                 h.logits_sha256 = S::hashv(&[&h.logits_sha256, &data[..16 * rows]]);
             }
             _ => {
-                let acc: &[Acc] = cast_slice(&data[..16 * rows]).ok_or(Fault::Layout)?;
-                // SAFETY: single live region.
-                let dst = unsafe { s.get(wiring(r, &h.cfg, m).1) };
-                settle(acc, &mut dst[row0.min(shape.rows as usize)..], frac + h.x_frac - FRAC);
+                let lane_rows = cut.rows_per_lane as usize * 16;
+                for slot in 0..slots {
+                    if batched && !h.active(slot) {
+                        continue;
+                    }
+                    let at = slot as usize * lane_rows;
+                    let acc: &[Acc] = cast_slice(&data[at..at + 16 * rows]).ok_or(Fault::Layout)?;
+                    let rb = r.pos(if batched { slot } else { h.bpos });
+                    // SAFETY: single live region.
+                    let dst = unsafe { s.get(wiring(&rb, &h.cfg, m).1) };
+                    settle(acc, &mut dst[row0.min(shape.rows as usize)..], frac + h.x_frac[slot as usize] - FRAC);
+                }
             }
         }
     }
@@ -459,7 +571,7 @@ fn settle(acc: &[Acc], dst: &mut [i64], s: u32) {
 /// Greedy choice; ties keep the lowest token id because rows arrive in ascending order.
 #[inline(never)]
 fn pick(h: &mut Header, acc: &[Acc], frac: u32, first: u32) {
-    let s = frac + h.x_frac - FRAC;
+    let s = frac + h.x_frac[0] - FRAC;
     let (mut best, mut id) = (h.best_logit, h.best_id);
     for (i, a) in acc.iter().enumerate() {
         let v = acc_round(a, s);
@@ -478,7 +590,10 @@ fn finish(h: &mut Header, slot: u64) -> bool {
     h.tokens[(h.prompt_len + h.n_out) as usize] = id;
     h.n_out += 1;
     if h.n_out < h.max_new && id != h.cfg.eos {
-        h.tok += 1;
+        // the new token is the next position, on its own
+        h.tok += h.nb;
+        h.nb = 1;
+        h.bpos = 0;
         h.stage = 0;
         h.pc = 0;
         h.chunk = 0;
@@ -501,6 +616,8 @@ fn finish(h: &mut Header, slot: u64) -> bool {
 }
 
 fn run_vec(h: &mut Header, s: &Slab, r: &Regions, v: VecOp) {
+    let b = h.bpos;
+    let r = &r.pos(b);
     match v {
         VecOp::RmsRes => rms_res(h, s, r),
         VecOp::LoInj(w) => lo_inj(h, s, r, w),
@@ -510,12 +627,34 @@ fn run_vec(h: &mut Header, s: &Slab, r: &Regions, v: VecOp) {
         VecOp::GdnV => gdn_v(h, s, r),
         VecOp::KvPush => kv_push(h, s, r),
         VecOp::AttnHead => attn_head(h, s, r),
-        VecOp::Route => route(h, s, r),
+        VecOp::Route => {
+            route(h, s, r, b as usize);
+            if b + 1 == h.nb {
+                union_of(h);
+            }
+        }
         VecOp::SwiGlu => swiglu(h, s, r),
-        VecOp::Accum(slot) => accum(h, s, r, slot),
+        VecOp::Accum(slot) => accum(h, s, r, slot, b as usize),
         VecOp::Combine => combine(h, s, r),
         VecOp::Finish => {}
     }
+}
+
+/// The experts of the batch in streaming order: each position's choice in its own order,
+/// without repeats. With one position this is its own choice.
+#[inline(never)]
+fn union_of(h: &mut Header) {
+    let mut n = 0;
+    for b in 0..h.nb as usize {
+        for i in 0..h.cfg.n_used as usize {
+            let e = h.selected[b][i];
+            if !h.union[..n].contains(&e) {
+                h.union[n] = e;
+                n += 1;
+            }
+        }
+    }
+    h.n_union = n as u32;
 }
 
 fn sub(v: &mut [i64], i: usize, n: usize) -> &mut [i64] {
@@ -589,10 +728,15 @@ fn combine(h: &Header, s: &Slab, r: &Regions) {
     }
 }
 
-/// Index of the current layer among the recurrent ones / among the attention ones.
+/// Index of the current layer's history among the recurrent layers. A single-batch session
+/// keeps only the layer that is running.
 fn gdn_index(h: &Header) -> usize {
     let il = h.stage - 1;
-    (il - h.cfg.full_before(il)) as usize
+    if h.single() {
+        0
+    } else {
+        (il - h.cfg.full_before(il)) as usize
+    }
 }
 
 #[inline(never)]
@@ -603,7 +747,7 @@ fn conv_prep(h: &Header, s: &Slab, r: &Regions) {
     let blocks = (c.conv_dim() / c.d_state) as usize;
     let slots = conv_slots(c, h.positions()) as usize;
     let sz = bfp_bytes(ds);
-    let t = h.tok as usize;
+    let t = h.pos() as usize;
     let (proj, x, hist) = unsafe { (s.get(r.proj), s.get(r.x), s.get_bytes(r.conv_hist)) };
     let layer = gdn_index(h) * slots * blocks * sz;
     let from = (h.chunk * CONV_CHUNK) as usize;
@@ -639,7 +783,7 @@ fn gdn_k(h: &Header, s: &Slab, r: &Regions) {
     let kh = c.k_heads as usize;
     let sz = bfp_bytes(ds);
     let (conv, tmp, hist) = unsafe { (s.get(r.conv), s.get(r.tmp), s.get_bytes(r.gdn_k)) };
-    let base = (gdn_index(h) * h.positions() as usize + h.tok as usize) * kh * sz;
+    let base = (gdn_index(h) * h.positions() as usize + h.pos() as usize) * kh * sz;
     let from = (h.chunk * GDN_K_CHUNK) as usize;
     for i in from..(from + GDN_K_CHUNK as usize).min(kh) {
         for j in [i, kh + i] {
@@ -669,7 +813,7 @@ fn gdn_head(h: &Header, s: &Slab, r: &Regions, i: usize) {
     let ds = c.d_state as usize;
     let (kh, vh) = (c.k_heads as usize, c.v_heads as usize);
     let sz = bfp_bytes(ds);
-    let t = h.tok as usize;
+    let t = h.pos() as usize;
     let layer = gdn_index(h) * h.positions() as usize;
     let (conv, ba, aux, tmp) = unsafe { (s.get(r.conv), s.get(r.ba), s.get(r.aux), s.get(r.tmp)) };
     let (hk, hu, hg) = unsafe { (s.get_bytes(r.gdn_k), s.get_bytes(r.gdn_u), s.get(r.gdn_g)) };
@@ -724,7 +868,7 @@ fn gdn_head(h: &Header, s: &Slab, r: &Regions, i: usize) {
 
 fn kv_at(h: &Header, pos: usize, head: usize) -> usize {
     let c = &h.cfg;
-    let layer = c.full_before(h.stage - 1) as usize;
+    let layer = if h.single() { 0 } else { c.full_before(h.stage - 1) as usize };
     ((layer * h.positions() as usize + pos) * c.n_kv as usize + head)
         * 2
         * bfp_bytes(c.head_dim as usize)
@@ -744,8 +888,8 @@ fn kv_push(h: &Header, s: &Slab, r: &Regions) {
     for (k, &g) in k.iter_mut().zip(&aux[hd..2 * hd]) {
         *k = mul(*k, g);
     }
-    rope(k, h.tok as usize);
-    let at = kv_at(h, h.tok as usize, j);
+    rope(k, h.pos() as usize);
+    let at = kv_at(h, h.pos() as usize, j);
     bfp_pack(k, &mut kv[at..at + sz]);
     let v = base + c.n_kv as usize * hd;
     bfp_pack(&proj[v..v + hd], &mut kv[at + sz..at + 2 * sz]);
@@ -760,7 +904,7 @@ fn attn_head(h: &Header, s: &Slab, r: &Regions) {
     let sz = bfp_bytes(hd);
     let i = h.chunk as usize;
     let j = i / (c.n_head / c.n_kv) as usize;
-    let t = h.tok as usize;
+    let t = h.pos() as usize;
     let (proj, aux, tmp, kv, y) =
         unsafe { (s.get(r.proj), s.get(r.aux), s.get(r.tmp), s.get_bytes(r.kv), s.get(r.y)) };
     let (q, rest) = tmp.split_at_mut(hd);
@@ -796,7 +940,7 @@ fn attn_head(h: &Header, s: &Slab, r: &Regions) {
 
 /// Top experts by router logit (ties keep the lower id) and their renormalized softmax.
 #[inline(never)]
-fn route(h: &mut Header, s: &Slab, r: &Regions) {
+fn route(h: &mut Header, s: &Slab, r: &Regions, b: usize) {
     let n = h.cfg.n_expert as usize;
     let used = h.cfg.n_used as usize;
     let (logr, blk) = unsafe { (s.get(r.logr), s.get(r.blk)) };
@@ -815,14 +959,14 @@ fn route(h: &mut Header, s: &Slab, r: &Regions) {
         if slot == 0 {
             top = best;
         }
-        h.selected[slot] = id as u32;
-        h.weights[slot] = exp_neg(top - best);
-        sum += h.weights[slot];
+        h.selected[b][slot] = id as u32;
+        h.weights[b][slot] = exp_neg(top - best);
+        sum += h.weights[b][slot];
     }
-    for w in &mut h.weights[..used] {
+    for w in &mut h.weights[b][..used] {
         *w = (*w << FRAC) / sum;
     }
-    h.shared_weight = sigmoid(logr[n]);
+    h.shared_weight[b] = sigmoid(logr[n]);
     blk.fill(0);
 }
 
@@ -838,8 +982,18 @@ fn swiglu(h: &Header, s: &Slab, r: &Regions) {
 }
 
 #[inline(never)]
-fn accum(h: &Header, s: &Slab, r: &Regions, slot: u32) {
-    let w = if slot == SHARED { h.shared_weight } else { h.weights[slot as usize] };
+fn accum(h: &Header, s: &Slab, r: &Regions, slot: u32, b: usize) {
+    let w = if slot == SHARED {
+        h.shared_weight[b]
+    } else {
+        // `slot` indexes the union; the weight is the one this position gave that expert
+        let e = h.union[slot as usize];
+        let used = h.cfg.n_used as usize;
+        match h.selected[b][..used].iter().position(|&x| x == e) {
+            Some(i) => h.weights[b][i],
+            None => return,
+        }
+    };
     let (out, blk) = unsafe { (s.get(r.out), s.get(r.blk)) };
     for (b, &o) in blk.iter_mut().zip(out.iter()) {
         *b = clamp_abs(*b + rshr(o * w, FRAC), 1 << 38);

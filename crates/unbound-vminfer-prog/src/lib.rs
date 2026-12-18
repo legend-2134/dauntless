@@ -7,7 +7,7 @@ use pinocchio::{
     entrypoint::lazy::{InstructionContext, MaybeAccount},
     error::ProgramError,
     sysvars::{clock::Clock, rent::Rent, Sysvar},
-    AccountView, Address, ProgramResult,
+    AccountView, Address, ProgramResult, Resize,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use unbound_common::onchain::{CANONICAL_MANIFEST_PROGRAM_ID, CANONICAL_PROTOCOL_AUTHORITY};
@@ -68,6 +68,7 @@ pub fn process_instruction(mut ctx: InstructionContext) -> ProgramResult {
         Some(&IX_BEGIN_PHASE) => begin(&mut ctx, data),
         Some(&IX_INIT_SESSION) => init(&mut ctx, data),
         Some(&IX_CLOSE) => close(&mut ctx, data),
+        Some(&IX_GROW_LANES) => grow(&mut ctx, data),
         Some(&IX_FREEZE_INDEX) => freeze(&mut ctx, data),
         _ => Err(ProgramError::InvalidInstructionData),
     }
@@ -155,8 +156,15 @@ fn check_slab(a: &AccountView, h: &Header, pid: &Address) -> ProgramResult {
 
 #[inline(always)]
 fn check_lane(a: &AccountView, hdr: &AccountView, k: u32, pid: &Address) -> ProgramResult {
-    check(a.owned_by(pid), ProgramError::IllegalOwner)?;
     check(a.data_len() == LANE_SIZE, ProgramError::InvalidAccountData)?;
+    check_lane_any_size(a, hdr, k, pid)
+}
+
+/// A lane of this session, grown or not: closing must work even if GrowLanes never ran.
+#[inline(always)]
+fn check_lane_any_size(a: &AccountView, hdr: &AccountView, k: u32, pid: &Address) -> ProgramResult {
+    check(a.owned_by(pid), ProgramError::IllegalOwner)?;
+    check(a.data_len() == LANE_SIZE || a.data_len() == LANE_OPEN, ProgramError::InvalidAccountData)?;
     let l: &LaneHead = cast(bytes(a)).ok_or(ProgramError::InvalidAccountData)?;
     check(
         l.disc == LANE_DISC && l.lane == k && &l.header == hdr.address().as_array(),
@@ -299,7 +307,7 @@ fn freeze(ctx: &mut InstructionContext, d: &[u8]) -> ProgramResult {
     check(cfg.valid() && cfg.n_phases() == u32_at(d, 2), fault(Fault::Config))?;
 
     let seeds = seeds.map(Seed::from);
-    create(&auth, &index, INDEX_SIZE, &pid, &seeds)?;
+    create(&auth, &index, INDEX_SIZE, INDEX_SIZE, &pid, &seeds)?;
     let ix: &mut TensorIndex = cast_mut(bytes_mut(&index)).ok_or(ProgramError::InvalidAccountData)?;
     ix.disc = INDEX_DISC;
     ix.frozen = 1;
@@ -316,14 +324,16 @@ fn freeze(ctx: &mut InstructionContext, d: &[u8]) -> ProgramResult {
 /// one that already holds lamports, so anybody could block it with a tiny transfer; such an
 /// account is topped up, sized and assigned instead.
 #[inline(never)]
+/// Creates `to` with `space` bytes and the rent of `funded` bytes, so it can grow to that later.
 fn create(
     payer: &AccountView,
     to: &AccountView,
     space: usize,
+    funded: usize,
     owner: &Address,
     seeds: &[Seed],
 ) -> ProgramResult {
-    let lamports = Rent::get()?.try_minimum_balance(space)?;
+    let lamports = Rent::get()?.try_minimum_balance(funded)?;
     let signer = [Signer::from(seeds)];
     let have = to.lamports();
     if have == 0 {
@@ -350,10 +360,29 @@ fn init(ctx: &mut InstructionContext, d: &[u8]) -> ProgramResult {
 
     let bump = [d[9]];
     let seeds: [&[u8]; 4] = [HEADER_SEED, payer.address().as_array(), &d[1..9], &bump];
-    create(&payer, &hdr, HEADER_SIZE, &pid, &seeds.map(Seed::from))?;
+    create(&payer, &hdr, HEADER_SIZE, HEADER_SIZE, &pid, &seeds.map(Seed::from))?;
     start(&payer, &hdr, &slab, &index, d, &pid)?;
     for (k, lane) in lanes.iter().enumerate() {
         open_lane(&payer, &hdr, lane, k as u8, d[10 + k], &pid)?;
+    }
+    Ok(())
+}
+
+/// `0x06` accounts: lanes (W), data: `[ix]`. Extends lanes that InitSession opened at
+/// `LANE_OPEN` bytes to `LANE_SIZE` with zeros; their rent was paid for the full size. It only
+/// adds zeros to this program's own lanes, so anyone may send it, and a grown lane is left alone.
+#[inline(never)]
+fn grow(ctx: &mut InstructionContext, d: &[u8]) -> ProgramResult {
+    check(d.len() == 1, ProgramError::InvalidInstructionData)?;
+    let pid = program_id(ctx);
+    for _ in 0..ctx.remaining() {
+        let mut lane = next(ctx)?;
+        check(lane.owned_by(&pid) && lane.is_writable(), ProgramError::IllegalOwner)?;
+        let n = lane.data_len();
+        check(n == LANE_OPEN || n == LANE_SIZE, ProgramError::InvalidAccountData)?;
+        let l: &LaneHead = cast(bytes(&lane)).ok_or(ProgramError::InvalidAccountData)?;
+        check(l.disc == LANE_DISC, ProgramError::InvalidAccountData)?;
+        lane.resize(LANE_SIZE)?;
     }
     Ok(())
 }
@@ -369,7 +398,7 @@ fn open_lane(
 ) -> ProgramResult {
     let (id, bump) = ([k], [bump]);
     let seeds: [&[u8]; 4] = [LANE_SEED, hdr.address().as_array(), &id, &bump];
-    create(payer, lane, LANE_SIZE, pid, &seeds.map(Seed::from))?;
+    create(payer, lane, LANE_OPEN, LANE_SIZE, pid, &seeds.map(Seed::from))?;
     let l: &mut LaneHead = cast_mut(bytes_mut(lane)).ok_or(ProgramError::InvalidAccountData)?;
     l.disc = LANE_DISC;
     l.header = *hdr.address().as_array();
@@ -420,7 +449,7 @@ fn start(
     h.lane_bumps.copy_from_slice(&d[10..at]);
 
     check(slab.owned_by(pid) && slab.is_writable(), ProgramError::IllegalOwner)?;
-    let want = Regions::new(&cfg, h.positions()).bytes();
+    let want = h.regions().bytes();
     check(slab.data_len() == want, ProgramError::AccountDataTooSmall)?;
     let head: &mut [i64] =
         cast_slice_mut(&mut bytes_mut(slab)[..8 * SLAB_HEAD_WORDS]).ok_or(ProgramError::InvalidAccountData)?;
@@ -455,14 +484,14 @@ fn close(ctx: &mut InstructionContext, d: &[u8]) -> ProgramResult {
     check(refund.address().as_array() == &h.refund_to, ProgramError::InvalidAccountData)?;
     check_slab(&slab, h, &pid)?;
     for (k, lane) in lanes.iter().enumerate() {
-        check_lane(lane, &hdr, k as u32, &pid)?;
+        check_lane_any_size(lane, &hdr, k as u32, &pid)?;
     }
     if let Some((receipt, system)) = &extra {
         check(h.mode == MODE_DONE, fault(Fault::Mode))?;
         check(system.address() == &SYSTEM_PROGRAM, ProgramError::IncorrectProgramId)?;
         let bump = [d[2]];
         let seeds: [&[u8]; 3] = [RECEIPT_SEED, hdr.address().as_array(), &bump];
-        create(&auth, receipt, RECEIPT_SIZE, &pid, &seeds.map(Seed::from))?;
+        create(&auth, receipt, RECEIPT_SIZE, RECEIPT_SIZE, &pid, &seeds.map(Seed::from))?;
         h.receipt.bump = d[2];
         bytes_mut(receipt).copy_from_slice(bytes_of(&h.receipt));
     }

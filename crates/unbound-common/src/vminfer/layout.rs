@@ -1,6 +1,6 @@
 //! Zero-copy account layouts.
 
-use super::arch::{Cfg, LANES, MAX_TOKENS, MAX_USED};
+use super::arch::{Cfg, LANES, MAX_BATCH, MAX_TOKENS, MAX_UNION, MAX_USED};
 use super::fx::bfp_bytes;
 use super::kernels::Acc;
 
@@ -16,6 +16,7 @@ pub const IX_BEGIN_PHASE: u8 = 0x02;
 pub const IX_STREAM_TILE: u8 = 0x03;
 pub const IX_ADVANCE: u8 = 0x04;
 pub const IX_CLOSE: u8 = 0x05;
+pub const IX_GROW_LANES: u8 = 0x06;
 
 pub const INDEX_SEED: &[u8] = &[0x7b, 0xe1, 0x94, 0x0c, 0xd8, 0x33, 0xaf, 0x52];
 pub const HEADER_SEED: &[u8] = &[0xc9, 0x16, 0xf4, 0x8d, 0x21, 0xba, 0x05, 0x9e];
@@ -91,12 +92,17 @@ pub struct Header {
     pub n_out: u32,
     pub tokens: [u32; MAX_TOKENS + 1],
 
-    /// Cursor: position, stage, program counter, chunk.
+    /// Cursor: first position of the batch, stage, program counter, chunk.
     pub tok: u32,
     pub stage: u32,
     pub pc: u32,
     pub chunk: u32,
     pub mode: u32,
+    /// Positions `tok..tok + nb` go through the layers together. Steps that run once per
+    /// position are at position `tok + bpos`.
+    pub nb: u32,
+    pub bpos: u32,
+    pub n_union: u32,
 
     /// Active phase.
     pub epoch: u32,
@@ -104,15 +110,18 @@ pub struct Header {
     pub ty: u32,
     pub ne0: u32,
     pub rows: u32,
-    pub x_frac: u32,
     pub only_lane: u32,
     pub only_tile: u32,
-
-    pub selected: [u32; MAX_USED],
     pub pad2: u32,
-    /// Router weights of the selected experts and of the shared expert, Q24.
-    pub weights: [i64; MAX_USED],
-    pub shared_weight: i64,
+    /// Fraction bits of the quantized input of each accumulator slot.
+    pub x_frac: [u32; MAX_BATCH],
+
+    /// Experts each position of the batch chose, and their union in streaming order.
+    pub selected: [[u32; MAX_USED]; MAX_BATCH],
+    pub union: [u32; MAX_UNION],
+    /// Router weights of each position's experts and of the shared expert, Q24.
+    pub weights: [[i64; MAX_USED]; MAX_BATCH],
+    pub shared_weight: [i64; MAX_BATCH],
 
     pub best_logit: i64,
     pub best_id: u32,
@@ -137,14 +146,25 @@ pub struct LaneHead {
     pub reserved: [u64; 5],
 }
 pub const LANE_HEAD: usize = 128;
-pub const LANE_DATA: usize = 8192;
+/// One 16-byte accumulator per row for every position of a batch: the widest matrix has 384
+/// rows per lane.
+pub const LANE_DATA: usize = MAX_BATCH * 384 * 16;
 pub const LANE_SIZE: usize = LANE_HEAD + LANE_DATA;
+/// A program can give an account it creates at most 10,240 bytes in one instruction. InitSession
+/// opens each lane at this size with the rent of a full lane, and GrowLanes, the next instruction
+/// of the same transaction, extends it with zeros to `LANE_SIZE`.
+pub const LANE_OPEN: usize = if LANE_SIZE < 10_240 { LANE_SIZE } else { 10_240 };
 pub const MAX_LANE_TILES: u32 = 256;
 
 const _: () = assert!(core::mem::size_of::<TensorIndex>() == INDEX_SIZE);
 const _: () = assert!(core::mem::size_of::<Receipt>() == RECEIPT_SIZE);
 const _: () = assert!(core::mem::size_of::<LaneHead>() == LANE_HEAD);
 const _: () = assert!(HEADER_SIZE % 8 == 0 && HEADER_SIZE <= 10_240);
+// `Pod` needs a header without padding: the u32 fields before the i64 ones come in even numbers.
+const _: () = assert!(
+    core::mem::offset_of!(Header, weights) == core::mem::offset_of!(Header, union) + 4 * MAX_UNION
+        && core::mem::offset_of!(Header, tok) % 8 == 0
+);
 
 /// Types whose every bit pattern is valid and that have no padding.
 ///
@@ -200,29 +220,40 @@ pub struct Reg {
 }
 
 /// Slab map, in 8-byte words.
+///
+/// Shared by the whole batch: the quantized phase input (one slot per position), loaded
+/// auxiliary weights, scratch, and the recurrent and attention history. Every position has its
+/// own copy of the rest. Inside a position's copy the three parts of a layer reuse one area:
+/// the mixer (`xn`, `gate`, `lo`), the attention block (`proj`, `conv`, `ba`, `y`) and the
+/// feed-forward block (`logr`, `gu`, `h`) are never alive at the same time, and no step takes
+/// regions of two of them at once.
 #[derive(Clone, Copy, Debug)]
 pub struct Regions {
-    /// Quantized phase input and its sums over 16 entries.
+    /// Quantized phase input and its sums over 16 entries; slot `i` starts `i * xs` words in.
     pub x: Reg,
     pub bs: Reg,
-    /// The parallel residual streams, their normed copy and the mixer gate.
+    pub xs: usize,
+    pub aux: Reg,
+    pub tmp: Reg,
+    /// The parallel residual streams, the mixer's injection weights, its output, the block
+    /// output and the matrix output that the vector steps read.
     pub res: Reg,
-    pub xn: Reg,
-    pub gate: Reg,
     pub inj: Reg,
-    pub lo: Reg,
     pub mix: Reg,
     pub blk: Reg,
     pub out: Reg,
+    pub xn: Reg,
+    pub gate: Reg,
+    pub lo: Reg,
     pub proj: Reg,
     pub conv: Reg,
     pub ba: Reg,
-    pub aux: Reg,
     pub y: Reg,
+    pub logr: Reg,
     pub gu: Reg,
     pub h: Reg,
-    pub logr: Reg,
-    pub tmp: Reg,
+    /// Words between the copies of two positions.
+    pub stride: usize,
     /// Recurrent and attention history.
     pub conv_hist: Reg,
     pub gdn_k: Reg,
@@ -234,52 +265,107 @@ pub struct Regions {
 
 pub const SLAB_HEAD_WORDS: usize = 8;
 
+/// The whole session is one batch: the prompt fits in it and nothing is generated after the
+/// first output token, so each layer's history is dead once the layer is done.
+pub const fn single_batch(prompt_len: u32, max_new: u32) -> bool {
+    prompt_len as usize <= MAX_BATCH && max_new == 1
+}
+
 impl Regions {
-    pub fn new(c: &Cfg, positions: u32) -> Self {
+    pub fn new(c: &Cfg, prompt_len: u32, max_new: u32) -> Self {
+        let positions = prompt_len + max_new - 1;
+        let copies = prompt_len.clamp(1, MAX_BATCH as u32) as usize;
+        let single = single_batch(prompt_len, max_new);
         let mut at = SLAB_HEAD_WORDS;
-        let mut r = |len: u32| {
-            let g = Reg { at, len: len as usize };
-            at += len as usize;
+        fn take(at: &mut usize, len: usize) -> Reg {
+            let g = Reg { at: *at, len };
+            *at += len;
             g
+        }
+        let w = |v: u32| v as usize;
+        let ds = bfp_bytes(w(c.d_state)) / 8;
+        let hd = bfp_bytes(w(c.head_dim)) / 8;
+        let full = w(c.full_before(c.n_layer));
+        let gdn = w(c.n_layer) - full;
+        let (gdn_layers, full_layers) = if single { (gdn.min(1), full.min(1)) } else { (gdn, full) };
+        let blocks = w(c.conv_dim() / c.d_state);
+        let p = w(positions);
+        let xs = w(c.hc_dim().max(c.v_dim()).max(c.attn_dim()).max(c.n_ff).max(c.n_ff_sh));
+
+        let x = take(&mut at, (copies * xs).max(w(c.d_conv * c.conv_dim())));
+        let bs = take(&mut at, copies * xs / 16);
+        let aux = take(&mut at, w((2 * c.v_heads + c.d_state).max(2 * c.head_dim)));
+        let tmp = take(&mut at, 1024);
+        let base = at;
+        let res = take(&mut at, w(c.hc_dim()));
+        let inj = take(&mut at, w(c.hc));
+        let mix = take(&mut at, w(c.n_embd));
+        let blk = take(&mut at, w(c.n_embd));
+        let out = take(&mut at, w(c.n_embd.max(c.hc_rank + c.hc)));
+        let shared = at;
+        let part = |lens: &[usize]| {
+            let mut a = shared;
+            let regs: [Reg; 4] = core::array::from_fn(|i| {
+                let len = lens.get(i).copied().unwrap_or(0);
+                let g = Reg { at: a, len };
+                a += len;
+                g
+            });
+            (regs, a)
         };
-        let ds = bfp_bytes(c.d_state as usize) as u32 / 8;
-        let hd = bfp_bytes(c.head_dim as usize) as u32 / 8;
-        let full = c.full_before(c.n_layer);
-        let gdn = c.n_layer - full;
-        let dot_in = c.hc_dim().max(c.v_dim()).max(c.attn_dim()).max(c.n_ff).max(c.n_ff_sh);
-        let blocks = c.conv_dim() / c.d_state;
-        let regs = Self {
-            x: r(dot_in.max(c.d_conv * c.conv_dim())),
-            bs: r(dot_in / 16),
-            res: r(c.hc_dim()),
-            xn: r(c.hc_dim()),
-            gate: r(c.hc_dim()),
-            inj: r(c.hc),
-            lo: r(c.hc_rank),
-            mix: r(c.n_embd),
-            blk: r(c.n_embd),
-            out: r(c.n_embd.max(c.hc_rank + c.hc)),
-            proj: r((c.conv_dim() + c.v_dim()).max(2 * (c.attn_dim() + c.n_kv * c.head_dim))),
-            conv: r(c.conv_dim()),
-            ba: r(2 * c.v_heads),
-            aux: r((2 * c.v_heads + c.d_state).max(2 * c.head_dim)),
-            y: r(c.v_dim().max(c.attn_dim())),
-            gu: r(2 * c.n_ff.max(c.n_ff_sh)),
-            h: r(c.n_ff.max(c.n_ff_sh)),
-            logr: r(c.n_expert + 1),
-            tmp: r(1024),
-            conv_hist: r(gdn * conv_slots(c, positions) * blocks * ds),
-            gdn_k: r(gdn * positions * c.k_heads * ds),
-            gdn_u: r(gdn * positions * c.v_heads * ds),
-            gdn_g: r(gdn * positions * c.v_heads),
-            kv: r(full * positions * c.n_kv * 2 * hd),
-            words: 0,
-        };
-        Self { words: at, ..regs }
+        let ([xn, gate, lo, _], e1) = part(&[w(c.hc_dim()), w(c.hc_dim()), w(c.hc_rank)]);
+        let ([proj, conv, ba, y], e2) = part(&[
+            w((c.conv_dim() + c.v_dim()).max(2 * (c.attn_dim() + c.n_kv * c.head_dim))),
+            w(c.conv_dim()),
+            w(2 * c.v_heads),
+            w(c.v_dim().max(c.attn_dim())),
+        ]);
+        let ([logr, gu, h, _], e3) = part(&[w(c.n_expert + 1), w(2 * c.n_ff.max(c.n_ff_sh)), w(c.n_ff.max(c.n_ff_sh))]);
+        let stride = e1.max(e2).max(e3) - base;
+        at = base + copies * stride;
+        let conv_hist = take(&mut at, gdn_layers * w(conv_slots(c, positions)) * blocks * ds);
+        let gdn_k = take(&mut at, gdn_layers * p * w(c.k_heads) * ds);
+        let gdn_u = take(&mut at, gdn_layers * p * w(c.v_heads) * ds);
+        let gdn_g = take(&mut at, gdn_layers * p * w(c.v_heads));
+        let kv = take(&mut at, full_layers * p * w(c.n_kv) * 2 * hd);
+        Self {
+            x, bs, xs, aux, tmp, res, inj, mix, blk, out, xn, gate, lo, proj, conv, ba, y, logr, gu, h,
+            stride, conv_hist, gdn_k, gdn_u, gdn_g, kv, words: at,
+        }
     }
 
     pub fn bytes(&self) -> usize {
         self.words * 8
+    }
+
+    /// The map with the per-position regions of position `b` of the batch.
+    pub fn pos(&self, b: u32) -> Self {
+        let d = b as usize * self.stride;
+        let m = |g: Reg| Reg { at: g.at + d, len: g.len };
+        Self {
+            res: m(self.res),
+            inj: m(self.inj),
+            mix: m(self.mix),
+            blk: m(self.blk),
+            out: m(self.out),
+            xn: m(self.xn),
+            gate: m(self.gate),
+            lo: m(self.lo),
+            proj: m(self.proj),
+            conv: m(self.conv),
+            ba: m(self.ba),
+            y: m(self.y),
+            logr: m(self.logr),
+            gu: m(self.gu),
+            h: m(self.h),
+            ..*self
+        }
+    }
+
+    /// Input slot `i` of a batched matrix, and its sums.
+    pub fn x_slot(&self, i: u32) -> (Reg, Reg) {
+        let i = i as usize;
+        (Reg { at: self.x.at + i * self.xs, len: self.xs }, Reg { at: self.bs.at + i * self.xs / 16, len: self.xs / 16 })
     }
 }
 
