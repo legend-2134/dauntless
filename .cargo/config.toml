@@ -6,6 +6,7 @@ rustflags = [
     "--remap-path-prefix=crates/unbound-oracle-prog=o0",
     "--remap-path-prefix=crates/unbound-propamm-prog=p0",
     "--remap-path-prefix=crates/unbound-vminfer-prog=v0",
+    "--remap-path-prefix=crates/unbound-compute-court-prog=cc0",
     "--remap-path-prefix=crates/unbound-common=c0",
     "--remap-path-prefix=crates/unbound-common/src/propamm.rs=c0/src/p1.rs",
 ]

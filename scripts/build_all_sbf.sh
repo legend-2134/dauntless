@@ -21,6 +21,7 @@ cargo build-sbf --manifest-path "${ROOT_DIR}/crates/unbound-reflex-prog/Cargo.to
 cargo build-sbf --manifest-path "${ROOT_DIR}/crates/unbound-oracle-prog/Cargo.toml"   --sbf-out-dir "${OUT_DIR}" --arch v3
 cargo build-sbf --manifest-path "${ROOT_DIR}/crates/unbound-propamm-prog/Cargo.toml"  --sbf-out-dir "${OUT_DIR}" --arch v3
 cargo build-sbf --manifest-path "${ROOT_DIR}/crates/unbound-vminfer-prog/Cargo.toml"  --sbf-out-dir "${OUT_DIR}" --arch v3
+cargo build-sbf --manifest-path "${ROOT_DIR}/crates/unbound-compute-court-prog/Cargo.toml" --sbf-out-dir "${OUT_DIR}" --arch v3
 
 echo "==> Building standalone mock CPI test fixtures..."
 cargo build-sbf --manifest-path "${ROOT_DIR}/crates/unbound-reflex-prog/tests/mock-defi-caller/Cargo.toml"     --sbf-out-dir "${OUT_DIR}" --arch v3
@@ -33,6 +34,7 @@ for f in \
   "${OUT_DIR}/unbound_oracle_prog.so" \
   "${OUT_DIR}/unbound_propamm_prog.so" \
   "${OUT_DIR}/unbound_vminfer_prog.so" \
+  "${OUT_DIR}/unbound_compute_court_prog.so" \
   "${OUT_DIR}/mock_defi_caller.so" \
   "${OUT_DIR}/mock_oracle_consumer.so"; do
   printf "  %-42s " "$(basename "$f")"

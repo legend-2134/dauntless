@@ -7,6 +7,7 @@ members = [
     "crates/unbound-oracle-prog",
     "crates/unbound-propamm-prog",
     "crates/unbound-vminfer-prog",
+    "crates/unbound-compute-court-prog",
     "crates/dauntless-jupiter-sdk",
     "crates/unbound-blaster",
     "crates/unbound-cli",
