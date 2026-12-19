@@ -64,5 +64,32 @@ All builds and tests were executed with `CUDA_VISIBLE_DEVICES="" RAYON_NUM_THREA
 ---
 
 ## Remaining Work / Follow-On Phases
-- `nvcc` was not present on this host (CPU-only verification enforced via `CUDA_VISIBLE_DEVICES=""`); `kernels/vminfer_int_tile.cu` was compile- and bit-parity-verified via its shared `VMINFER_HD` functions under `gcc -O2 -Wall -Wextra -Werror`, and should also be compiled with `nvcc --ptx` / run on a dedicated test GPU in Phase 2 when integrating into the third-party GPU node daemon.
-- No live mainnet deployment or systemd service wiring was performed (per Track A constraints).
+- **Ship-Prep Complete (Genesis Node #1 + RTX 3090 CUDA FFI + Deploy Tooling):**
+  - **RTX 3090 CUDA Integer Tile Library (`target/cuda/libvminfer_int_tile.so`):**
+    - Compiled with `/home/qwen/miniforge3/envs/trellis2/bin/nvcc -ccbin /home/qwen/miniforge3/envs/trellis2/bin/g++ -O3 -arch=sm_86 --shared` via `scripts/build-cuda-kernel.sh` (1,060,232 bytes).
+    - Added host-managed single-tile CUDA context FFI (`vminfer_cuda_device_info`, `vminfer_cuda_ctx_create`, `vminfer_cuda_ctx_eval_tile`, `vminfer_cuda_ctx_destroy`) inside `#ifdef __CUDACC__` while preserving 100% of existing device kernels and `gcc -O2 -Wall -Wextra -Werror` host parity checks.
+  - **Genesis Node #1 Verifiable Inference HTTP Server & CLI (`crates/unbound-compute-node`, binary `dauntless-compute-node`):**
+    - `GET /health` — node pubkey, program ID, `NodeBondAccount` PDA, RTX 3090 GPU status (`cuda-sm86` / `cpu-ref` fallback), active cached sessions, live on-chain bond status.
+    - `GET /v1/node-info` — Genesis Node #1 metadata, supported deterministic Q4_K_M models + weight Merkle roots, pricing (`lamports_per_token`), and `ComputeCourt` protocol parameters.
+    - `POST /v1/infer` — executes 64-tile integer `vminfer` Q4_K_M trace on RTX 3090 via `libvminfer_int_tile.so` FFI (with automatic bit-identical CPU fallback), verifies optional `DAUNTLESS_CC_V01` `ChunkVoucher` Ed25519 signatures, signs canonical `DAUNTLESS_CC_R01` `CommitmentReceipt`, and caches the execution trace for bisection defense.
+    - `POST /v1/dispute/midpoint` & `POST /v1/dispute/tile-proof` — automatic bisection defender returning exact midpoint hashes and self-verified Q4_K Merkle proofs + raw `0x07 ResolveSingleTile` instruction payloads.
+    - CLI subcommands: `serve`, `register-node` (`0x00 RegisterNode`, 1 SOL minimum bond, Mainnet `--confirm-mainnet` safety gate), and `node-status`.
+  - **Operations & Deploy Tooling:**
+    - `scripts/deploy-compute-court.sh` (`--cluster devnet|mainnet`, explicit `--confirm-mainnet` safety gate, 1x `--max-len` minimum rent check, on-chain ELF verification, local manifest output).
+    - `scripts/register-genesis-node.sh` (wrapper around `dauntless-compute-node register-node` with manifest auto-discovery).
+    - `deploy/dauntless-compute-node.service` (hardened user systemd unit template; not enabled/started on Mainnet).
+- **Live Verification Results (Phase 2 Ship-Prep):**
+  - `CUDA_VISIBLE_DEVICES="" RAYON_NUM_THREADS=6 nice -n 15 cargo test -p unbound-compute-court-prog -p unbound-compute-node -p unbound-common`: **47 passed, 0 failed** (including `http_genesis_node_defends_live_litesvm_compute_court_dispute`, proving HTTP `/v1/infer` -> 6x `/v1/dispute/midpoint` -> `/v1/dispute/tile-proof` defends a live LiteSVM `RegisterNode` + `OpenDispute` + 6-round `BisectStep` + `ResolveSingleTile` challenge and slashes the false challenger's counter-bond into the node's bond PDA).
+  - `cargo clippy -p unbound-compute-court-prog -p unbound-compute-node --no-deps --all-targets -- -D warnings`: **PASS (0 warnings)**.
+  - **Live RTX 3090 (`cuda-sm86`) vs CPU (`cpu-ref`) HTTP Smoke Test:**
+    - Verified `GET /health` (`NVIDIA GeForce RTX 3090`, CC `8.6`, `libvminfer_int_tile.so` loaded), `GET /v1/node-info`, `POST /v1/infer`, `POST /v1/dispute/midpoint`, `POST /v1/dispute/tile-proof` on ephemeral ports with ephemeral keypairs.
+    - Verified **100% bit-for-bit parity** between `cuda-sm86` and `cpu-ref` (`layer_merkle_root`, `logits_sha256`, `output_tokens`, `acc_out`, `y_q24`, and `IX_RESOLVE_SINGLE_TILE` payload) plus strict Ed25519 verification of `DAUNTLESS_CC_R01` receipts.
+  - **Solana Devnet / Mainnet Rent & Bond Readiness:**
+    - Devnet faucet was rate-limited (`0 SOL` on default devnet keypair), so live Devnet program broadcast was skipped; `RegisterNode` + `OpenDispute` + 6-round `BisectStep` + `ResolveSingleTile` were proven end-to-end in LiteSVM against the 91,968-byte sBPFv3 ELF.
+    - Exact Mainnet cost verified via `solana rent --url https://api.mainnet-beta.solana.com`:
+      - ProgramData rent (92,013 bytes, `--max-len 91968`): `0.237263075 SOL`
+      - Program account rent (36 bytes): `0.000422300 SOL`
+      - Deploy tx fees (~91 chunk writes, priority fee 0): `~0.000475000 SOL`
+      - Temporary deploy buffer (refunded immediately): `0.237242475 SOL` (peak balance needed during deploy: `~0.475402850 SOL`; permanent program deploy cost: `0.238160375 SOL`)
+      - Genesis Node #1 `0x00 RegisterNode` bond: `1.000000000 SOL` recoverable bond + `0.000638600 SOL` (`NodeBondAccount` 120-byte PDA rent) + `0.000005000 SOL` tx fee = `1.000643600 SOL`
+      - **Total Mainnet permanent outlay (deploy + Genesis Node #1 bond):** `~1.238803975 SOL` (pending operator sign-off before passing `--confirm-mainnet`).

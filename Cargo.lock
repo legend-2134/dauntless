@@ -5928,6 +5928,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-compute-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "bs58",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libc",
+ "litesvm",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "solana-address 2.8.0",
+ "solana-hash",
+ "solana-instruction 3.5.1",
+ "solana-keypair",
+ "solana-message",
+ "solana-signature",
+ "solana-signer",
+ "solana-system-interface",
+ "solana-transaction",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "unbound-common",
+ "unbound-compute-court-prog",
+ "wincode",
+]
+
+[[package]]
 name = "unbound-manifest-prog"
 version = "0.1.0"
 dependencies = [

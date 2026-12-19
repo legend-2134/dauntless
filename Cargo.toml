@@ -8,6 +8,7 @@ members = [
     "crates/unbound-propamm-prog",
     "crates/unbound-vminfer-prog",
     "crates/unbound-compute-court-prog",
+    "crates/unbound-compute-node",
     "crates/dauntless-jupiter-sdk",
     "crates/unbound-blaster",
     "crates/unbound-cli",
@@ -29,6 +30,7 @@ chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 hex = "0.4"
+libc = "0.2"
 litesvm = "0.18.3"
 memmap2 = "0.9"
 rand = "0.8"

@@ -87,6 +87,8 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <stdlib.h>
+#include <string.h>
 #define VMINFER_HD __host__ __device__ __forceinline__
 #define VMINFER_UNROLL _Pragma("unroll")
 #else
@@ -392,6 +394,157 @@ int32_t vminfer_acc_round_cuda(
         acc_in, out_q24, num_rows, round_shift
     );
     return (int32_t)cudaGetLastError();
+}
+
+/// Queries CUDA device metadata for `device_idx` without allocating any VRAM.
+/// Returns `0` on success, or a non-zero error code if no GPU / invalid index.
+int32_t vminfer_cuda_device_info(
+    int32_t device_idx,
+    char* name_buf,
+    uint32_t name_buf_len,
+    int32_t* cc_major,
+    int32_t* cc_minor,
+    uint64_t* total_mem_bytes
+) {
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0 || device_idx < 0 || device_idx >= count) {
+        return (err != cudaSuccess) ? (int32_t)err : -1;
+    }
+    cudaDeviceProp prop;
+    err = cudaGetDeviceProperties(&prop, device_idx);
+    if (err != cudaSuccess) {
+        return (int32_t)err;
+    }
+    if (name_buf && name_buf_len > 0u) {
+        size_t n = strlen(prop.name);
+        if (n >= (size_t)name_buf_len) {
+            n = (size_t)name_buf_len - 1u;
+        }
+        memcpy(name_buf, prop.name, n);
+        name_buf[n] = '\0';
+    }
+    if (cc_major) {
+        *cc_major = prop.major;
+    }
+    if (cc_minor) {
+        *cc_minor = prop.minor;
+    }
+    if (total_mem_bytes) {
+        *total_mem_bytes = (uint64_t)prop.totalGlobalMem;
+    }
+    return 0;
+}
+
+/// Persistent single-tile GPU context (~2 KB total VRAM) for zero-churn tile execution.
+typedef struct VminferCudaCtx {
+    int32_t device_idx;
+    cudaStream_t stream;
+    uint8_t* d_q4k;
+    int32_t* d_x_q20;
+    int64_t* d_bs;
+    VminferAcc128* d_acc;
+    int64_t* d_out_q24;
+} VminferCudaCtx;
+
+VminferCudaCtx* vminfer_cuda_ctx_create(int32_t device_idx, int32_t* out_err) {
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0 || device_idx < 0 || device_idx >= count) {
+        if (out_err) *out_err = (err != cudaSuccess) ? (int32_t)err : -1;
+        return NULL;
+    }
+    err = cudaSetDevice(device_idx);
+    if (err != cudaSuccess) {
+        if (out_err) *out_err = (int32_t)err;
+        return NULL;
+    }
+    VminferCudaCtx* ctx = (VminferCudaCtx*)calloc(1, sizeof(VminferCudaCtx));
+    if (!ctx) {
+        if (out_err) *out_err = -2;
+        return NULL;
+    }
+    ctx->device_idx = device_idx;
+
+    if ((err = cudaStreamCreate(&ctx->stream)) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_q4k, VMINFER_Q4K_BLOCK_BYTES)) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_bs, 16u * sizeof(int64_t))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_acc, sizeof(VminferAcc128))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_out_q24, sizeof(int64_t))) != cudaSuccess) goto fail;
+
+    if (out_err) *out_err = 0;
+    return ctx;
+
+fail:
+    if (ctx->d_out_q24) cudaFree(ctx->d_out_q24);
+    if (ctx->d_acc) cudaFree(ctx->d_acc);
+    if (ctx->d_bs) cudaFree(ctx->d_bs);
+    if (ctx->d_x_q20) cudaFree(ctx->d_x_q20);
+    if (ctx->d_q4k) cudaFree(ctx->d_q4k);
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    free(ctx);
+    if (out_err) *out_err = (int32_t)err;
+    return NULL;
+}
+
+/// Evaluates one Q4_K super-block (256 weights, 144 bytes) on the GPU from host buffers:
+/// computes `bs` on-device, executes `vminfer_q4k_tile_dot_cuda`, and optionally rounds to Q24.
+int32_t vminfer_cuda_ctx_eval_tile(
+    VminferCudaCtx* ctx,
+    const uint8_t* h_q4k_block,
+    const int32_t* h_x_q20,
+    VminferAcc128* h_acc_io,
+    int64_t* h_out_q24,
+    uint32_t round_shift
+) {
+    if (!ctx || !h_q4k_block || !h_x_q20 || !h_acc_io) {
+        return -1;
+    }
+    if (h_out_q24 && (round_shift == 0u || round_shift >= 64u)) {
+        return -1;
+    }
+    cudaError_t err = cudaSetDevice(ctx->device_idx);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    err = cudaMemcpyAsync(ctx->d_q4k, h_q4k_block, VMINFER_Q4K_BLOCK_BYTES, cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    err = cudaMemcpyAsync(ctx->d_x_q20, h_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t), cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    err = cudaMemcpyAsync(ctx->d_acc, h_acc_io, sizeof(VminferAcc128), cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    int32_t rc = vminfer_compute_bs_cuda(ctx->d_x_q20, ctx->d_bs, 16u, (void*)ctx->stream);
+    if (rc != 0) return rc;
+    rc = vminfer_q4k_tile_dot_cuda(ctx->d_q4k, ctx->d_x_q20, ctx->d_bs, ctx->d_acc, 1u, 1u, (void*)ctx->stream);
+    if (rc != 0) return rc;
+
+    if (h_out_q24) {
+        rc = vminfer_acc_round_cuda(ctx->d_acc, ctx->d_out_q24, 1u, round_shift, (void*)ctx->stream);
+        if (rc != 0) return rc;
+    }
+
+    err = cudaMemcpyAsync(h_acc_io, ctx->d_acc, sizeof(VminferAcc128), cudaMemcpyDeviceToHost, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    if (h_out_q24) {
+        err = cudaMemcpyAsync(h_out_q24, ctx->d_out_q24, sizeof(int64_t), cudaMemcpyDeviceToHost, ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+    }
+
+    err = cudaStreamSynchronize(ctx->stream);
+    return (int32_t)err;
+}
+
+void vminfer_cuda_ctx_destroy(VminferCudaCtx* ctx) {
+    if (!ctx) return;
+    cudaSetDevice(ctx->device_idx);
+    if (ctx->d_out_q24) cudaFree(ctx->d_out_q24);
+    if (ctx->d_acc) cudaFree(ctx->d_acc);
+    if (ctx->d_bs) cudaFree(ctx->d_bs);
+    if (ctx->d_x_q20) cudaFree(ctx->d_x_q20);
+    if (ctx->d_q4k) cudaFree(ctx->d_q4k);
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    free(ctx);
 }
 
 #endif // __CUDACC__
