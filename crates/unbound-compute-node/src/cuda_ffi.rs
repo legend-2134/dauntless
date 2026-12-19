@@ -36,7 +36,36 @@ type FnCtxEvalTile = unsafe extern "C" fn(
     round_shift: u32,
 ) -> i32;
 
+type FnCtxMaxTiles = unsafe extern "C" fn(ctx: *const c_void) -> u32;
+
+type FnCtxUploadWeights =
+    unsafe extern "C" fn(ctx: *mut c_void, h_q4k_blocks: *const u8, num_tiles: u32) -> i32;
+
+type FnCtxEvalCourtTrace = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    h_q4k_blocks: *const u8,
+    h_x0: *const i32,
+    h_acc_out: *mut VminferAcc128,
+    h_y_q24_out: *mut i64,
+    h_x_phases_out: *mut i32,
+    num_phases: u32,
+    tile_count: u32,
+    round_shift: u32,
+    use_cuda_graph: i32,
+) -> i32;
+
 type FnCtxDestroy = unsafe extern "C" fn(ctx: *mut c_void);
+
+/// Maximum tiles per phase supported by `vminfer_court_trace_fused_kernel` (32 warps = 1024 threads).
+pub const FUSED_MAX_TILE_COUNT: usize = 32;
+
+/// Output of a single-launch fused GPU court trace across all phases and tiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedCourtTraceOutput {
+    pub acc_out: Vec<Acc>,
+    pub y_q24: Vec<i64>,
+    pub x_phases: Vec<[i32; Q4K_BLOCK_ELEMS]>,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GpuStatus {
@@ -49,11 +78,19 @@ pub struct GpuStatus {
     pub fallback_reason: Option<String>,
 }
 
+struct FusedCourtFns {
+    upload_weights_fn: FnCtxUploadWeights,
+    eval_court_trace_fn: FnCtxEvalCourtTrace,
+    max_tiles: u32,
+}
+
 struct CudaHandle {
     lib: *mut c_void,
     ctx: *mut c_void,
     eval_tile_fn: FnCtxEvalTile,
     destroy_fn: FnCtxDestroy,
+    fused: Option<FusedCourtFns>,
+    resident_weights_key: Option<([u8; 32], usize)>,
 }
 
 // SAFETY: Access to `CudaHandle` is exclusively serialized through `Mutex<CudaHandle>`.
@@ -77,11 +114,12 @@ impl Drop for CudaHandle {
 
 pub struct CudaTileBackend {
     handle: Option<Mutex<CudaHandle>>,
+    fused_max_tiles: usize,
     status: GpuStatus,
 }
 
 impl CudaTileBackend {
-    /// Attempts to load `libvminfer_int_tile.so` and initialize a persistent single-tile context
+    /// Attempts to load `libvminfer_int_tile.so` and initialize a persistent GPU context
     /// on `device_idx`. If `force_cpu` is true or CUDA is unavailable, cleanly falls back to
     /// `cpu-ref` without failing startup.
     pub fn try_init(lib_path: &Path, device_idx: i32, force_cpu: bool) -> Self {
@@ -97,10 +135,18 @@ impl CudaTileBackend {
         }
 
         match Self::load_cuda(lib_path, device_idx) {
-            Ok((handle, status)) => Self {
-                handle: Some(Mutex::new(handle)),
-                status,
-            },
+            Ok((handle, status)) => {
+                let fused_max_tiles = handle
+                    .fused
+                    .as_ref()
+                    .map(|f| f.max_tiles as usize)
+                    .unwrap_or(0);
+                Self {
+                    handle: Some(Mutex::new(handle)),
+                    fused_max_tiles,
+                    status,
+                }
+            }
             Err(err) => Self::cpu_fallback(path_str, err.to_string()),
         }
     }
@@ -108,6 +154,7 @@ impl CudaTileBackend {
     fn cpu_fallback(path_str: String, reason: String) -> Self {
         Self {
             handle: None,
+            fused_max_tiles: 0,
             status: GpuStatus {
                 backend: "cpu-ref".to_string(),
                 device_name: "CPU Integer Reference".to_string(),
@@ -144,6 +191,16 @@ impl CudaTileBackend {
                 bail!("missing required symbol `{name}` in {}", lib_path.display());
             }
             Ok(ptr)
+        };
+
+        let load_opt_sym = |name: &str| -> Option<*mut c_void> {
+            let c_name = CString::new(name).ok()?;
+            let ptr = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(ptr)
+            }
         };
 
         let init_result = (|| -> Result<(CudaHandle, GpuStatus)> {
@@ -187,6 +244,31 @@ impl CudaTileBackend {
                 bail!("vminfer_cuda_ctx_create failed (err={create_err})");
             }
 
+            let fused = match (
+                load_opt_sym("vminfer_cuda_ctx_max_tiles"),
+                load_opt_sym("vminfer_cuda_ctx_upload_weights"),
+                load_opt_sym("vminfer_cuda_ctx_eval_court_trace"),
+            ) {
+                (Some(p_max), Some(p_up), Some(p_eval)) => {
+                    let max_tiles_fn: FnCtxMaxTiles = unsafe { std::mem::transmute(p_max) };
+                    let upload_weights_fn: FnCtxUploadWeights =
+                        unsafe { std::mem::transmute(p_up) };
+                    let eval_court_trace_fn: FnCtxEvalCourtTrace =
+                        unsafe { std::mem::transmute(p_eval) };
+                    let max_tiles = unsafe { max_tiles_fn(ctx) };
+                    if max_tiles > 0 {
+                        Some(FusedCourtFns {
+                            upload_weights_fn,
+                            eval_court_trace_fn,
+                            max_tiles,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
             let backend = format!("cuda-sm{cc_major}{cc_minor}");
             let status = GpuStatus {
                 backend,
@@ -204,6 +286,8 @@ impl CudaTileBackend {
                     ctx,
                     eval_tile_fn,
                     destroy_fn,
+                    fused,
+                    resident_weights_key: None,
                 },
                 status,
             ))
@@ -219,6 +303,26 @@ impl CudaTileBackend {
 
     pub fn is_cuda_active(&self) -> bool {
         self.handle.is_some()
+    }
+
+    pub fn has_fused_court_trace(&self) -> bool {
+        self.fused_max_tiles > 0
+    }
+
+    /// Returns true if the loaded CUDA shared library supports fused single-launch
+    /// evaluation for the given `(num_phases, tile_count)` geometry.
+    pub fn supports_fused_court_trace(&self, num_phases: usize, tile_count: usize) -> bool {
+        if self.fused_max_tiles == 0
+            || num_phases == 0
+            || num_phases > self.fused_max_tiles
+            || tile_count == 0
+            || tile_count > FUSED_MAX_TILE_COUNT
+        {
+            return false;
+        }
+        num_phases
+            .checked_mul(tile_count)
+            .is_some_and(|total| total > 0 && total <= self.fused_max_tiles)
     }
 
     pub fn status(&self) -> &GpuStatus {
@@ -265,5 +369,103 @@ impl CudaTileBackend {
             bail!("vminfer_cuda_ctx_eval_tile failed (cudaError={rc})");
         }
         Ok(([acc_io.lo, acc_io.hi], out_q24))
+    }
+
+    /// Evaluates an entire multi-phase court trace (`num_phases * tile_count` tiles) in a SINGLE
+    /// GPU kernel launch (with resident-weight caching + optional captured CUDA Graph reuse).
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_court_trace_cuda(
+        &self,
+        weight_root: [u8; 32],
+        blocks: &[[u8; Q4K_BLOCK_BYTES]],
+        x0: &[i32; Q4K_BLOCK_ELEMS],
+        num_phases: usize,
+        tile_count: usize,
+        round_shift: u8,
+        use_cuda_graph: bool,
+    ) -> Result<FusedCourtTraceOutput> {
+        let Some(lock) = &self.handle else {
+            bail!("CUDA backend not active");
+        };
+        if round_shift == 0 || round_shift >= 64 {
+            bail!("invalid round_shift {round_shift}");
+        }
+        if !self.supports_fused_court_trace(num_phases, tile_count) {
+            bail!(
+                "fused CUDA court trace unsupported for geometry ({num_phases} phases x {tile_count} tiles, max_tiles={})",
+                self.fused_max_tiles
+            );
+        }
+        let total_tiles = num_phases * tile_count;
+        if blocks.len() != total_tiles {
+            bail!(
+                "blocks length mismatch: {} != {total_tiles}",
+                blocks.len()
+            );
+        }
+
+        let mut guard = lock
+            .lock()
+            .map_err(|_| anyhow!("CUDA context mutex poisoned"))?;
+        let Some(fused) = guard.fused.as_ref() else {
+            bail!("fused CUDA court trace symbols not available in loaded library");
+        };
+        let upload_weights_fn = fused.upload_weights_fn;
+        let eval_court_trace_fn = fused.eval_court_trace_fn;
+
+        let key = (weight_root, total_tiles);
+        let q4k_ptr = if use_cuda_graph {
+            if guard.resident_weights_key != Some(key) {
+                let up_rc = unsafe {
+                    upload_weights_fn(
+                        guard.ctx,
+                        blocks.as_ptr().cast::<u8>(),
+                        total_tiles as u32,
+                    )
+                };
+                if up_rc != 0 {
+                    guard.resident_weights_key = None;
+                    bail!("vminfer_cuda_ctx_upload_weights failed (cudaError={up_rc})");
+                }
+                guard.resident_weights_key = Some(key);
+            }
+            std::ptr::null()
+        } else {
+            // Direct upload path overwrites `d_q4k` with `blocks`
+            guard.resident_weights_key = None;
+            blocks.as_ptr().cast::<u8>()
+        };
+
+        let mut acc_buf = vec![VminferAcc128 { lo: 0, hi: 0 }; total_tiles];
+        let mut y_q24 = vec![0i64; total_tiles];
+        let mut x_phases = vec![[0i32; Q4K_BLOCK_ELEMS]; num_phases];
+
+        let rc = unsafe {
+            eval_court_trace_fn(
+                guard.ctx,
+                q4k_ptr,
+                x0.as_ptr(),
+                acc_buf.as_mut_ptr(),
+                y_q24.as_mut_ptr(),
+                x_phases.as_mut_ptr().cast::<i32>(),
+                num_phases as u32,
+                tile_count as u32,
+                round_shift as u32,
+                if use_cuda_graph { 1 } else { 0 },
+            )
+        };
+        if rc != 0 {
+            bail!("vminfer_cuda_ctx_eval_court_trace failed (cudaError={rc})");
+        }
+        if !use_cuda_graph {
+            guard.resident_weights_key = Some(key);
+        }
+
+        let acc_out = acc_buf.into_iter().map(|a| [a.lo, a.hi]).collect();
+        Ok(FusedCourtTraceOutput {
+            acc_out,
+            y_q24,
+            x_phases,
+        })
     }
 }

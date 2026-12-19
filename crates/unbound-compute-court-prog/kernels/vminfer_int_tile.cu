@@ -109,6 +109,7 @@ typedef struct VminferAcc128 {
 #define VMINFER_Q4K_BLOCK_BYTES 144u
 #define VMINFER_Q4K_BLOCK_ELEMS 256u
 #define VMINFER_ACC_ROUND_LIM   (1LL << 38)
+#define VMINFER_X_Q20_MAX_ABS   (1LL << 20)
 
 /// Portable UB-free arithmetic right shift for signed 64-bit integers (`0 <= s < 64`).
 VMINFER_HD int64_t vminfer_asr64(int64_t v, uint32_t s) {
@@ -235,6 +236,95 @@ VMINFER_HD int64_t vminfer_acc_round(VminferAcc128 a, uint32_t s) {
 }
 
 #ifdef __CUDACC__
+
+#define VMINFER_DEFAULT_MAX_TILES    256u
+#define VMINFER_FUSED_MAX_TILE_COUNT 32u
+
+/// Portable half-up rounding arithmetic right shift (`0 <= s < 63`).
+/// Bit-identical to `unbound_common::vminfer::fx::rshr`.
+__device__ __forceinline__ int64_t vminfer_rshr64(int64_t x, uint32_t s) {
+    if (s == 0u) return x;
+    return vminfer_asr64(x + (1LL << (s - 1u)), s);
+}
+
+/// Left shift that brings `max_a` (> 0) into `[2^(bits-1), 2^bits)`.
+/// Bit-identical to `unbound_common::vminfer::fx::norm_shift`.
+__device__ __forceinline__ int32_t vminfer_norm_shift(int64_t max_a, int32_t bits) {
+    int lz = __clzll((unsigned long long)max_a);
+    return lz - (64 - bits);
+}
+
+/// Signed left/right shift with half-up rounding on right shifts.
+/// Bit-identical to `unbound_common::vminfer::fx::shift`.
+__device__ __forceinline__ int64_t vminfer_shift64(int64_t x, int32_t left) {
+    if (left >= 0) {
+        return (int64_t)(((uint64_t)x) << (uint32_t)left);
+    } else {
+        return vminfer_rshr64(x, (uint32_t)(-left));
+    }
+}
+
+__device__ __forceinline__ int64_t vminfer_warp_reduce_sum_i64(int64_t v) {
+    const unsigned mask = 0xffffffffu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(mask, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ int64_t vminfer_warp_reduce_max_i64(int64_t v) {
+    const unsigned mask = 0xffffffffu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        int64_t o = __shfl_down_sync(mask, v, offset);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+/// Warp-parallel bit-exact Q4_K super-block dot product (32 lanes/tile).
+/// Must be called by all 32 lanes of a warp with `lane = threadIdx.x & 31`.
+/// Returns the exact 128-bit super-block delta on lane 0 (zero on lanes 1..31).
+__device__ __forceinline__ VminferAcc128 vminfer_block_q4_k_warp(
+    const uint8_t* __restrict__ b,
+    const int32_t* __restrict__ x_q20,
+    uint32_t lane
+) {
+    const uint8_t* scales = b + 4;
+    int64_t isum_part = 0;
+    int64_t msum_part = 0;
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t byte_val = b[16 + 32 * g + lane];
+        const int64_t x_lo = (int64_t)x_q20[64 * g + lane];
+        const int64_t x_hi = (int64_t)x_q20[64 * g + 32 + lane];
+
+        int64_t s0, m0, s1, m1;
+        vminfer_q4k_scale_min(scales, 2 * g, &s0, &m0);
+        vminfer_q4k_scale_min(scales, 2 * g + 1, &s1, &m1);
+
+        // Strictly overflow-free integer multiply-add: |isum_part| < 2^33, |isum| < 2^38
+        isum_part += s0 * ((int64_t)(byte_val & 15u) * x_lo)
+                   + s1 * ((int64_t)(byte_val >> 4u) * x_hi);
+        msum_part += m0 * x_lo + m1 * x_hi;
+    }
+
+    int64_t isum = vminfer_warp_reduce_sum_i64(isum_part);
+    int64_t msum = vminfer_warp_reduce_sum_i64(msum_part);
+
+    VminferAcc128 delta = {0ULL, 0ULL};
+    if (lane == 0u) {
+        int64_t d, m;
+        uint32_t ds, ms;
+        vminfer_f16_parts(vminfer_u16_le(b, 0u), &d, &ds);
+        vminfer_f16_parts(vminfer_u16_le(b, 2u), &m, &ms);
+        vminfer_acc_add_shl(&delta, isum * d, ds);
+        vminfer_acc_add_shl(&delta, -(msum * m), ms);
+    }
+    return delta;
+}
 
 /// Warp-level associative 128-bit reduction using `__shfl_down_sync`.
 __device__ __forceinline__ VminferAcc128 vminfer_warp_reduce_acc(VminferAcc128 val) {
@@ -436,16 +526,223 @@ int32_t vminfer_cuda_device_info(
     return 0;
 }
 
-/// Persistent single-tile GPU context (~2 KB total VRAM) for zero-churn tile execution.
+/// Single-launch warp-parallel batched N-tile evaluator (1 warp = 32 lanes per tile).
+/// Eliminates the separate `bs` pre-pass and fuses optional `acc_round`.
+__global__ void vminfer_eval_batch_kernel(
+    const uint8_t* __restrict__ q4k_blocks,   // [num_tiles * 144]
+    const int32_t* __restrict__ x_q20_batch,  // [shared_x ? 256 : num_tiles * 256]
+    VminferAcc128* __restrict__ acc_io,       // [num_tiles]
+    int64_t* __restrict__ out_q24,            // [num_tiles] (nullable)
+    uint32_t num_tiles,
+    uint32_t round_shift,
+    uint32_t shared_x
+) {
+    uint32_t warp_in_blk = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tile = blockIdx.x * (blockDim.x >> 5u) + warp_in_blk;
+    if (tile >= num_tiles) {
+        return;
+    }
+
+    const uint8_t* b = q4k_blocks + (size_t)tile * VMINFER_Q4K_BLOCK_BYTES;
+    const int32_t* x = shared_x ? x_q20_batch : (x_q20_batch + (size_t)tile * VMINFER_Q4K_BLOCK_ELEMS);
+
+    VminferAcc128 delta = vminfer_block_q4_k_warp(b, x, lane);
+    if (lane == 0u) {
+        VminferAcc128 cur = acc_io[tile];
+        vminfer_acc_add(&cur, delta.lo, delta.hi);
+        acc_io[tile] = cur;
+        if (out_q24) {
+            out_q24[tile] = vminfer_acc_round(cur, round_shift);
+        }
+    }
+}
+
+/// Single-launch fused Court Trace kernel (`num_phases` phases x `tile_count` tiles/phase,
+/// `1 <= tile_count <= 32`). Launch with `<<<num_traces, tile_count * 32>>>`.
+/// Evaluates all tiles of each phase in parallel across warps, computes the exact 128-bit
+/// prefix sum + `acc_round`, and executes bit-exact pure-integer `phase_end_next_x` in
+/// shared memory across all phases in a single GPU launch.
+__global__ void vminfer_court_trace_fused_kernel(
+    const uint8_t* __restrict__ q4k_blocks,   // [num_phases * tile_count * 144]
+    const int32_t* __restrict__ x0_batch,     // [num_traces * 256]
+    VminferAcc128* __restrict__ acc_out_all,  // [num_traces * num_phases * tile_count]
+    int64_t* __restrict__ y_q24_all,          // [num_traces * num_phases * tile_count]
+    int32_t* __restrict__ x_phases_out,       // optional [num_traces * num_phases * 256]
+    uint32_t num_phases,
+    uint32_t tile_count,
+    uint32_t round_shift
+) {
+    const uint32_t trace_id = blockIdx.x;
+    const uint32_t total_tiles = num_phases * tile_count;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t nthreads = blockDim.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ int32_t s_x[256];
+    __shared__ uint64_t s_delta_lo[VMINFER_FUSED_MAX_TILE_COUNT];
+    __shared__ uint64_t s_delta_hi[VMINFER_FUSED_MAX_TILE_COUNT];
+    __shared__ int64_t s_phase_y;
+    __shared__ int64_t s_warp_max[VMINFER_FUSED_MAX_TILE_COUNT];
+    __shared__ int32_t s_left;
+
+    const int32_t* x0 = x0_batch + (size_t)trace_id * 256u;
+    for (uint32_t i = tid; i < 256u; i += nthreads) {
+        s_x[i] = x0[i];
+    }
+    __syncthreads();
+
+    VminferAcc128* trace_acc = acc_out_all + (size_t)trace_id * total_tiles;
+    int64_t* trace_y = y_q24_all + (size_t)trace_id * total_tiles;
+    int32_t* trace_xout = x_phases_out ? (x_phases_out + (size_t)trace_id * num_phases * 256u) : NULL;
+
+    for (uint32_t phase = 0u; phase < num_phases; ++phase) {
+        // 1. All `tile_count` warps evaluate the phase's tiles in parallel against `s_x`.
+        if (warp < tile_count) {
+            uint32_t step = phase * tile_count + warp;
+            const uint8_t* b = q4k_blocks + (size_t)step * VMINFER_Q4K_BLOCK_BYTES;
+            VminferAcc128 delta = vminfer_block_q4_k_warp(b, s_x, lane);
+            if (lane == 0u) {
+                s_delta_lo[warp] = delta.lo;
+                s_delta_hi[warp] = delta.hi;
+            }
+        }
+        __syncthreads();
+
+        // 2. Thread 0 computes the exact 128-bit prefix sum across the phase's tiles
+        //    and settles each tile's Q24 output.
+        if (tid == 0u) {
+            VminferAcc128 acc_cur = {0ULL, 0ULL};
+            int64_t last_y = 0;
+            for (uint32_t t = 0u; t < tile_count; ++t) {
+                uint32_t step = phase * tile_count + t;
+                vminfer_acc_add(&acc_cur, s_delta_lo[t], s_delta_hi[t]);
+                int64_t y = vminfer_acc_round(acc_cur, round_shift);
+                trace_acc[step] = acc_cur;
+                trace_y[step] = y;
+                last_y = y;
+            }
+            s_phase_y = last_y;
+        }
+        __syncthreads();
+
+        // 3. Cooperative pure-integer `phase_end_next_x` across all threads in the CTA.
+        const int64_t y_shift = vminfer_asr64(s_phase_y, 4u);
+        int64_t local_max = 0;
+        for (uint32_t i = tid; i < 256u; i += nthreads) {
+            int64_t xi = (int64_t)s_x[i];
+            int64_t delta = ((i & 1u) == 0u) ? y_shift : -y_shift;
+            int64_t v = (int64_t)((((uint64_t)xi) << 4u) + (uint64_t)delta);
+            int64_t a = (v < 0) ? ((v == INT64_MIN) ? INT64_MAX : -v) : v;
+            if (a > local_max) local_max = a;
+        }
+        local_max = vminfer_warp_reduce_max_i64(local_max);
+        if (lane == 0u) {
+            s_warp_max[warp] = local_max;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            int64_t max_a = 0;
+            uint32_t nwarps = nthreads >> 5u;
+            for (uint32_t w = 0u; w < nwarps; ++w) {
+                if (s_warp_max[w] > max_a) max_a = s_warp_max[w];
+            }
+            s_left = (max_a == 0) ? 0 : vminfer_norm_shift(max_a, 20);
+        }
+        __syncthreads();
+
+        const int32_t left = s_left;
+        int32_t* phase_x_dst = trace_xout ? (trace_xout + (size_t)phase * 256u) : NULL;
+        for (uint32_t i = tid; i < 256u; i += nthreads) {
+            int64_t xi = (int64_t)s_x[i];
+            int64_t delta = ((i & 1u) == 0u) ? y_shift : -y_shift;
+            int64_t v = (int64_t)((((uint64_t)xi) << 4u) + (uint64_t)delta);
+            int64_t q = vminfer_shift64(v, left);
+            if (q > VMINFER_X_Q20_MAX_ABS) q = VMINFER_X_Q20_MAX_ABS;
+            if (q < -VMINFER_X_Q20_MAX_ABS) q = -VMINFER_X_Q20_MAX_ABS;
+            int32_t qi = (int32_t)q;
+            s_x[i] = qi;
+            if (phase_x_dst) {
+                phase_x_dst[i] = qi;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/// Persistent GPU context with pinned host staging, dedicated single-tile buffers,
+/// pre-resident court weight buffers, and optional captured CUDA Graph reuse.
 typedef struct VminferCudaCtx {
     int32_t device_idx;
+    uint32_t max_tiles;
+    uint32_t max_phases;
     cudaStream_t stream;
+
+    // Dedicated single-tile buffers (isolated so `eval_tile` never clobbers resident weights)
+    uint8_t* d_tile_q4k;
+    int32_t* d_tile_x_q20;
+    VminferAcc128* d_tile_acc;
+    int64_t* d_tile_out_q24;
+
+    uint8_t* h_pin_tile_q4k;
+    int32_t* h_pin_tile_x_q20;
+    VminferAcc128* h_pin_tile_acc;
+    int64_t* h_pin_tile_out_q24;
+
+    // Batched & fused court-trace device buffers
     uint8_t* d_q4k;
-    int32_t* d_x_q20;
-    int64_t* d_bs;
+    int32_t* d_x_in;
     VminferAcc128* d_acc;
-    int64_t* d_out_q24;
+    int64_t* d_y_q24;
+    int32_t* d_x_phases_out;
+
+    // Batched & fused court-trace pinned host staging buffers
+    uint8_t* h_pin_q4k;
+    int32_t* h_pin_x_in;
+    VminferAcc128* h_pin_acc;
+    int64_t* h_pin_y_q24;
+    int32_t* h_pin_x_phases_out;
+
+    // Optional captured CUDA Graph for resident-weight fused court trace
+    int graph_ready;
+    uint32_t graph_phases;
+    uint32_t graph_tile_count;
+    uint32_t graph_round_shift;
+    cudaGraph_t graph;
+    cudaGraphExec_t graph_exec;
 } VminferCudaCtx;
+
+static void vminfer_cuda_ctx_free_buffers(VminferCudaCtx* ctx) {
+    if (!ctx) return;
+    if (ctx->graph_ready) {
+        if (ctx->graph_exec) cudaGraphExecDestroy(ctx->graph_exec);
+        if (ctx->graph) cudaGraphDestroy(ctx->graph);
+        ctx->graph_exec = NULL;
+        ctx->graph = NULL;
+        ctx->graph_ready = 0;
+    }
+    if (ctx->h_pin_x_phases_out) cudaFreeHost(ctx->h_pin_x_phases_out);
+    if (ctx->h_pin_y_q24) cudaFreeHost(ctx->h_pin_y_q24);
+    if (ctx->h_pin_acc) cudaFreeHost(ctx->h_pin_acc);
+    if (ctx->h_pin_x_in) cudaFreeHost(ctx->h_pin_x_in);
+    if (ctx->h_pin_q4k) cudaFreeHost(ctx->h_pin_q4k);
+    if (ctx->d_x_phases_out) cudaFree(ctx->d_x_phases_out);
+    if (ctx->d_y_q24) cudaFree(ctx->d_y_q24);
+    if (ctx->d_acc) cudaFree(ctx->d_acc);
+    if (ctx->d_x_in) cudaFree(ctx->d_x_in);
+    if (ctx->d_q4k) cudaFree(ctx->d_q4k);
+    if (ctx->h_pin_tile_out_q24) cudaFreeHost(ctx->h_pin_tile_out_q24);
+    if (ctx->h_pin_tile_acc) cudaFreeHost(ctx->h_pin_tile_acc);
+    if (ctx->h_pin_tile_x_q20) cudaFreeHost(ctx->h_pin_tile_x_q20);
+    if (ctx->h_pin_tile_q4k) cudaFreeHost(ctx->h_pin_tile_q4k);
+    if (ctx->d_tile_out_q24) cudaFree(ctx->d_tile_out_q24);
+    if (ctx->d_tile_acc) cudaFree(ctx->d_tile_acc);
+    if (ctx->d_tile_x_q20) cudaFree(ctx->d_tile_x_q20);
+    if (ctx->d_tile_q4k) cudaFree(ctx->d_tile_q4k);
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+}
 
 VminferCudaCtx* vminfer_cuda_ctx_create(int32_t device_idx, int32_t* out_err) {
     int count = 0;
@@ -465,31 +762,71 @@ VminferCudaCtx* vminfer_cuda_ctx_create(int32_t device_idx, int32_t* out_err) {
         return NULL;
     }
     ctx->device_idx = device_idx;
+    ctx->max_tiles = VMINFER_DEFAULT_MAX_TILES;
+    ctx->max_phases = VMINFER_DEFAULT_MAX_TILES;
 
-    if ((err = cudaStreamCreate(&ctx->stream)) != cudaSuccess) goto fail;
-    if ((err = cudaMalloc((void**)&ctx->d_q4k, VMINFER_Q4K_BLOCK_BYTES)) != cudaSuccess) goto fail;
-    if ((err = cudaMalloc((void**)&ctx->d_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t))) != cudaSuccess) goto fail;
-    if ((err = cudaMalloc((void**)&ctx->d_bs, 16u * sizeof(int64_t))) != cudaSuccess) goto fail;
-    if ((err = cudaMalloc((void**)&ctx->d_acc, sizeof(VminferAcc128))) != cudaSuccess) goto fail;
-    if ((err = cudaMalloc((void**)&ctx->d_out_q24, sizeof(int64_t))) != cudaSuccess) goto fail;
+    if ((err = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking)) != cudaSuccess) goto fail;
+
+    // Dedicated single-tile device + pinned staging buffers
+    if ((err = cudaMalloc((void**)&ctx->d_tile_q4k, VMINFER_Q4K_BLOCK_BYTES)) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_tile_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_tile_acc, sizeof(VminferAcc128))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_tile_out_q24, sizeof(int64_t))) != cudaSuccess) goto fail;
+
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_tile_q4k, VMINFER_Q4K_BLOCK_BYTES, cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_tile_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_tile_acc, sizeof(VminferAcc128), cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_tile_out_q24, sizeof(int64_t), cudaHostAllocDefault)) != cudaSuccess) goto fail;
+
+    // Batched & fused court-trace device + pinned staging buffers
+    if ((err = cudaMalloc((void**)&ctx->d_q4k, (size_t)ctx->max_tiles * VMINFER_Q4K_BLOCK_BYTES)) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_x_in, (size_t)ctx->max_tiles * VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_acc, (size_t)ctx->max_tiles * sizeof(VminferAcc128))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_y_q24, (size_t)ctx->max_tiles * sizeof(int64_t))) != cudaSuccess) goto fail;
+    if ((err = cudaMalloc((void**)&ctx->d_x_phases_out, (size_t)ctx->max_phases * 256u * sizeof(int32_t))) != cudaSuccess) goto fail;
+
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_q4k, (size_t)ctx->max_tiles * VMINFER_Q4K_BLOCK_BYTES, cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_x_in, (size_t)ctx->max_tiles * VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_acc, (size_t)ctx->max_tiles * sizeof(VminferAcc128), cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_y_q24, (size_t)ctx->max_tiles * sizeof(int64_t), cudaHostAllocDefault)) != cudaSuccess) goto fail;
+    if ((err = cudaHostAlloc((void**)&ctx->h_pin_x_phases_out, (size_t)ctx->max_phases * 256u * sizeof(int32_t), cudaHostAllocDefault)) != cudaSuccess) goto fail;
 
     if (out_err) *out_err = 0;
     return ctx;
 
 fail:
-    if (ctx->d_out_q24) cudaFree(ctx->d_out_q24);
-    if (ctx->d_acc) cudaFree(ctx->d_acc);
-    if (ctx->d_bs) cudaFree(ctx->d_bs);
-    if (ctx->d_x_q20) cudaFree(ctx->d_x_q20);
-    if (ctx->d_q4k) cudaFree(ctx->d_q4k);
-    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    vminfer_cuda_ctx_free_buffers(ctx);
     free(ctx);
     if (out_err) *out_err = (int32_t)err;
     return NULL;
 }
 
-/// Evaluates one Q4_K super-block (256 weights, 144 bytes) on the GPU from host buffers:
-/// computes `bs` on-device, executes `vminfer_q4k_tile_dot_cuda`, and optionally rounds to Q24.
+uint32_t vminfer_cuda_ctx_max_tiles(const VminferCudaCtx* ctx) {
+    return ctx ? ctx->max_tiles : 0u;
+}
+
+/// Uploads `num_tiles` Q4_K super-blocks into persistent VRAM for resident-weight
+/// batched or fused court-trace execution.
+int32_t vminfer_cuda_ctx_upload_weights(
+    VminferCudaCtx* ctx,
+    const uint8_t* h_q4k_blocks,
+    uint32_t num_tiles
+) {
+    if (!ctx || !h_q4k_blocks || num_tiles == 0u || num_tiles > ctx->max_tiles) {
+        return -1;
+    }
+    cudaError_t err = cudaSetDevice(ctx->device_idx);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    size_t q_bytes = (size_t)num_tiles * VMINFER_Q4K_BLOCK_BYTES;
+    memcpy(ctx->h_pin_q4k, h_q4k_blocks, q_bytes);
+    err = cudaMemcpyAsync(ctx->d_q4k, ctx->h_pin_q4k, q_bytes, cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    return (int32_t)cudaStreamSynchronize(ctx->stream);
+}
+
+/// Evaluates one Q4_K super-block (256 weights, 144 bytes) on the GPU from host buffers
+/// using the 32-lane warp-parallel single-launch kernel and pinned staging.
 int32_t vminfer_cuda_ctx_eval_tile(
     VminferCudaCtx* ctx,
     const uint8_t* h_q4k_block,
@@ -504,46 +841,271 @@ int32_t vminfer_cuda_ctx_eval_tile(
     if (h_out_q24 && (round_shift == 0u || round_shift >= 64u)) {
         return -1;
     }
+    for (uint32_t i = 0u; i < VMINFER_Q4K_BLOCK_ELEMS; ++i) {
+        int64_t v = (int64_t)h_x_q20[i];
+        if (v < -VMINFER_X_Q20_MAX_ABS || v > VMINFER_X_Q20_MAX_ABS) {
+            return -1;
+        }
+    }
     cudaError_t err = cudaSetDevice(ctx->device_idx);
     if (err != cudaSuccess) return (int32_t)err;
 
-    err = cudaMemcpyAsync(ctx->d_q4k, h_q4k_block, VMINFER_Q4K_BLOCK_BYTES, cudaMemcpyHostToDevice, ctx->stream);
+    memcpy(ctx->h_pin_tile_q4k, h_q4k_block, VMINFER_Q4K_BLOCK_BYTES);
+    memcpy(ctx->h_pin_tile_x_q20, h_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t));
+    *ctx->h_pin_tile_acc = *h_acc_io;
+
+    err = cudaMemcpyAsync(ctx->d_tile_q4k, ctx->h_pin_tile_q4k, VMINFER_Q4K_BLOCK_BYTES, cudaMemcpyHostToDevice, ctx->stream);
     if (err != cudaSuccess) return (int32_t)err;
-    err = cudaMemcpyAsync(ctx->d_x_q20, h_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t), cudaMemcpyHostToDevice, ctx->stream);
+    err = cudaMemcpyAsync(ctx->d_tile_x_q20, ctx->h_pin_tile_x_q20, VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t), cudaMemcpyHostToDevice, ctx->stream);
     if (err != cudaSuccess) return (int32_t)err;
-    err = cudaMemcpyAsync(ctx->d_acc, h_acc_io, sizeof(VminferAcc128), cudaMemcpyHostToDevice, ctx->stream);
+    err = cudaMemcpyAsync(ctx->d_tile_acc, ctx->h_pin_tile_acc, sizeof(VminferAcc128), cudaMemcpyHostToDevice, ctx->stream);
     if (err != cudaSuccess) return (int32_t)err;
 
-    int32_t rc = vminfer_compute_bs_cuda(ctx->d_x_q20, ctx->d_bs, 16u, (void*)ctx->stream);
-    if (rc != 0) return rc;
-    rc = vminfer_q4k_tile_dot_cuda(ctx->d_q4k, ctx->d_x_q20, ctx->d_bs, ctx->d_acc, 1u, 1u, (void*)ctx->stream);
-    if (rc != 0) return rc;
+    vminfer_eval_batch_kernel<<<1u, 32u, 0, ctx->stream>>>(
+        ctx->d_tile_q4k,
+        ctx->d_tile_x_q20,
+        ctx->d_tile_acc,
+        h_out_q24 ? ctx->d_tile_out_q24 : NULL,
+        1u,
+        round_shift,
+        1u
+    );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int32_t)err;
 
+    err = cudaMemcpyAsync(ctx->h_pin_tile_acc, ctx->d_tile_acc, sizeof(VminferAcc128), cudaMemcpyDeviceToHost, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
     if (h_out_q24) {
-        rc = vminfer_acc_round_cuda(ctx->d_acc, ctx->d_out_q24, 1u, round_shift, (void*)ctx->stream);
-        if (rc != 0) return rc;
-    }
-
-    err = cudaMemcpyAsync(h_acc_io, ctx->d_acc, sizeof(VminferAcc128), cudaMemcpyDeviceToHost, ctx->stream);
-    if (err != cudaSuccess) return (int32_t)err;
-    if (h_out_q24) {
-        err = cudaMemcpyAsync(h_out_q24, ctx->d_out_q24, sizeof(int64_t), cudaMemcpyDeviceToHost, ctx->stream);
+        err = cudaMemcpyAsync(ctx->h_pin_tile_out_q24, ctx->d_tile_out_q24, sizeof(int64_t), cudaMemcpyDeviceToHost, ctx->stream);
         if (err != cudaSuccess) return (int32_t)err;
     }
 
     err = cudaStreamSynchronize(ctx->stream);
-    return (int32_t)err;
+    if (err != cudaSuccess) return (int32_t)err;
+
+    *h_acc_io = *ctx->h_pin_tile_acc;
+    if (h_out_q24) {
+        *h_out_q24 = *ctx->h_pin_tile_out_q24;
+    }
+    return 0;
+}
+
+/// Evaluates `num_tiles` independent Q4_K tiles in a single warp-parallel kernel launch
+/// using pinned staging. Pass `h_q4k_blocks == NULL` to reuse pre-uploaded weights.
+int32_t vminfer_cuda_ctx_eval_batch(
+    VminferCudaCtx* ctx,
+    const uint8_t* h_q4k_blocks,
+    const int32_t* h_x_q20,
+    VminferAcc128* h_acc_io,
+    int64_t* h_out_q24,
+    uint32_t num_tiles,
+    uint32_t round_shift,
+    uint32_t shared_x
+) {
+    if (!ctx || !h_x_q20 || !h_acc_io || num_tiles == 0u || num_tiles > ctx->max_tiles) {
+        return -1;
+    }
+    if (h_out_q24 && (round_shift == 0u || round_shift >= 64u)) {
+        return -1;
+    }
+    uint32_t x_vecs = shared_x ? 1u : num_tiles;
+    for (uint32_t i = 0u; i < x_vecs * VMINFER_Q4K_BLOCK_ELEMS; ++i) {
+        int64_t v = (int64_t)h_x_q20[i];
+        if (v < -VMINFER_X_Q20_MAX_ABS || v > VMINFER_X_Q20_MAX_ABS) {
+            return -1;
+        }
+    }
+    cudaError_t err = cudaSetDevice(ctx->device_idx);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    if (h_q4k_blocks) {
+        size_t q_bytes = (size_t)num_tiles * VMINFER_Q4K_BLOCK_BYTES;
+        memcpy(ctx->h_pin_q4k, h_q4k_blocks, q_bytes);
+        err = cudaMemcpyAsync(ctx->d_q4k, ctx->h_pin_q4k, q_bytes, cudaMemcpyHostToDevice, ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+    }
+
+    size_t x_bytes = (size_t)x_vecs * VMINFER_Q4K_BLOCK_ELEMS * sizeof(int32_t);
+    memcpy(ctx->h_pin_x_in, h_x_q20, x_bytes);
+    err = cudaMemcpyAsync(ctx->d_x_in, ctx->h_pin_x_in, x_bytes, cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    size_t a_bytes = (size_t)num_tiles * sizeof(VminferAcc128);
+    memcpy(ctx->h_pin_acc, h_acc_io, a_bytes);
+    err = cudaMemcpyAsync(ctx->d_acc, ctx->h_pin_acc, a_bytes, cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    uint32_t blocks = (num_tiles + 3u) / 4u;
+    vminfer_eval_batch_kernel<<<blocks, 128u, 0, ctx->stream>>>(
+        ctx->d_q4k,
+        ctx->d_x_in,
+        ctx->d_acc,
+        h_out_q24 ? ctx->d_y_q24 : NULL,
+        num_tiles,
+        round_shift,
+        shared_x
+    );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int32_t)err;
+
+    err = cudaMemcpyAsync(ctx->h_pin_acc, ctx->d_acc, a_bytes, cudaMemcpyDeviceToHost, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    if (h_out_q24) {
+        err = cudaMemcpyAsync(ctx->h_pin_y_q24, ctx->d_y_q24, (size_t)num_tiles * sizeof(int64_t), cudaMemcpyDeviceToHost, ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+    }
+
+    err = cudaStreamSynchronize(ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    memcpy(h_acc_io, ctx->h_pin_acc, a_bytes);
+    if (h_out_q24) {
+        memcpy(h_out_q24, ctx->h_pin_y_q24, (size_t)num_tiles * sizeof(int64_t));
+    }
+    return 0;
+}
+
+/// Evaluates an entire multi-phase Court Trace (`num_phases * tile_count` tiles) in a SINGLE
+/// GPU launch (or captured CUDA Graph when `use_cuda_graph != 0` and `h_q4k_blocks == NULL`).
+/// Pass `h_q4k_blocks == NULL` when model weights were pre-loaded via `vminfer_cuda_ctx_upload_weights`.
+int32_t vminfer_cuda_ctx_eval_court_trace(
+    VminferCudaCtx* ctx,
+    const uint8_t* h_q4k_blocks,  // [num_phases * tile_count * 144] or NULL if pre-resident
+    const int32_t* h_x0,          // [256] signed 20-bit initial activations
+    VminferAcc128* h_acc_out,     // [num_phases * tile_count]
+    int64_t* h_y_q24_out,         // [num_phases * tile_count]
+    int32_t* h_x_phases_out,      // optional [num_phases * 256] post-phase activations
+    uint32_t num_phases,
+    uint32_t tile_count,
+    uint32_t round_shift,
+    int32_t use_cuda_graph
+) {
+    if (!ctx || !h_x0 || !h_acc_out || !h_y_q24_out) {
+        return -1;
+    }
+    if (num_phases == 0u || num_phases > ctx->max_phases ||
+        tile_count == 0u || tile_count > VMINFER_FUSED_MAX_TILE_COUNT ||
+        round_shift == 0u || round_shift >= 64u) {
+        return -1;
+    }
+    uint64_t total_tiles_64 = (uint64_t)num_phases * (uint64_t)tile_count;
+    if (total_tiles_64 == 0ULL || total_tiles_64 > (uint64_t)ctx->max_tiles) {
+        return -1;
+    }
+    uint32_t total_tiles = (uint32_t)total_tiles_64;
+
+    for (uint32_t i = 0u; i < VMINFER_Q4K_BLOCK_ELEMS; ++i) {
+        int64_t v = (int64_t)h_x0[i];
+        if (v < -VMINFER_X_Q20_MAX_ABS || v > VMINFER_X_Q20_MAX_ABS) {
+            return -1;
+        }
+    }
+
+    cudaError_t err = cudaSetDevice(ctx->device_idx);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    // Fast path: captured CUDA Graph for resident-weight court trace
+    if (use_cuda_graph && !h_q4k_blocks) {
+        if (!ctx->graph_ready || ctx->graph_phases != num_phases ||
+            ctx->graph_tile_count != tile_count || ctx->graph_round_shift != round_shift) {
+            if (ctx->graph_ready) {
+                cudaGraphExecDestroy(ctx->graph_exec);
+                cudaGraphDestroy(ctx->graph);
+                ctx->graph_exec = NULL;
+                ctx->graph = NULL;
+                ctx->graph_ready = 0;
+            }
+            err = cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal);
+            if (err != cudaSuccess) return (int32_t)err;
+
+            cudaMemcpyAsync(ctx->d_x_in, ctx->h_pin_x_in, 256u * sizeof(int32_t), cudaMemcpyHostToDevice, ctx->stream);
+            vminfer_court_trace_fused_kernel<<<1u, tile_count * 32u, 0, ctx->stream>>>(
+                ctx->d_q4k, ctx->d_x_in, ctx->d_acc, ctx->d_y_q24,
+                ctx->d_x_phases_out, num_phases, tile_count, round_shift
+            );
+            cudaMemcpyAsync(ctx->h_pin_acc, ctx->d_acc, (size_t)total_tiles * sizeof(VminferAcc128), cudaMemcpyDeviceToHost, ctx->stream);
+            cudaMemcpyAsync(ctx->h_pin_y_q24, ctx->d_y_q24, (size_t)total_tiles * sizeof(int64_t), cudaMemcpyDeviceToHost, ctx->stream);
+            cudaMemcpyAsync(ctx->h_pin_x_phases_out, ctx->d_x_phases_out, (size_t)num_phases * 256u * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx->stream);
+
+            cudaGraph_t captured = NULL;
+            err = cudaStreamEndCapture(ctx->stream, &captured);
+            if (err != cudaSuccess) {
+                if (captured) cudaGraphDestroy(captured);
+                return (int32_t)err;
+            }
+            cudaGraphExec_t exec = NULL;
+#if CUDART_VERSION >= 12000
+            err = cudaGraphInstantiate(&exec, captured, 0);
+#else
+            err = cudaGraphInstantiate(&exec, captured, NULL, NULL, 0);
+#endif
+            if (err != cudaSuccess) {
+                cudaGraphDestroy(captured);
+                return (int32_t)err;
+            }
+            ctx->graph = captured;
+            ctx->graph_exec = exec;
+            ctx->graph_ready = 1;
+            ctx->graph_phases = num_phases;
+            ctx->graph_tile_count = tile_count;
+            ctx->graph_round_shift = round_shift;
+        }
+        memcpy(ctx->h_pin_x_in, h_x0, 256u * sizeof(int32_t));
+        err = cudaGraphLaunch(ctx->graph_exec, ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+        err = cudaStreamSynchronize(ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+        memcpy(h_acc_out, ctx->h_pin_acc, (size_t)total_tiles * sizeof(VminferAcc128));
+        memcpy(h_y_q24_out, ctx->h_pin_y_q24, (size_t)total_tiles * sizeof(int64_t));
+        if (h_x_phases_out) {
+            memcpy(h_x_phases_out, ctx->h_pin_x_phases_out, (size_t)num_phases * 256u * sizeof(int32_t));
+        }
+        return 0;
+    }
+
+    if (h_q4k_blocks) {
+        size_t q_bytes = (size_t)total_tiles * VMINFER_Q4K_BLOCK_BYTES;
+        memcpy(ctx->h_pin_q4k, h_q4k_blocks, q_bytes);
+        err = cudaMemcpyAsync(ctx->d_q4k, ctx->h_pin_q4k, q_bytes, cudaMemcpyHostToDevice, ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+    }
+
+    memcpy(ctx->h_pin_x_in, h_x0, 256u * sizeof(int32_t));
+    err = cudaMemcpyAsync(ctx->d_x_in, ctx->h_pin_x_in, 256u * sizeof(int32_t), cudaMemcpyHostToDevice, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    vminfer_court_trace_fused_kernel<<<1u, tile_count * 32u, 0, ctx->stream>>>(
+        ctx->d_q4k, ctx->d_x_in, ctx->d_acc, ctx->d_y_q24,
+        h_x_phases_out ? ctx->d_x_phases_out : NULL,
+        num_phases, tile_count, round_shift
+    );
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int32_t)err;
+
+    err = cudaMemcpyAsync(ctx->h_pin_acc, ctx->d_acc, (size_t)total_tiles * sizeof(VminferAcc128), cudaMemcpyDeviceToHost, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    err = cudaMemcpyAsync(ctx->h_pin_y_q24, ctx->d_y_q24, (size_t)total_tiles * sizeof(int64_t), cudaMemcpyDeviceToHost, ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+    if (h_x_phases_out) {
+        err = cudaMemcpyAsync(ctx->h_pin_x_phases_out, ctx->d_x_phases_out, (size_t)num_phases * 256u * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx->stream);
+        if (err != cudaSuccess) return (int32_t)err;
+    }
+
+    err = cudaStreamSynchronize(ctx->stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    memcpy(h_acc_out, ctx->h_pin_acc, (size_t)total_tiles * sizeof(VminferAcc128));
+    memcpy(h_y_q24_out, ctx->h_pin_y_q24, (size_t)total_tiles * sizeof(int64_t));
+    if (h_x_phases_out) {
+        memcpy(h_x_phases_out, ctx->h_pin_x_phases_out, (size_t)num_phases * 256u * sizeof(int32_t));
+    }
+    return 0;
 }
 
 void vminfer_cuda_ctx_destroy(VminferCudaCtx* ctx) {
     if (!ctx) return;
     cudaSetDevice(ctx->device_idx);
-    if (ctx->d_out_q24) cudaFree(ctx->d_out_q24);
-    if (ctx->d_acc) cudaFree(ctx->d_acc);
-    if (ctx->d_bs) cudaFree(ctx->d_bs);
-    if (ctx->d_x_q20) cudaFree(ctx->d_x_q20);
-    if (ctx->d_q4k) cudaFree(ctx->d_q4k);
-    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    vminfer_cuda_ctx_free_buffers(ctx);
     free(ctx);
 }
 

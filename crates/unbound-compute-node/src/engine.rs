@@ -382,44 +382,126 @@ impl ComputeEngine {
         let mut logits_hash = [0u8; 32];
         let mut x_i32 = [0i32; Q4K_BLOCK_ELEMS];
 
-        for (step, block) in weights.blocks.iter().enumerate().take(total_tiles) {
-            let (acc_out, y_q24) = if use_cuda {
-                unpack_x_q20(&x_cur, &mut x_i32)?;
-                self.cuda
-                    .eval_tile_cuda(block, &x_i32, acc_cur, round_shift)?
-            } else {
-                let acc = eval_q4k_tile_acc(&x_cur, block, acc_cur)
-                    .map_err(|e| anyhow!("eval_q4k_tile_acc failed: {e:?}"))?;
-                let y = acc_round(&acc, round_shift as u32);
-                (acc, y)
-            };
+        let num_phases = (layer_count as usize) * (phase_count as usize);
+        let tile_count_usize = tile_count as usize;
 
-            settled_q24.push(y_q24);
-            logits_hash = CourtSha::hashv(&[&logits_hash, &y_q24.to_le_bytes()]);
-            let acc_out_bytes = acc_to_bytes(acc_out);
-            chain_cur = next_chain_hash::<CourtSha>(&chain_cur, &acc_out_bytes, y_q24);
-
-            let is_phase_end = (step + 1).is_multiple_of(tile_count as usize);
-            if is_phase_end {
-                let mut x_next = [0u8; X_Q20_BYTES];
-                phase_end_next_x_bytes(&x_cur, y_q24, &mut x_next);
-                x_cur = x_next;
-                acc_cur = [0, 0];
-            } else {
-                acc_cur = acc_out;
+        let fused_out = if use_cuda
+            && self
+                .cuda
+                .supports_fused_court_trace(num_phases, tile_count_usize)
+        {
+            unpack_x_q20(&x_cur, &mut x_i32)?;
+            match self.cuda.eval_court_trace_cuda(
+                weights.root(),
+                &weights.blocks,
+                &x_i32,
+                num_phases,
+                tile_count_usize,
+                round_shift,
+                true,
+            ) {
+                Ok(out) => Some(out),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "fused CUDA court trace failed; falling back to single-tile evaluation"
+                    );
+                    None
+                }
             }
+        } else {
+            None
+        };
 
-            chain_states.push(chain_cur);
-            x_states.push(x_cur);
-            acc_states.push(acc_cur);
-            boundary_hashes.push(state_hash::<CourtSha>(
-                &session_id,
-                model_id,
-                (step + 1) as u32,
-                &chain_cur,
-                &x_cur,
-                &acc_to_bytes(acc_cur),
-            ));
+        if let Some(fused) = fused_out {
+            for phase in 0..num_phases {
+                for t in 0..tile_count_usize {
+                    let step = phase * tile_count_usize + t;
+                    let acc_out = fused.acc_out[step];
+                    let y_q24 = fused.y_q24[step];
+
+                    settled_q24.push(y_q24);
+                    logits_hash = CourtSha::hashv(&[&logits_hash, &y_q24.to_le_bytes()]);
+                    let acc_out_bytes = acc_to_bytes(acc_out);
+                    chain_cur = next_chain_hash::<CourtSha>(&chain_cur, &acc_out_bytes, y_q24);
+
+                    if t + 1 == tile_count_usize {
+                        pack_x_q20(&fused.x_phases[phase], &mut x_cur);
+                        acc_cur = [0, 0];
+                    } else {
+                        acc_cur = acc_out;
+                    }
+
+                    chain_states.push(chain_cur);
+                    x_states.push(x_cur);
+                    acc_states.push(acc_cur);
+                    boundary_hashes.push(state_hash::<CourtSha>(
+                        &session_id,
+                        model_id,
+                        (step + 1) as u32,
+                        &chain_cur,
+                        &x_cur,
+                        &acc_to_bytes(acc_cur),
+                    ));
+                }
+            }
+        } else {
+            let mut single_tile_cuda = use_cuda;
+            for (step, block) in weights.blocks.iter().enumerate().take(total_tiles) {
+                let (acc_out, y_q24) = if single_tile_cuda {
+                    unpack_x_q20(&x_cur, &mut x_i32)?;
+                    match self
+                        .cuda
+                        .eval_tile_cuda(block, &x_i32, acc_cur, round_shift)
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                step,
+                                "single-tile CUDA evaluation failed; falling back to CPU reference"
+                            );
+                            single_tile_cuda = false;
+                            let acc = eval_q4k_tile_acc(&x_cur, block, acc_cur)
+                                .map_err(|e| anyhow!("eval_q4k_tile_acc failed: {e:?}"))?;
+                            let y = acc_round(&acc, round_shift as u32);
+                            (acc, y)
+                        }
+                    }
+                } else {
+                    let acc = eval_q4k_tile_acc(&x_cur, block, acc_cur)
+                        .map_err(|e| anyhow!("eval_q4k_tile_acc failed: {e:?}"))?;
+                    let y = acc_round(&acc, round_shift as u32);
+                    (acc, y)
+                };
+
+                settled_q24.push(y_q24);
+                logits_hash = CourtSha::hashv(&[&logits_hash, &y_q24.to_le_bytes()]);
+                let acc_out_bytes = acc_to_bytes(acc_out);
+                chain_cur = next_chain_hash::<CourtSha>(&chain_cur, &acc_out_bytes, y_q24);
+
+                let is_phase_end = (step + 1).is_multiple_of(tile_count_usize);
+                if is_phase_end {
+                    let mut x_next = [0u8; X_Q20_BYTES];
+                    phase_end_next_x_bytes(&x_cur, y_q24, &mut x_next);
+                    x_cur = x_next;
+                    acc_cur = [0, 0];
+                } else {
+                    acc_cur = acc_out;
+                }
+
+                chain_states.push(chain_cur);
+                x_states.push(x_cur);
+                acc_states.push(acc_cur);
+                boundary_hashes.push(state_hash::<CourtSha>(
+                    &session_id,
+                    model_id,
+                    (step + 1) as u32,
+                    &chain_cur,
+                    &x_cur,
+                    &acc_to_bytes(acc_cur),
+                ));
+            }
         }
 
         Ok((
@@ -636,6 +718,13 @@ fn unpack_x_q20(x_bytes: &[u8; X_Q20_BYTES], out: &mut [i32; Q4K_BLOCK_ELEMS]) -
     Ok(())
 }
 
+fn pack_x_q20(x: &[i32; Q4K_BLOCK_ELEMS], out: &mut [u8; X_Q20_BYTES]) {
+    for (i, &v) in x.iter().enumerate() {
+        let off = i * 4;
+        out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
 fn derive_output_tokens(logits_sha256: &[u8; 32], settled_q24: &[i64], count: usize) -> Vec<u32> {
     let mut tokens = Vec::with_capacity(count);
     for i in 0..count {
@@ -651,4 +740,243 @@ fn derive_output_tokens(logits_sha256: &[u8; 32], settled_q24: &[i64], count: us
         tokens.push(1 + (raw % 32_000));
     }
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn cuda_lib_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/cuda/libvminfer_int_tile.so")
+    }
+
+    #[test]
+    fn fused_cuda_court_trace_bit_identical_to_rust_cpu_trace() {
+        let lib = cuda_lib_path();
+        let cuda_backend = CudaTileBackend::try_init(&lib, 0, false);
+        let cpu_backend = CudaTileBackend::try_init(&lib, 0, true);
+
+        let sk_bytes = [0x42u8; 32];
+        let gpu_engine = ComputeEngine::new(SigningKey::from_bytes(&sk_bytes), cuda_backend, 16);
+        let cpu_engine = ComputeEngine::new(SigningKey::from_bytes(&sk_bytes), cpu_backend, 16);
+
+        let gpu_active = gpu_engine.cuda.is_cuda_active();
+        if gpu_active {
+            assert!(
+                gpu_engine.cuda.has_fused_court_trace(),
+                "expected fused court trace symbols in {}",
+                lib.display()
+            );
+        }
+
+        // 1. Verify full 64-tile court traces across both registered models (switching resident
+        //    weights back and forth + interleaved single-tile eval to verify buffer isolation!)
+        for (idx, (model_id, prompt)) in [
+            (1u32, "dauntless fused cuda parity prompt alpha"),
+            (42u32, "dauntless fused cuda parity prompt beta"),
+            (1u32, "dauntless fused cuda parity prompt gamma"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let session_id = CourtSha::hashv(&[b"FUSED_PARITY_SESS", &(idx as u32).to_le_bytes()]);
+            let prompt_hash = CourtSha::hashv(&[prompt.as_bytes()]);
+            let model = cpu_engine.get_model(*model_id).unwrap();
+
+            let (cpu_trace, cpu_be) = cpu_engine
+                .run_trace(
+                    session_id,
+                    *model_id,
+                    prompt_hash,
+                    model.info.layer_count,
+                    model.info.phase_count,
+                    model.info.tile_count,
+                    model.info.round_shift,
+                    &model.weights,
+                )
+                .unwrap();
+            assert_eq!(cpu_be, "cpu-ref");
+
+            // Cross-check against canonical watchtower reference trace as well
+            let ref_trace = ExecutionTrace::run(
+                session_id,
+                *model_id,
+                prompt_hash,
+                model.info.layer_count,
+                model.info.phase_count,
+                model.info.tile_count,
+                model.info.round_shift,
+                &model.weights,
+                None,
+            );
+            assert_eq!(cpu_trace.boundary_hashes, ref_trace.boundary_hashes);
+            assert_eq!(cpu_trace.settled_q24, ref_trace.settled_q24);
+            assert_eq!(cpu_trace.acc_states, ref_trace.acc_states);
+            assert_eq!(cpu_trace.layer_merkle_root(), ref_trace.layer_merkle_root());
+
+            let (gpu_trace, gpu_be) = gpu_engine
+                .run_trace(
+                    session_id,
+                    *model_id,
+                    prompt_hash,
+                    model.info.layer_count,
+                    model.info.phase_count,
+                    model.info.tile_count,
+                    model.info.round_shift,
+                    &model.weights,
+                )
+                .unwrap();
+
+            if gpu_active {
+                assert!(gpu_be.starts_with("cuda-sm"), "unexpected backend {gpu_be}");
+            }
+
+            // Bit-identical check across EVERY tile commitment, acc, y_q24, x_state, and final_root!
+            assert_eq!(gpu_trace.acc_states, cpu_trace.acc_states, "acc_states mismatch on case {idx}");
+            assert_eq!(gpu_trace.settled_q24, cpu_trace.settled_q24, "y_q24 mismatch on case {idx}");
+            assert_eq!(gpu_trace.x_states, cpu_trace.x_states, "x_states mismatch on case {idx}");
+            assert_eq!(gpu_trace.chain_states, cpu_trace.chain_states, "chain_states mismatch on case {idx}");
+            assert_eq!(gpu_trace.boundary_hashes, cpu_trace.boundary_hashes, "boundary_hashes mismatch on case {idx}");
+            assert_eq!(gpu_trace.logits_sha256, cpu_trace.logits_sha256, "logits_sha256 mismatch on case {idx}");
+            assert_eq!(gpu_trace.layer_merkle_root(), cpu_trace.layer_merkle_root(), "final_root mismatch on case {idx}");
+
+            // Interleave an accelerated single-tile CUDA evaluation and verify bit-identity
+            // AND verify it does not corrupt resident weights for the next fused call!
+            if gpu_active {
+                let mut x_i32 = [0i32; Q4K_BLOCK_ELEMS];
+                unpack_x_q20(&cpu_trace.x_states[5], &mut x_i32).unwrap();
+                let (tile_acc, tile_y) = gpu_engine
+                    .cuda
+                    .eval_tile_cuda(
+                        &model.weights.blocks[5],
+                        &x_i32,
+                        cpu_trace.acc_states[5],
+                        model.info.round_shift,
+                    )
+                    .unwrap();
+                assert_eq!(tile_acc, cpu_trace.acc_states[6], "single-tile acc mismatch");
+                assert_eq!(tile_y, cpu_trace.settled_q24[5], "single-tile y_q24 mismatch");
+            }
+        }
+
+        // 2. Verify arbitrary non-default geometries (layers/phases/tiles/round_shift) AND
+        //    both non-graph and CUDA Graph fused paths match CPU bit-for-bit!
+        if gpu_active {
+            // 2a. Power-of-two WeightMerkleTree geometries via full `ComputeEngine::run_trace`
+            for (layers, phases, tiles, shift) in [
+                (1u16, 2u16, 8u16, 20u8),
+                (2u16, 2u16, 8u16, 28u8),
+                (4u16, 4u16, 4u16, 16u8),
+                (2u16, 4u16, 16u16, 24u8),
+            ] {
+                let total = (layers as usize) * (phases as usize) * (tiles as usize);
+                let blocks = synthesize_model_q4k_blocks(99 + u32::from(shift), total);
+                let tree = WeightMerkleTree::build(blocks);
+                let session_id = [0xA5u8; 32];
+                let prompt_hash = CourtSha::hashv(&[b"ARB_GEOM", &[shift, tiles as u8]]);
+
+                let (cpu_t, _) = cpu_engine
+                    .run_trace(session_id, 99, prompt_hash, layers, phases, tiles, shift, &tree)
+                    .unwrap();
+                let (gpu_t, _) = gpu_engine
+                    .run_trace(session_id, 99, prompt_hash, layers, phases, tiles, shift, &tree)
+                    .unwrap();
+
+                assert_eq!(gpu_t.acc_states, cpu_t.acc_states);
+                assert_eq!(gpu_t.settled_q24, cpu_t.settled_q24);
+                assert_eq!(gpu_t.boundary_hashes, cpu_t.boundary_hashes);
+                assert_eq!(gpu_t.layer_merkle_root(), cpu_t.layer_merkle_root());
+
+                // Also verify direct non-graph fused path (`use_cuda_graph = false`)
+                let mut x0 = [0i32; Q4K_BLOCK_ELEMS];
+                unpack_x_q20(&cpu_t.x_states[0], &mut x0).unwrap();
+                let direct = gpu_engine
+                    .cuda
+                    .eval_court_trace_cuda(
+                        tree.root(),
+                        &tree.blocks,
+                        &x0,
+                        (layers as usize) * (phases as usize),
+                        tiles as usize,
+                        shift,
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(direct.y_q24, cpu_t.settled_q24);
+            }
+
+            // 2b. Non-power-of-two `(num_phases, tile_count, round_shift)` directly on fused CUDA
+            for (num_phases, tile_count, shift) in [(3usize, 3usize, 20u8), (5usize, 6usize, 28u8)] {
+                let total = num_phases * tile_count;
+                let blocks = synthesize_model_q4k_blocks(200 + total as u32, total);
+                let mut x_cur = [0u8; X_Q20_BYTES];
+                derive_initial_x_q20_bytes::<CourtSha>(&[0x5Au8; 32], &mut x_cur);
+                let mut x0 = [0i32; Q4K_BLOCK_ELEMS];
+                unpack_x_q20(&x_cur, &mut x0).unwrap();
+
+                let fused = gpu_engine
+                    .cuda
+                    .eval_court_trace_cuda(
+                        [total as u8; 32],
+                        &blocks,
+                        &x0,
+                        num_phases,
+                        tile_count,
+                        shift,
+                        true,
+                    )
+                    .unwrap();
+
+                for phase in 0..num_phases {
+                    let mut acc: Acc = [0, 0];
+                    let mut last_y = 0i64;
+                    for t in 0..tile_count {
+                        let step = phase * tile_count + t;
+                        acc = eval_q4k_tile_acc(&x_cur, &blocks[step], acc).unwrap();
+                        last_y = acc_round(&acc, u32::from(shift));
+                        assert_eq!(fused.acc_out[step], acc);
+                        assert_eq!(fused.y_q24[step], last_y);
+                    }
+                    let mut x_next = [0u8; X_Q20_BYTES];
+                    phase_end_next_x_bytes(&x_cur, last_y, &mut x_next);
+                    let mut gpu_x_next = [0u8; X_Q20_BYTES];
+                    pack_x_q20(&fused.x_phases[phase], &mut gpu_x_next);
+                    assert_eq!(gpu_x_next, x_next);
+                    x_cur = x_next;
+                }
+            }
+
+            // 3. Quick warm latency measurement of the fused 64-tile GPU court trace
+            let model = gpu_engine.get_model(1).unwrap();
+            let mut x0 = [0i32; Q4K_BLOCK_ELEMS];
+            let mut x0_bytes = [0u8; X_Q20_BYTES];
+            derive_initial_x_q20_bytes::<CourtSha>(&[0x77u8; 32], &mut x0_bytes);
+            unpack_x_q20(&x0_bytes, &mut x0).unwrap();
+
+            // Warmup (uploads weights + captures CUDA Graph)
+            for _ in 0..5 {
+                let _ = gpu_engine
+                    .cuda
+                    .eval_court_trace_cuda(model.weights.root(), &model.weights.blocks, &x0, 16, 4, 24, true)
+                    .unwrap();
+            }
+            let iters = 100u32;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = gpu_engine
+                    .cuda
+                    .eval_court_trace_cuda(model.weights.root(), &model.weights.blocks, &x0, 16, 4, 24, true)
+                    .unwrap();
+            }
+            let avg_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
+            eprintln!(
+                "[fused-cuda-bench] 64-tile GPU court trace avg = {:.1} us ({:.4} ms) over {} iters",
+                avg_us,
+                avg_us / 1000.0,
+                iters
+            );
+        }
+    }
 }
