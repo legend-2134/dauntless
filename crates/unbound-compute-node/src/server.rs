@@ -7,6 +7,7 @@
 //! - `POST /v1/credits/claim`
 //! - `GET /v1/credits/balance`
 //! - `POST /v1/chat/completions` (OpenAI-compatible verifiable GPU API backed by local `llama-server` + RTX 3090 `ComputeCourt` receipts)
+//! - `POST /v1/chat/completions/batch` (Continuous-batched parallel verifiable GPU completions)
 //! - `POST /v1/infer`
 //! - `POST /v1/dispute/midpoint`
 //! - `POST /v1/dispute/tile-proof`
@@ -39,9 +40,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{info, warn};
 use unbound_common::vminfer::engine::Sha;
@@ -65,7 +67,10 @@ pub const HEADER_PROGRAM_ID: &str = "x-dauntless-program-id";
 pub const DEFAULT_CORS_ORIGINS: &str =
     "https://dauntless.rip,https://www.dauntless.rip,https://compute.dauntless.rip,http://localhost:3000";
 pub const DEFAULT_LLAMA_MODEL: &str = "unbound-35b-q4_k_m";
-pub const DEFAULT_MAX_CONCURRENT_CHAT: usize = 2;
+pub const DEFAULT_MAX_CONCURRENT_CHAT: usize = 6;
+pub const DEFAULT_CHAT_QUEUE_TIMEOUT_SECS: u64 = 10;
+pub const MAX_BATCH_SIZE: usize = 8;
+pub const BATCH_CHAT_ENDPOINT: &str = "/v1/chat/completions/batch";
 pub const DEFAULT_MAX_CHAT_TOKENS: usize = 1024;
 const DEFAULT_CHAT_REQUEST_MAX_TOKENS: usize = 256;
 const CHAT_COMMITMENT_MODEL_ID: u32 = 1;
@@ -148,6 +153,7 @@ pub struct AppState {
     pub rpc_http: Client,
     pub llama_http: Client,
     pub chat_semaphore: Arc<Semaphore>,
+    pub chat_queue_timeout: Duration,
     pub credits: Arc<CreditStore>,
     pub node_address: Address,
     pub node_bond_pda: Address,
@@ -190,6 +196,7 @@ impl AppState {
             .build()
             .expect("llama reqwest client");
         let chat_semaphore = Arc::new(Semaphore::new(config.max_concurrent_chat.max(1)));
+        let chat_queue_timeout = Duration::from_secs(DEFAULT_CHAT_QUEUE_TIMEOUT_SECS);
         let started_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -201,6 +208,7 @@ impl AppState {
             rpc_http,
             llama_http,
             chat_semaphore,
+            chat_queue_timeout,
             credits,
             node_address,
             node_bond_pda,
@@ -208,6 +216,12 @@ impl AppState {
             started_unix,
             requests_served: AtomicU64::new(0),
         }
+    }
+
+    /// Overrides the queue wait timeout on `chat_semaphore` (used by integration tests).
+    pub fn with_chat_queue_timeout(mut self, timeout: Duration) -> Self {
+        self.chat_queue_timeout = timeout;
+        self
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -262,6 +276,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/credits/claim", post(credits_claim_handler))
         .route("/v1/credits/balance", get(credits_balance_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .route(BATCH_CHAT_ENDPOINT, post(chat_completions_batch_handler))
         .route("/v1/infer", post(infer_handler))
         .route("/v1/dispute/midpoint", post(dispute_midpoint_handler))
         .route("/v1/dispute/tile-proof", post(dispute_tile_proof_handler))
@@ -745,6 +760,8 @@ struct HealthResponse {
     bond_status: BondStatusSummary,
     llama_upstream_configured: bool,
     payment_gate_enabled: bool,
+    max_concurrent_chat: usize,
+    batch_endpoint: &'static str,
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -780,6 +797,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         bond_status,
         llama_upstream_configured: state.config.llama_server.is_some(),
         payment_gate_enabled: state.config.require_payment,
+        max_concurrent_chat: state.config.max_concurrent_chat,
+        batch_endpoint: BATCH_CHAT_ENDPOINT,
     })
 }
 
@@ -911,7 +930,7 @@ async fn models_handler(State(state): State<Arc<AppState>>) -> Json<OpenAiModels
 }
 
 // ============================================================================
-// POST /v1/chat/completions
+// POST /v1/chat/completions & POST /v1/chat/completions/batch
 // ============================================================================
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -942,82 +961,80 @@ struct ChatCompletionsRequest {
     chunk_voucher: Option<ChunkVoucherInput>,
 }
 
-async fn chat_completions_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ChatCompletionsRequest>,
-) -> Result<Response, ApiError> {
-    let clamped_max_tokens = match req.max_tokens {
-        Some(0) => return Err(ApiError::bad_request("max_tokens must be >= 1")),
-        Some(n) => n.min(state.config.max_chat_tokens.max(1)),
-        None => DEFAULT_CHAT_REQUEST_MAX_TOKENS.min(state.config.max_chat_tokens.max(1)),
-    };
+#[derive(Deserialize)]
+struct ChatCompletionsBatchRequest {
+    requests: Vec<ChatCompletionsRequest>,
+    #[serde(default)]
+    chunk_voucher: Option<ChunkVoucherInput>,
+}
 
-    let req_session_id = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(parse_or_derive_32);
+struct PreparedChatItem {
+    upstream_model: String,
+    messages: Vec<ChatMessage>,
+    clamped_max_tokens: usize,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    session_id: [u8; 32],
+}
 
-    let req_user_pubkey = match req
-        .user_pubkey
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(u) => Some(parse_pubkey_32(u)?),
-        None => None,
-    };
+struct CompletedChatItem {
+    completion_json: Value,
+    session_id_hex: String,
+    receipt_sig_hex: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+}
 
-    let auth = authorize_request(
-        &state,
-        &headers,
-        req.chunk_voucher.as_ref(),
-        req_session_id,
-        req_user_pubkey,
-        clamped_max_tokens,
-    )?;
+fn random_session_id() -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf
+}
 
-    if req.stream == Some(true) {
-        return Err(ApiError::bad_request(
-            "streaming not yet supported; set stream=false",
-        ));
+fn clamp_chat_max_tokens(
+    requested: Option<usize>,
+    max_chat_tokens: usize,
+) -> Result<usize, ApiError> {
+    match requested {
+        Some(0) => Err(ApiError::bad_request("max_tokens must be >= 1")),
+        Some(n) => Ok(n.min(max_chat_tokens.max(1))),
+        None => Ok(DEFAULT_CHAT_REQUEST_MAX_TOKENS.min(max_chat_tokens.max(1))),
     }
+}
 
-    if req.messages.is_empty() {
-        return Err(ApiError::bad_request("messages must not be empty"));
-    }
+async fn execute_chat_completion_item(
+    state: Arc<AppState>,
+    llama_server: String,
+    item: PreparedChatItem,
+    voucher_verified: bool,
+) -> Result<CompletedChatItem, ApiError> {
+    let permit = tokio::time::timeout(
+        state.chat_queue_timeout,
+        state.chat_semaphore.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::too_many_requests(
+            "all chat inference slots remained busy; retry shortly",
+        )
+    })?
+    .map_err(|_| ApiError::service_unavailable("chat inference slot queue closed"))?;
 
-    let llama_server = state.config.llama_server.as_deref().ok_or_else(|| {
-        ApiError::service_unavailable("chat completions upstream (--llama-server) is not configured")
-    })?;
-
-    let _permit = state.chat_semaphore.try_acquire().map_err(|_| {
-        ApiError::too_many_requests("all chat inference slots are currently busy; retry shortly")
-    })?;
-
-    let canonical_messages_val = serde_json::to_value(&req.messages)
+    let canonical_messages_val = serde_json::to_value(&item.messages)
         .map_err(|e| ApiError::internal(format!("failed to build upstream messages: {e}")))?;
     let canonical_messages_json = serde_json::to_vec(&canonical_messages_val)
         .map_err(|e| ApiError::internal(format!("failed to serialize messages: {e}")))?;
     let prompt_hash = CourtSha::hashv(&[&canonical_messages_json]);
 
-    let upstream_model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&state.config.llama_model_name);
-
     let mut upstream_body = serde_json::Map::new();
-    upstream_body.insert("model".to_string(), Value::String(upstream_model.to_string()));
+    upstream_body.insert("model".to_string(), Value::String(item.upstream_model));
     upstream_body.insert("messages".to_string(), canonical_messages_val);
-    upstream_body.insert("max_tokens".to_string(), json!(clamped_max_tokens));
-    if let Some(t) = req.temperature {
+    upstream_body.insert("max_tokens".to_string(), json!(item.clamped_max_tokens));
+    if let Some(t) = item.temperature {
         upstream_body.insert("temperature".to_string(), json!(t));
     }
-    if let Some(p) = req.top_p {
+    if let Some(p) = item.top_p {
         upstream_body.insert("top_p".to_string(), json!(p));
     }
     upstream_body.insert("stream".to_string(), Value::Bool(false));
@@ -1049,6 +1066,9 @@ async fn chat_completions_handler(
         .await
         .map_err(|_| ApiError::bad_gateway("invalid JSON response from upstream inference server"))?;
 
+    // Release the llama-server slot immediately once upstream generation completes.
+    drop(permit);
+
     let assistant_text = completion_json
         .get("choices")
         .and_then(|c| c.as_array())
@@ -1061,24 +1081,16 @@ async fn chat_completions_handler(
     let completion_sha256 = CourtSha::hashv(&[assistant_text.as_bytes()]);
     let commitment_seed = CourtSha::hashv(&[&prompt_hash, &completion_sha256]);
 
-    let session_id = req_session_id
-        .or(auth.voucher_session_id)
-        .unwrap_or_else(|| {
-            let mut buf = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut buf);
-            buf
-        });
-
     let reported_completion_tokens = completion_json
         .get("usage")
         .and_then(|u| u.get("completion_tokens"))
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .filter(|&n| n > 0)
-        .unwrap_or(clamped_max_tokens);
+        .unwrap_or(item.clamped_max_tokens);
 
     let state_for_compute = state.clone();
-    let voucher_verified = auth.voucher_verified;
+    let session_id = item.session_id;
     let out = tokio::task::spawn_blocking(move || {
         state_for_compute.engine.infer_with_prompt_hash(
             session_id,
@@ -1130,27 +1142,123 @@ async fn chat_completions_handler(
         ));
     }
 
-    let actual_total_tokens: u64 = completion_json
+    let prompt_tokens: u64 = completion_json
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens: u64 = completion_json
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(reported_completion_tokens.max(1) as u64);
+    let total_tokens: u64 = completion_json
         .get("usage")
         .and_then(|u| {
             u.get("total_tokens")
                 .and_then(Value::as_u64)
                 .filter(|&n| n > 0)
                 .or_else(|| {
-                    let p = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let c = u
-                        .get("completion_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let sum = p.saturating_add(c);
+                    let sum = prompt_tokens.saturating_add(completion_tokens);
                     (sum > 0).then_some(sum)
                 })
         })
-        .unwrap_or(reported_completion_tokens.max(1) as u64)
+        .unwrap_or(completion_tokens)
         .max(1);
 
+    Ok(CompletedChatItem {
+        completion_json,
+        session_id_hex,
+        receipt_sig_hex,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
+}
+
+async fn chat_completions_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatCompletionsRequest>,
+) -> Result<Response, ApiError> {
+    let clamped_max_tokens = clamp_chat_max_tokens(req.max_tokens, state.config.max_chat_tokens)?;
+
+    let req_session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_or_derive_32);
+
+    let req_user_pubkey = match req
+        .user_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => Some(parse_pubkey_32(u)?),
+        None => None,
+    };
+
+    let auth = authorize_request(
+        &state,
+        &headers,
+        req.chunk_voucher.as_ref(),
+        req_session_id,
+        req_user_pubkey,
+        clamped_max_tokens,
+    )?;
+
+    if req.stream == Some(true) {
+        return Err(ApiError::bad_request(
+            "streaming not yet supported; set stream=false",
+        ));
+    }
+
+    if req.messages.is_empty() {
+        return Err(ApiError::bad_request("messages must not be empty"));
+    }
+
+    let llama_server = state
+        .config
+        .llama_server
+        .clone()
+        .ok_or_else(|| {
+            ApiError::service_unavailable(
+                "chat completions upstream (--llama-server) is not configured",
+            )
+        })?;
+
+    let upstream_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.config.llama_model_name)
+        .to_string();
+
+    let session_id = req_session_id
+        .or(auth.voucher_session_id)
+        .unwrap_or_else(random_session_id);
+
+    let completed = execute_chat_completion_item(
+        state.clone(),
+        llama_server,
+        PreparedChatItem {
+            upstream_model,
+            messages: req.messages,
+            clamped_max_tokens,
+            temperature: req.temperature,
+            top_p: req.top_p,
+            session_id,
+        },
+        auth.voucher_verified,
+    )
+    .await?;
+
     let tokens_remaining = if let Some(ref kh) = auth.credit_key_hash {
-        match state.credits.deduct_tokens(kh, actual_total_tokens) {
+        match state.credits.deduct_tokens(kh, completed.total_tokens) {
             Ok(rem) => Some(rem),
             Err(e) => {
                 warn!(error = %e, "failed to persist credit deduction after chat completion");
@@ -1163,13 +1271,201 @@ async fn chat_completions_handler(
 
     state.requests_served.fetch_add(1, Ordering::Relaxed);
 
-    let mut resp = Json(completion_json).into_response();
+    let mut resp = Json(completed.completion_json).into_response();
     attach_receipt_headers(
         resp.headers_mut(),
-        &receipt_sig_hex,
-        &session_id_hex,
+        &completed.receipt_sig_hex,
+        &completed.session_id_hex,
         &state.config.program_id,
     );
+    attach_tokens_remaining_header(resp.headers_mut(), tokens_remaining);
+    Ok(resp)
+}
+
+async fn chat_completions_batch_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(batch_req): Json<ChatCompletionsBatchRequest>,
+) -> Result<Response, ApiError> {
+    let count = batch_req.requests.len();
+    if count == 0 {
+        return Err(ApiError::bad_request(
+            "requests must contain at least 1 item",
+        ));
+    }
+    if count > MAX_BATCH_SIZE {
+        return Err(ApiError::bad_request(format!(
+            "batch size {count} exceeds maximum of {MAX_BATCH_SIZE} requests"
+        )));
+    }
+
+    let mut total_max_tokens: usize = 0;
+    let mut validated: Vec<(PreparedChatItem, Option<[u8; 32]>)> = Vec::with_capacity(count);
+    for (idx, item) in batch_req.requests.into_iter().enumerate() {
+        if item.stream == Some(true) {
+            return Err(ApiError::bad_request(format!(
+                "streaming not yet supported on batch requests (item {idx}); set stream=false"
+            )));
+        }
+        if item.messages.is_empty() {
+            return Err(ApiError::bad_request(format!(
+                "messages must not be empty (item {idx})"
+            )));
+        }
+        let clamped_max_tokens =
+            clamp_chat_max_tokens(item.max_tokens, state.config.max_chat_tokens)?;
+        total_max_tokens = total_max_tokens.saturating_add(clamped_max_tokens);
+
+        let req_session_id = item
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_or_derive_32);
+
+        if let Some(u) = item
+            .user_pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = parse_pubkey_32(u)?;
+        }
+
+        let upstream_model = item
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&state.config.llama_model_name)
+            .to_string();
+
+        validated.push((
+            PreparedChatItem {
+                upstream_model,
+                messages: item.messages,
+                clamped_max_tokens,
+                temperature: item.temperature,
+                top_p: item.top_p,
+                session_id: req_session_id.unwrap_or_else(random_session_id),
+            },
+            req_session_id,
+        ));
+    }
+
+    // Authenticate once for the entire batch.
+    let auth = authorize_request(
+        &state,
+        &headers,
+        batch_req.chunk_voucher.as_ref(),
+        None,
+        None,
+        total_max_tokens,
+    )?;
+
+    let llama_server = state.config.llama_server.clone().ok_or_else(|| {
+        ApiError::service_unavailable("chat completions upstream (--llama-server) is not configured")
+    })?;
+
+    let batch_started = Instant::now();
+    let mut join_set: JoinSet<(usize, Result<CompletedChatItem, ApiError>)> = JoinSet::new();
+
+    for (idx, (mut prepared, explicit_sid)) in validated.into_iter().enumerate() {
+        if explicit_sid.is_none() && count == 1 {
+            if let Some(vsid) = auth.voucher_session_id {
+                prepared.session_id = vsid;
+            }
+        }
+        let state_clone = state.clone();
+        let llama_clone = llama_server.clone();
+        let voucher_verified = auth.voucher_verified;
+        join_set.spawn(async move {
+            let res =
+                execute_chat_completion_item(state_clone, llama_clone, prepared, voucher_verified)
+                    .await;
+            (idx, res)
+        });
+    }
+
+    let mut ordered: Vec<Option<CompletedChatItem>> = (0..count).map(|_| None).collect();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((idx, Ok(item))) => {
+                ordered[idx] = Some(item);
+            }
+            Ok((_idx, Err(api_err))) => {
+                join_set.abort_all();
+                return Err(api_err);
+            }
+            Err(join_err) => {
+                join_set.abort_all();
+                return Err(ApiError::internal(format!(
+                    "batch item task join failure: {join_err}"
+                )));
+            }
+        }
+    }
+
+    let elapsed = batch_started.elapsed();
+    let wall_ms = elapsed.as_millis() as u64;
+    let wall_secs = elapsed.as_secs_f64();
+
+    let mut data = Vec::with_capacity(count);
+    let mut total_prompt_tokens: u64 = 0;
+    let mut total_completion_tokens: u64 = 0;
+    let mut total_tokens: u64 = 0;
+
+    for slot in ordered {
+        let item = slot.ok_or_else(|| ApiError::internal("missing batch item result"))?;
+        total_prompt_tokens = total_prompt_tokens.saturating_add(item.prompt_tokens);
+        total_completion_tokens = total_completion_tokens.saturating_add(item.completion_tokens);
+        total_tokens = total_tokens.saturating_add(item.total_tokens);
+        data.push(item.completion_json);
+    }
+
+    let aggregate_tok_per_sec = if wall_secs > 0.0 {
+        ((total_completion_tokens as f64 / wall_secs) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let tokens_remaining = if let Some(ref kh) = auth.credit_key_hash {
+        match state.credits.deduct_tokens(kh, total_tokens) {
+            Ok(rem) => Some(rem),
+            Err(e) => {
+                warn!(error = %e, "failed to persist credit deduction after batch completion");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    state
+        .requests_served
+        .fetch_add(count as u64, Ordering::Relaxed);
+
+    let body = json!({
+        "object": "list",
+        "data": data,
+        "usage": {
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "total_tokens": total_tokens,
+        },
+        "batch_metrics": {
+            "count": count,
+            "wall_ms": wall_ms,
+            "total_completion_tokens": total_completion_tokens,
+            "aggregate_tok_per_sec": aggregate_tok_per_sec,
+        }
+    });
+
+    let mut resp = Json(body).into_response();
+    if let Ok(v) = HeaderValue::from_str(&state.config.program_id.to_string()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_PROGRAM_ID), v);
+    }
     attach_tokens_remaining_header(resp.headers_mut(), tokens_remaining);
     Ok(resp)
 }

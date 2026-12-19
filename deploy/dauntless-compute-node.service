@@ -12,7 +12,7 @@
 #   #   DAUNTLESS_LAMPORTS_PER_TOKEN=1000
 #   #   COMPUTE_LLAMA_SERVER=http://127.0.0.1:8081
 #   #   COMPUTE_LLAMA_MODEL=unbound-35b-q4_k_m
-#   #   COMPUTE_MAX_CONCURRENT_CHAT=2
+#   #   COMPUTE_MAX_CONCURRENT_CHAT=6
 #   #   COMPUTE_MAX_CHAT_TOKENS=1024
 #   #   COMPUTE_API_KEYS_FILE=/home/qwen/.config/solana/dauntless-compute/api-keys.txt
 #   #   COMPUTE_REQUIRE_PAYMENT=1
@@ -32,7 +32,7 @@ Environment=RUST_LOG=info
 Environment=CUDA_VISIBLE_DEVICES=0
 Environment=COMPUTE_LLAMA_SERVER=http://127.0.0.1:8081
 Environment=COMPUTE_LLAMA_MODEL=unbound-35b-q4_k_m
-Environment=COMPUTE_MAX_CONCURRENT_CHAT=2
+Environment=COMPUTE_MAX_CONCURRENT_CHAT=6
 Environment=COMPUTE_MAX_CHAT_TOKENS=1024
 Environment=COMPUTE_REQUIRE_PAYMENT=1
 EnvironmentFile=%h/.config/solana/dauntless-compute/node.env

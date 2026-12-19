@@ -39,6 +39,7 @@ struct TestServerOpts {
     min_deposit_lamports: u64,
     credits_file: Option<PathBuf>,
     max_concurrent_chat: usize,
+    chat_queue_timeout: Option<std::time::Duration>,
     max_chat_tokens: usize,
     api_keys: Vec<String>,
     require_payment: bool,
@@ -55,6 +56,7 @@ impl Default for TestServerOpts {
             min_deposit_lamports: DEFAULT_MIN_DEPOSIT_LAMPORTS,
             credits_file: None,
             max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
+            chat_queue_timeout: None,
             max_chat_tokens: DEFAULT_MAX_CHAT_TOKENS,
             api_keys: Vec::new(),
             require_payment: false,
@@ -74,7 +76,7 @@ async fn spawn_test_server_with_opts(
     let cuda = CudaTileBackend::try_init(&cuda_lib, 0, opts.force_cpu);
     let engine = ComputeEngine::new(node_sk, cuda, 16);
 
-    let state = Arc::new(AppState::new(
+    let mut state_raw = AppState::new(
         NodeConfig {
             node_name: "Genesis Node #1 (Test)".to_string(),
             program_id,
@@ -91,7 +93,11 @@ async fn spawn_test_server_with_opts(
             min_deposit_lamports: opts.min_deposit_lamports,
         },
         engine,
-    ));
+    );
+    if let Some(timeout) = opts.chat_queue_timeout {
+        state_raw = state_raw.with_chat_queue_timeout(timeout);
+    }
+    let state = Arc::new(state_raw);
 
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -686,6 +692,8 @@ async fn openai_models_list_and_health_flags() {
         .unwrap();
     assert_eq!(health["llama_upstream_configured"], true);
     assert_eq!(health["payment_gate_enabled"], true);
+    assert_eq!(health["max_concurrent_chat"], DEFAULT_MAX_CONCURRENT_CHAT);
+    assert_eq!(health["batch_endpoint"], "/v1/chat/completions/batch");
 
     let info: Value = http
         .get(format!("{base}/v1/node-info"))
@@ -1087,10 +1095,11 @@ async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof(
 }
 
 #[tokio::test]
-async fn chat_completions_enforces_concurrency_semaphore_with_429() {
-    let slow_mock = spawn_mock_llama_upstream(250).await;
-    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
-        llama_server: Some(slow_mock),
+async fn chat_completions_queues_bursts_and_returns_429_on_queue_timeout() {
+    // Part 1: Burst queues cleanly and succeeds with 200 when slot frees within queue timeout.
+    let fast_mock = spawn_mock_llama_upstream(120).await;
+    let (base_q, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(fast_mock),
         max_concurrent_chat: 1,
         ..TestServerOpts::default()
     })
@@ -1099,12 +1108,12 @@ async fn chat_completions_enforces_concurrency_semaphore_with_429() {
 
     let req_body = json!({
         "model": "unbound-35b-q4_k_m",
-        "messages": [{"role": "user", "content": "Slot test"}],
+        "messages": [{"role": "user", "content": "Slot queue test"}],
         "max_tokens": 8
     });
 
     let c1 = http.clone();
-    let b1 = base.clone();
+    let b1 = base_q.clone();
     let p1 = req_body.clone();
     let f1 = tokio::spawn(async move {
         c1.post(format!("{b1}/v1/chat/completions"))
@@ -1114,21 +1123,51 @@ async fn chat_completions_enforces_concurrency_semaphore_with_429() {
             .unwrap()
             .status()
     });
-
-    // Give the first request a moment to acquire the single semaphore permit
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     let s2 = http
-        .post(format!("{base}/v1/chat/completions"))
+        .post(format!("{base_q}/v1/chat/completions"))
         .json(&req_body)
         .send()
         .await
         .unwrap()
         .status();
     let s1 = f1.await.unwrap();
-
     assert_eq!(s1, 200);
-    assert_eq!(s2, 429);
+    assert_eq!(s2, 200);
+
+    // Part 2: When slots remain saturated past chat_queue_timeout, returns HTTP 429 cleanly.
+    let slow_mock = spawn_mock_llama_upstream(350).await;
+    let (base_t, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(slow_mock),
+        max_concurrent_chat: 1,
+        chat_queue_timeout: Some(std::time::Duration::from_millis(100)),
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let c3 = http.clone();
+    let b3 = base_t.clone();
+    let p3 = req_body.clone();
+    let f3 = tokio::spawn(async move {
+        c3.post(format!("{b3}/v1/chat/completions"))
+            .json(&p3)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let s4 = http
+        .post(format!("{base_t}/v1/chat/completions"))
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let s3 = f3.await.unwrap();
+
+    assert_eq!(s3, 200);
+    assert_eq!(s4, 429);
 }
 
 #[tokio::test]
@@ -1165,6 +1204,7 @@ async fn landing_page_serves_self_contained_html_with_live_node_details() {
     assert!(html.contains("/v1/credits/quote"));
     assert!(html.contains("/v1/credits/claim"));
     assert!(html.contains("/v1/credits/balance"));
+    assert!(html.contains("/v1/chat/completions/batch"));
     assert!(html.contains("50%"));
     assert!(html.contains("RegisterNode"));
     // Zero external CDN script/stylesheet tags
@@ -1608,4 +1648,357 @@ async fn credits_quote_claim_replay_rejection_deduction_and_exhaustion_402() {
     assert!(raw_disk.contains(&sig_topup));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+async fn spawn_concurrent_tracking_mock_llama(
+    delay_ms: u64,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_clone = Arc::clone(&active);
+    let peak_clone = Arc::clone(&peak);
+
+    let app = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(move |AxumJson(body): AxumJson<Value>| {
+            let active = Arc::clone(&active_clone);
+            let peak = Arc::clone(&peak_clone);
+            async move {
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now_active, Ordering::SeqCst);
+
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+
+                active.fetch_sub(1, Ordering::SeqCst);
+
+                let user_prompt = body
+                    .pointer("/messages/0/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("empty")
+                    .to_string();
+                let max_tokens = body
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(16);
+                let prompt_tokens = 10u64 + (user_prompt.len() as u64 % 5);
+                let completion_tokens = max_tokens.min(12);
+                let total_tokens = prompt_tokens + completion_tokens;
+
+                AxumJson(json!({
+                    "id": format!("chatcmpl-batch-{}", user_prompt.len()),
+                    "object": "chat.completion",
+                    "created": 1734600500u64,
+                    "model": "/mnt/internal/hidden/unbound-35b-q4_k_m.gguf",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": format!("Reply to: {user_prompt}")
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens
+                    }
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), active, peak)
+}
+
+#[tokio::test]
+async fn chat_completions_batch_fans_out_concurrently_verifies_receipts_and_deducts_credits() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::Ordering;
+
+    let node_kp = Keypair::new();
+    let payout_pubkey = node_kp.pubkey().to_string();
+    let sender = "SenderBatch111111111111111111111111111111111";
+    let sig_batch = mock_sig(0x77);
+
+    // 2_000 lamports @ 10 lamports/token = 200 tokens
+    let mut txs = HashMap::new();
+    txs.insert(
+        sig_batch.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [1_000_000u64, 500_000u64],
+                "postBalances": [993_000u64, 502_000u64]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, &payout_pubkey]
+                }
+            }
+        }),
+    );
+
+    let mock_rpc = spawn_mock_solana_rpc(Arc::new(txs)).await;
+    let (mock_llama, _active, peak_concurrency) = spawn_concurrent_tracking_mock_llama(120).await;
+
+    let (base, node_kp_out, program_id, _state) = spawn_test_server_with_opts(TestServerOpts {
+        node_kp: Some(node_kp),
+        llama_server: Some(mock_llama),
+        rpc_url: Some(mock_rpc),
+        lamports_per_token: 10,
+        min_deposit_lamports: 200,
+        max_concurrent_chat: 6,
+        require_payment: true,
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let http = Client::new();
+
+    // Mint a dynamic dnt_... credit key with 200 tokens
+    let claim: Value = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_batch }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let api_key = claim["api_key"].as_str().unwrap().to_string();
+    assert_eq!(claim["tokens_remaining"], 200);
+
+    // Send 4 distinct prompts in one batch
+    let prompts = [
+        "Prompt-A",
+        "Prompt-BB",
+        "Prompt-CCC",
+        "Prompt-DDDD",
+    ];
+    let max_toks = [6u64, 8, 10, 12];
+    let batch_payload = json!({
+        "requests": [
+            {
+                "model": "unbound-35b-q4_k_m",
+                "messages": [{"role": "user", "content": prompts[0]}],
+                "max_tokens": max_toks[0]
+            },
+            {
+                "model": "unbound-35b-q4_k_m",
+                "messages": [{"role": "user", "content": prompts[1]}],
+                "max_tokens": max_toks[1]
+            },
+            {
+                "model": "unbound-35b-q4_k_m",
+                "messages": [{"role": "user", "content": prompts[2]}],
+                "max_tokens": max_toks[2]
+            },
+            {
+                "model": "unbound-35b-q4_k_m",
+                "messages": [{"role": "user", "content": prompts[3]}],
+                "max_tokens": max_toks[3]
+            }
+        ]
+    });
+
+    let resp = http
+        .post(format!("{base}/v1/chat/completions/batch"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&batch_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let tokens_remaining_hdr: u64 = resp
+        .headers()
+        .get("x-dauntless-tokens-remaining")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-Dauntless-Tokens-Remaining header must be present")
+        .parse()
+        .unwrap();
+
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], "list");
+
+    let data = body["data"].as_array().unwrap();
+    assert_eq!(data.len(), 4);
+
+    // Verify true parallel fan-out against mock upstream (all 4 concurrent!)
+    assert!(
+        peak_concurrency.load(Ordering::SeqCst) >= 4,
+        "expected peak upstream concurrency >= 4, got {}",
+        peak_concurrency.load(Ordering::SeqCst)
+    );
+
+    let mut expected_prompt_tokens = 0u64;
+    let mut expected_completion_tokens = 0u64;
+    let mut seen_sessions = HashSet::new();
+
+    for (i, item) in data.iter().enumerate() {
+        assert_eq!(item["model"], "unbound-35b-q4_k_m");
+        let reply = item["choices"][0]["message"]["content"].as_str().unwrap();
+        assert_eq!(
+            reply,
+            format!("Reply to: {}", prompts[i]),
+            "batch item {i} must preserve exact input order"
+        );
+
+        let p_tok = 10u64 + (prompts[i].len() as u64 % 5);
+        let c_tok = max_toks[i].min(12);
+        expected_prompt_tokens += p_tok;
+        expected_completion_tokens += c_tok;
+
+        // Strictly verify Ed25519 DAUNTLESS_CC_R01 receipt for each item
+        let rcpt = &item["dauntless_receipt"];
+        assert_eq!(rcpt["program_id"], program_id.to_string());
+        assert_eq!(rcpt["node_pubkey"], node_kp_out.pubkey().to_string());
+        assert_eq!(rcpt["verified_tiles"], 64);
+
+        let sid = rcpt["session_id"].as_str().unwrap().to_string();
+        assert!(seen_sessions.insert(sid.clone()), "session IDs must be unique");
+
+        let preimage = hex::decode(rcpt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(rcpt["receipt_sig_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let parsed = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
+        assert_eq!(parsed.node_pubkey, *node_kp_out.pubkey().as_array());
+        let vk = VerifyingKey::from_bytes(&parsed.node_pubkey).unwrap();
+        vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
+            .expect("batch receipt Ed25519 signature must verify strictly");
+
+        // Verify trace is cached and serves /v1/dispute/tile-proof
+        let proof_resp = http
+            .post(format!("{base}/v1/dispute/tile-proof"))
+            .json(&json!({ "session_id": sid, "global_tile_idx": (i as u32) * 7 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proof_resp.status(), 200);
+    }
+
+    let expected_total_tokens = expected_prompt_tokens + expected_completion_tokens;
+    assert_eq!(body["usage"]["prompt_tokens"], expected_prompt_tokens);
+    assert_eq!(body["usage"]["completion_tokens"], expected_completion_tokens);
+    assert_eq!(body["usage"]["total_tokens"], expected_total_tokens);
+
+    assert_eq!(body["batch_metrics"]["count"], 4);
+    assert!(body["batch_metrics"]["wall_ms"].is_u64());
+    assert_eq!(
+        body["batch_metrics"]["total_completion_tokens"],
+        expected_completion_tokens
+    );
+    assert!(
+        body["batch_metrics"]["aggregate_tok_per_sec"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    // Verify atomic combined token deduction matches header & /v1/credits/balance
+    let expected_remaining = 200 - expected_total_tokens;
+    assert_eq!(tokens_remaining_hdr, expected_remaining);
+
+    let bal: Value = http
+        .get(format!("{base}/v1/credits/balance"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bal["tokens_remaining"], expected_remaining);
+    assert_eq!(bal["total_tokens_used"], expected_total_tokens);
+    assert_eq!(bal["total_requests"], 1);
+}
+
+#[tokio::test]
+async fn chat_completions_batch_validation_and_payment_gate() {
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let bearer_key = "batch-test-static-key";
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        api_keys: vec![bearer_key.to_string()],
+        require_payment: true,
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. Empty batch -> 400
+    let r_empty = http
+        .post(format!("{base}/v1/chat/completions/batch"))
+        .header("Authorization", format!("Bearer {bearer_key}"))
+        .json(&json!({ "requests": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), 400);
+
+    // 2. > 8 items -> 400
+    let nine_items: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "model": "unbound-35b-q4_k_m",
+                "messages": [{"role": "user", "content": format!("item {i}")}],
+                "max_tokens": 8
+            })
+        })
+        .collect();
+    let r_too_many = http
+        .post(format!("{base}/v1/chat/completions/batch"))
+        .header("Authorization", format!("Bearer {bearer_key}"))
+        .json(&json!({ "requests": nine_items }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_too_many.status(), 400);
+
+    // 3. stream: true on any item -> 400
+    let r_stream = http
+        .post(format!("{base}/v1/chat/completions/batch"))
+        .header("Authorization", format!("Bearer {bearer_key}"))
+        .json(&json!({
+            "requests": [
+                {"messages": [{"role": "user", "content": "ok"}], "max_tokens": 8},
+                {"messages": [{"role": "user", "content": "stream"}], "max_tokens": 8, "stream": true}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stream.status(), 400);
+
+    // 4. Unauthenticated valid batch -> 402 Payment Required
+    let r_unauth = http
+        .post(format!("{base}/v1/chat/completions/batch"))
+        .json(&json!({
+            "requests": [
+                {"messages": [{"role": "user", "content": "unauth 1"}], "max_tokens": 16},
+                {"messages": [{"role": "user", "content": "unauth 2"}], "max_tokens": 16}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), 402);
+    let body_402: Value = r_unauth.json().await.unwrap();
+    assert_eq!(body_402["max_tokens"], 32);
+    assert_eq!(body_402["required_lamports"], 32_000);
 }

@@ -408,6 +408,21 @@ print("Receipt:", resp.model_extra.get("dauntless_receipt"))</pre>
         </div>
       </div>
     </div>
+    <div style="margin-top: 16px;">
+      <div class="stat-label">Batch Completions (Continuous GPU Batching &middot; up to 8 parallel prompts)</div>
+      <div class="code-wrap">
+        <button class="copy-btn" data-copy-target="code-batch">Copy</button>
+        <pre id="code-batch">curl -sS https://compute.dauntless.rip/v1/chat/completions/batch \
+  -H "Authorization: Bearer dnt_YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{{
+    "requests": [
+      {{"model": "{active_model}", "messages": [{{"role": "user", "content": "Define Proof-of-History in 1 sentence."}}], "max_tokens": 64}},
+      {{"model": "{active_model}", "messages": [{{"role": "user", "content": "Define CUDA Graphs in 1 sentence."}}], "max_tokens": 64}}
+    ]
+  }}' | jq '{{usage, batch_metrics, receipts: [.data[].dauntless_receipt.receipt_sig_hex]}}'</pre>
+      </div>
+    </div>
   </section>
 
   <section class="section" id="verify">
