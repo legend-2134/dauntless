@@ -21,6 +21,7 @@ use unbound_compute_court_prog::{
     watchtower::{CommitmentReceipt, ExecutionTrace, SignedChunkVoucher},
 };
 use unbound_compute_node::{
+    credits::DEFAULT_MIN_DEPOSIT_LAMPORTS,
     cuda_ffi::CudaTileBackend,
     engine::ComputeEngine,
     server::{
@@ -33,10 +34,15 @@ use unbound_compute_node::{
 struct TestServerOpts {
     force_cpu: bool,
     llama_server: Option<String>,
+    rpc_url: Option<String>,
+    lamports_per_token: u64,
+    min_deposit_lamports: u64,
+    credits_file: Option<PathBuf>,
     max_concurrent_chat: usize,
     max_chat_tokens: usize,
     api_keys: Vec<String>,
     require_payment: bool,
+    node_kp: Option<Keypair>,
 }
 
 impl Default for TestServerOpts {
@@ -44,10 +50,15 @@ impl Default for TestServerOpts {
         Self {
             force_cpu: true,
             llama_server: None,
+            rpc_url: None,
+            lamports_per_token: 1_000,
+            min_deposit_lamports: DEFAULT_MIN_DEPOSIT_LAMPORTS,
+            credits_file: None,
             max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
             max_chat_tokens: DEFAULT_MAX_CHAT_TOKENS,
             api_keys: Vec::new(),
             require_payment: false,
+            node_kp: None,
         }
     }
 }
@@ -55,7 +66,7 @@ impl Default for TestServerOpts {
 async fn spawn_test_server_with_opts(
     opts: TestServerOpts,
 ) -> (String, Keypair, Address, Arc<AppState>) {
-    let node_kp = Keypair::new();
+    let node_kp = opts.node_kp.unwrap_or_else(Keypair::new);
     let node_sk = keypair_to_signing_key(&node_kp);
     let program_id = Address::new_unique();
     let cuda_lib = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -67,8 +78,8 @@ async fn spawn_test_server_with_opts(
         NodeConfig {
             node_name: "Genesis Node #1 (Test)".to_string(),
             program_id,
-            lamports_per_token: 1_000,
-            rpc_url: None,
+            lamports_per_token: opts.lamports_per_token,
+            rpc_url: opts.rpc_url,
             llama_server: opts.llama_server,
             llama_model_name: DEFAULT_LLAMA_MODEL.to_string(),
             max_concurrent_chat: opts.max_concurrent_chat,
@@ -76,6 +87,8 @@ async fn spawn_test_server_with_opts(
             api_keys: opts.api_keys,
             require_payment: opts.require_payment,
             cors_origins: parse_cors_origins(DEFAULT_CORS_ORIGINS),
+            credits_file: opts.credits_file,
+            min_deposit_lamports: opts.min_deposit_lamports,
         },
         engine,
     ));
@@ -1116,4 +1129,483 @@ async fn chat_completions_enforces_concurrency_semaphore_with_429() {
 
     assert_eq!(s1, 200);
     assert_eq!(s2, 429);
+}
+
+#[tokio::test]
+async fn landing_page_serves_self_contained_html_with_live_node_details() {
+    let (base, node_kp, program_id, state) = spawn_test_server_with_opts(TestServerOpts {
+        lamports_per_token: 10,
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    let resp = http.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("text/html"),
+        "expected text/html content-type, got {content_type}"
+    );
+
+    let html = resp.text().await.unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains(&node_kp.pubkey().to_string()));
+    assert!(html.contains(&program_id.to_string()));
+    assert!(html.contains(&state.node_bond_pda.to_string()));
+    assert!(html.contains("https://solscan.io/account/"));
+    assert!(html.contains("https://github.com/legend-2134/dauntless"));
+    assert!(html.contains("unbound-35b-q4_k_m"));
+    assert!(html.contains("DAUNTLESS_CC_R01"));
+    assert!(html.contains("/v1/dispute/tile-proof"));
+    assert!(html.contains("/v1/credits/quote"));
+    assert!(html.contains("/v1/credits/claim"));
+    assert!(html.contains("/v1/credits/balance"));
+    assert!(html.contains("50%"));
+    assert!(html.contains("RegisterNode"));
+    // Zero external CDN script/stylesheet tags
+    assert!(!html.contains("<script src="));
+    assert!(!html.contains("<link rel=\"stylesheet\""));
+}
+
+async fn spawn_mock_solana_rpc(
+    tx_map: Arc<std::collections::HashMap<String, Value>>,
+) -> String {
+    let app = AxumRouter::new().route(
+        "/",
+        axum_post(move |AxumJson(body): AxumJson<Value>| {
+            let map = Arc::clone(&tx_map);
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "getTransaction" {
+                    let sig = body
+                        .pointer("/params/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let result = map.get(sig).cloned().unwrap_or(Value::Null);
+                    return AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": result
+                    }));
+                }
+                AxumJson(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": null
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+fn mock_sig(seed: u8) -> String {
+    bs58::encode([seed; 64]).into_string()
+}
+
+#[tokio::test]
+async fn credits_quote_claim_replay_rejection_deduction_and_exhaustion_402() {
+    use std::collections::HashMap;
+
+    let node_kp = Keypair::new();
+    let payout_pubkey = node_kp.pubkey().to_string();
+    let sender = "Sender1111111111111111111111111111111111111";
+
+    let sig_good = mock_sig(0x11);
+    let sig_topup = mock_sig(0x22);
+    let sig_small = mock_sig(0x33);
+    let sig_failed = mock_sig(0x44);
+    let sig_wrong_recipient = mock_sig(0x55);
+    let sig_missing = mock_sig(0x66);
+
+    let mut txs = HashMap::new();
+    // 250 lamports @ 10 lamports/token = 25 tokens (exactly enough for 19 chat tokens + 6 infer tokens)
+    txs.insert(
+        sig_good.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [1_000_000u64, 500_000u64],
+                "postBalances": [994_750u64, 500_250u64]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, &payout_pubkey]
+                }
+            }
+        }),
+    );
+    // Top-up tx via v0 loadedAddresses: 500 lamports -> +50 tokens
+    txs.insert(
+        sig_topup.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [1_000_000u64, 500_250u64],
+                "postBalances": [994_500u64, 500_750u64],
+                "loadedAddresses": {
+                    "writable": [&payout_pubkey],
+                    "readonly": []
+                }
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender]
+                }
+            }
+        }),
+    );
+    // Below minimum deposit (100 < 200 lamports)
+    txs.insert(
+        sig_small.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [1_000_000u64, 500_000u64],
+                "postBalances": [994_900u64, 500_100u64]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, &payout_pubkey]
+                }
+            }
+        }),
+    );
+    // Failed on-chain tx
+    txs.insert(
+        sig_failed.clone(),
+        json!({
+            "meta": {
+                "err": {"InstructionError": [0, "Custom"]},
+                "preBalances": [1_000_000u64, 500_000u64],
+                "postBalances": [994_000u64, 501_000u64]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, &payout_pubkey]
+                }
+            }
+        }),
+    );
+    // Wrong recipient
+    txs.insert(
+        sig_wrong_recipient.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [1_000_000u64, 500_000u64],
+                "postBalances": [994_000u64, 501_000u64]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, "Other22222222222222222222222222222222222222"]
+                }
+            }
+        }),
+    );
+
+    let mock_rpc = spawn_mock_solana_rpc(Arc::new(txs)).await;
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dauntless_credits_http_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let credits_path = tmp_dir.join("credits.json");
+
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        node_kp: Some(node_kp),
+        llama_server: Some(mock_llama),
+        rpc_url: Some(mock_rpc),
+        lamports_per_token: 10,
+        min_deposit_lamports: 200,
+        credits_file: Some(credits_path.clone()),
+        api_keys: vec!["static-legacy-key".to_string()],
+        require_payment: true,
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let http = Client::new();
+
+    // 1. GET /v1/credits/quote
+    let quote: Value = http
+        .get(format!("{base}/v1/credits/quote"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quote["payout_pubkey"], payout_pubkey);
+    assert_eq!(quote["price_lamports_per_token"], 10);
+    assert_eq!(quote["min_deposit_lamports"], 200);
+    assert_eq!(quote["min_deposit_tokens"], 20);
+    assert_eq!(quote["rpc_configured"], true);
+
+    // 2. Rejections: insufficient deposit, failed tx, wrong recipient, missing tx, malformed sig
+    let r_small = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_small }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_small.status(), 400);
+
+    let r_failed = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_failed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_failed.status(), 400);
+
+    let r_wrong = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_wrong_recipient }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrong.status(), 400);
+
+    let r_missing = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_missing }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status(), 404);
+
+    let r_bad_sig = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": "not-a-valid-sig" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_sig.status(), 400);
+
+    // 3. Reject unknown existing api_key BEFORE burning sig_good
+    let r_unknown_key = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({
+            "tx_signature": sig_good,
+            "api_key": "dnt_00000000000000000000000000000000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unknown_key.status(), 404);
+
+    // 4. Successful claim mints dnt_<32-hex> key with 25 tokens
+    let claim_resp = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_good }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim_resp.status(), 200);
+    let claim: Value = claim_resp.json().await.unwrap();
+    let api_key = claim["api_key"].as_str().unwrap().to_string();
+    assert!(api_key.starts_with("dnt_"));
+    assert_eq!(api_key.len(), 36);
+    assert_eq!(claim["tokens_added"], 25);
+    assert_eq!(claim["tokens_remaining"], 25);
+    assert_eq!(claim["lamports_received"], 250);
+    assert_eq!(claim["tx_signature"], sig_good);
+
+    // 5. Replay attack on same tx_signature MUST fail with 409 Conflict
+    let replay_resp = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_good }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), 409);
+
+    // 6. GET /v1/credits/balance with minted key and unauthorized checks
+    let unauth_bal = http
+        .get(format!("{base}/v1/credits/balance"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_bal.status(), 401);
+
+    let bal1: Value = http
+        .get(format!("{base}/v1/credits/balance"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bal1["tokens_remaining"], 25);
+    assert_eq!(bal1["total_tokens_used"], 0);
+    assert_eq!(bal1["total_requests"], 0);
+
+    // 7. POST /v1/chat/completions deducts usage.total_tokens (12 prompt + 7 completion = 19) -> 6 remaining
+    let chat_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Paid credit test"}],
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), 200);
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-dauntless-tokens-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("6")
+    );
+
+    // 8. POST /v1/infer with max_tokens=6 consumes remaining 6 tokens -> 0 remaining
+    let infer_resp = http
+        .post(format!("{base}/v1/infer"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model_id": 1,
+            "prompt": "Consume remaining credits",
+            "max_tokens": 6
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(infer_resp.status(), 200);
+    assert_eq!(
+        infer_resp
+            .headers()
+            .get("x-dauntless-tokens-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // 9. Exhausted key returns 402 Payment Required with top-up instructions
+    let exhausted = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Should fail 402"}],
+            "max_tokens": 8
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exhausted.status(), 402);
+    let exh_body: Value = exhausted.json().await.unwrap();
+    assert_eq!(exh_body["credits_quote"], "/v1/credits/quote");
+    assert_eq!(exh_body["credits_claim"], "/v1/credits/claim");
+    assert!(exh_body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("exhausted"));
+
+    // 10. Top up existing key with sig_topup (+50 tokens) -> key works again!
+    let topup: Value = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({
+            "tx_signature": sig_topup,
+            "api_key": api_key
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(topup["api_key"], api_key);
+    assert_eq!(topup["tokens_added"], 50);
+    assert_eq!(topup["tokens_remaining"], 50);
+
+    let chat_after_topup = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Back in business"}],
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_after_topup.status(), 200);
+    assert_eq!(
+        chat_after_topup
+            .headers()
+            .get("x-dauntless-tokens-remaining")
+            .and_then(|v| v.to_str().ok()),
+        Some("31")
+    );
+
+    // 11. Balance reflects exact cumulative accounting
+    let bal_final: Value = http
+        .get(format!("{base}/v1/credits/balance"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bal_final["tokens_remaining"], 31);
+    assert_eq!(bal_final["total_tokens_used"], 44);
+    assert_eq!(bal_final["total_requests"], 3);
+    assert_eq!(bal_final["total_tokens_credited"], 75);
+    assert_eq!(bal_final["total_lamports_paid"], 750);
+
+    // 12. Existing static Bearer key still works unchanged
+    let static_ok = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", "Bearer static-legacy-key")
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Static key still works"}],
+            "max_tokens": 8
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(static_ok.status(), 200);
+    assert!(static_ok
+        .headers()
+        .get("x-dauntless-tokens-remaining")
+        .is_none());
+
+    // 13. /health exposes live requests_served & uptime_secs
+    let health: Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["requests_served"], 4);
+    assert!(health["uptime_secs"].is_u64());
+
+    // Verify persisted ledger file exists and never stores plaintext key
+    let raw_disk = std::fs::read_to_string(&credits_path).unwrap();
+    assert!(!raw_disk.contains(&api_key));
+    assert!(raw_disk.contains(&sig_good));
+    assert!(raw_disk.contains(&sig_topup));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

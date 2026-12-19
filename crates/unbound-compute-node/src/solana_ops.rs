@@ -125,7 +125,12 @@ pub fn read_env_var_from_file(path: &Path, keys: &[&str]) -> Result<Option<Strin
     Ok(None)
 }
 
-async fn rpc_call(http: &Client, rpc_url: &str, method: &str, params: Value) -> Result<Value> {
+pub(crate) async fn rpc_call(
+    http: &Client,
+    rpc_url: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     let resp = http
         .post(rpc_url)
         .json(&json!({

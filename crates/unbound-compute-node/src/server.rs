@@ -1,20 +1,28 @@
 //! Production Axum HTTP API for Genesis Node #1 (`dauntless-compute-node`):
+//! - `GET /` (public landing & live status page)
 //! - `GET /health`
 //! - `GET /v1/node-info`
 //! - `GET /v1/models`
+//! - `GET /v1/credits/quote`
+//! - `POST /v1/credits/claim`
+//! - `GET /v1/credits/balance`
 //! - `POST /v1/chat/completions` (OpenAI-compatible verifiable GPU API backed by local `llama-server` + RTX 3090 `ComputeCourt` receipts)
 //! - `POST /v1/infer`
 //! - `POST /v1/dispute/midpoint`
 //! - `POST /v1/dispute/tile-proof`
 
+use crate::credits::{
+    CreditClaimError, CreditStore, DEFAULT_MIN_DEPOSIT_LAMPORTS, HEADER_TOKENS_REMAINING,
+};
 use crate::cuda_ffi::GpuStatus;
 use crate::engine::{ComputeEngine, ModelInfo};
+use crate::landing::render_landing_html;
 use crate::solana_ops::{fetch_node_bond_status, BondStatusSummary};
 use anyhow::{Context, Result as AnyResult};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -25,13 +33,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use solana_address::Address;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::{info, warn};
 use unbound_common::vminfer::engine::Sha;
 use unbound_compute_court_prog::{
     processor::CourtSha,
@@ -51,7 +63,7 @@ pub const HEADER_SESSION_ID: &str = "x-dauntless-session-id";
 pub const HEADER_PROGRAM_ID: &str = "x-dauntless-program-id";
 
 pub const DEFAULT_CORS_ORIGINS: &str =
-    "https://dauntless.rip,https://www.dauntless.rip,http://localhost:3000";
+    "https://dauntless.rip,https://www.dauntless.rip,https://compute.dauntless.rip,http://localhost:3000";
 pub const DEFAULT_LLAMA_MODEL: &str = "unbound-35b-q4_k_m";
 pub const DEFAULT_MAX_CONCURRENT_CHAT: usize = 2;
 pub const DEFAULT_MAX_CHAT_TOKENS: usize = 1024;
@@ -78,6 +90,10 @@ pub struct NodeConfig {
     pub require_payment: bool,
     /// Allowed CORS origins.
     pub cors_origins: Vec<String>,
+    /// Optional path to atomic JSON credit ledger (`COMPUTE_CREDITS_FILE`).
+    pub credits_file: Option<PathBuf>,
+    /// Minimum native SOL deposit (lamports) accepted on `POST /v1/credits/claim`.
+    pub min_deposit_lamports: u64,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -94,6 +110,8 @@ impl fmt::Debug for NodeConfig {
             .field("api_keys_count", &self.api_keys.len())
             .field("require_payment", &self.require_payment)
             .field("cors_origins", &self.cors_origins)
+            .field("credits_file_configured", &self.credits_file.is_some())
+            .field("min_deposit_lamports", &self.min_deposit_lamports)
             .finish()
     }
 }
@@ -127,16 +145,35 @@ pub struct AppState {
     pub config: NodeConfig,
     pub engine: ComputeEngine,
     pub http: Client,
+    pub rpc_http: Client,
     pub llama_http: Client,
     pub chat_semaphore: Arc<Semaphore>,
+    pub credits: Arc<CreditStore>,
     pub node_address: Address,
     pub node_bond_pda: Address,
     pub node_bond_bump: u8,
     pub started_unix: u64,
+    pub requests_served: AtomicU64,
 }
 
 impl AppState {
     pub fn new(config: NodeConfig, engine: ComputeEngine) -> Self {
+        let credits = match config.credits_file.clone() {
+            Some(path) => CreditStore::open_or_create(path)
+                .expect("failed to initialize credits ledger file"),
+            None => CreditStore::in_memory(),
+        };
+        Self::new_with_credits(config, engine, Arc::new(credits))
+    }
+
+    pub fn new_with_credits(
+        mut config: NodeConfig,
+        engine: ComputeEngine,
+        credits: Arc<CreditStore>,
+    ) -> Self {
+        if config.min_deposit_lamports == 0 {
+            config.min_deposit_lamports = DEFAULT_MIN_DEPOSIT_LAMPORTS;
+        }
         let node_bytes = engine.node_pubkey_bytes();
         let node_address = Address::new_from_array(node_bytes);
         let (node_bond_pda, node_bond_bump) = find_node_pda(&config.program_id, &node_bytes);
@@ -144,6 +181,10 @@ impl AppState {
             .timeout(Duration::from_secs(3))
             .build()
             .expect("reqwest client");
+        let rpc_http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("rpc reqwest client");
         let llama_http = Client::builder()
             .timeout(Duration::from_secs(90))
             .build()
@@ -157,13 +198,28 @@ impl AppState {
             config,
             engine,
             http,
+            rpc_http,
             llama_http,
             chat_semaphore,
+            credits,
             node_address,
             node_bond_pda,
             node_bond_bump,
             started_unix,
+            requests_served: AtomicU64::new(0),
         }
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(self.started_unix);
+        now.saturating_sub(self.started_unix)
+    }
+
+    pub fn requests_served(&self) -> u64 {
+        self.requests_served.load(Ordering::Relaxed)
     }
 }
 
@@ -190,6 +246,7 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static(HEADER_RECEIPT_SIG),
             HeaderName::from_static(HEADER_SESSION_ID),
             HeaderName::from_static(HEADER_PROGRAM_ID),
+            HeaderName::from_static(HEADER_TOKENS_REMAINING),
         ])
 }
 
@@ -197,9 +254,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let cors = build_cors_layer(&state.config.cors_origins);
 
     Router::new()
+        .route("/", get(landing_handler))
         .route("/health", get(health_handler))
         .route("/v1/node-info", get(node_info_handler))
         .route("/v1/models", get(models_handler))
+        .route("/v1/credits/quote", get(credits_quote_handler))
+        .route("/v1/credits/claim", post(credits_claim_handler))
+        .route("/v1/credits/balance", get(credits_balance_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/infer", post(infer_handler))
         .route("/v1/dispute/midpoint", post(dispute_midpoint_handler))
@@ -257,6 +318,20 @@ impl ApiError {
         }
     }
 
+    fn unauthorized(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
     fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -280,12 +355,29 @@ impl ApiError {
                 "node_pubkey": state.node_address.to_string(),
                 "program_id": state.config.program_id.to_string(),
                 "node_bond_pda": state.node_bond_pda.to_string(),
+                "credits_quote": "/v1/credits/quote",
+                "credits_claim": "/v1/credits/claim",
+                "credits_balance": "/v1/credits/balance",
+                "min_deposit_lamports": state.config.min_deposit_lamports,
                 "accepted_headers": [
                     "Authorization: Bearer <key>",
                     "X-Dauntless-Voucher: <base64-json DAUNTLESS_CC_V01 ChunkVoucher>"
                 ],
                 "accepted_body_field": "chunk_voucher"
             }),
+        }
+    }
+}
+
+impl From<CreditClaimError> for ApiError {
+    fn from(err: CreditClaimError) -> Self {
+        match err {
+            CreditClaimError::BadRequest(m) => ApiError::bad_request(m),
+            CreditClaimError::NotFound(m) => ApiError::not_found(m),
+            CreditClaimError::Conflict(m) => ApiError::conflict(m),
+            CreditClaimError::ServiceUnavailable(m) => ApiError::service_unavailable(m),
+            CreditClaimError::BadGateway(m) => ApiError::bad_gateway(m),
+            CreditClaimError::Internal(m) => ApiError::internal(m),
         }
     }
 }
@@ -303,6 +395,7 @@ impl IntoResponse for ApiError {
 struct AuthOutcome {
     voucher_verified: bool,
     voucher_session_id: Option<[u8; 32]>,
+    credit_key_hash: Option<String>,
 }
 
 struct VerifiedVoucher {
@@ -310,26 +403,28 @@ struct VerifiedVoucher {
     cumulative_lamports: u64,
 }
 
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?
+        .trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
 fn check_bearer_auth(headers: &HeaderMap, api_keys: &[String]) -> bool {
     if api_keys.is_empty() {
         return false;
     }
-    let Some(raw) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(token) = extract_bearer_token(headers) else {
         return false;
     };
-    let Some(token) = raw
-        .strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
-    else {
-        return false;
-    };
-    let token = token.trim();
-    if token.is_empty() {
-        return false;
-    }
     let token_bytes = token.as_bytes();
     let mut matched = Choice::from(0u8);
     for key in api_keys {
@@ -368,12 +463,28 @@ fn authorize_request(
     req_user_pubkey: Option<[u8; 32]>,
     max_tokens: usize,
 ) -> Result<AuthOutcome, ApiError> {
-    let bearer_ok = check_bearer_auth(headers, &state.config.api_keys);
+    let static_bearer_ok = check_bearer_auth(headers, &state.config.api_keys);
+
+    // Check self-serve dynamic `dnt_...` credit keys if not a static key.
+    let mut credit_key_hash: Option<String> = None;
+    let mut credit_key_exhausted = false;
+    if !static_bearer_ok {
+        if let Some(token) = extract_bearer_token(headers) {
+            if let Some((kh, acc)) = state.credits.lookup_key(token) {
+                if acc.tokens_remaining > 0 {
+                    credit_key_hash = Some(kh);
+                } else {
+                    credit_key_exhausted = true;
+                }
+            }
+        }
+    }
+    let any_bearer_ok = static_bearer_ok || credit_key_hash.is_some();
 
     let header_voucher = match decode_voucher_header(headers) {
         Ok(v) => v,
         Err(msg) => {
-            if state.config.require_payment && !bearer_ok {
+            if state.config.require_payment && !any_bearer_ok {
                 return Err(ApiError::payment_required(state, max_tokens, msg));
             }
             return Err(ApiError::bad_request(msg));
@@ -391,14 +502,28 @@ fn authorize_request(
             req_user_pubkey,
         ) {
             Ok(verified) => {
-                if bearer_ok {
+                if static_bearer_ok {
                     return Ok(AuthOutcome {
                         voucher_verified: true,
                         voucher_session_id: Some(verified.session_id),
+                        credit_key_hash: None,
                     });
                 }
-                if state.config.require_payment && verified.cumulative_lamports < required_lamports
-                {
+                if verified.cumulative_lamports >= required_lamports {
+                    return Ok(AuthOutcome {
+                        voucher_verified: true,
+                        voucher_session_id: Some(verified.session_id),
+                        credit_key_hash: None,
+                    });
+                }
+                if credit_key_hash.is_some() {
+                    return Ok(AuthOutcome {
+                        voucher_verified: true,
+                        voucher_session_id: Some(verified.session_id),
+                        credit_key_hash,
+                    });
+                }
+                if state.config.require_payment {
                     return Err(ApiError::payment_required(
                         state,
                         max_tokens,
@@ -414,10 +539,11 @@ fn authorize_request(
                 return Ok(AuthOutcome {
                     voucher_verified: true,
                     voucher_session_id: Some(verified.session_id),
+                    credit_key_hash: None,
                 });
             }
             Err(err_msg) => {
-                if state.config.require_payment && !bearer_ok {
+                if state.config.require_payment && !any_bearer_ok {
                     return Err(ApiError::payment_required(state, max_tokens, err_msg));
                 }
                 return Err(ApiError::bad_request(err_msg));
@@ -425,25 +551,162 @@ fn authorize_request(
         }
     }
 
-    if bearer_ok {
+    if static_bearer_ok {
         return Ok(AuthOutcome {
             voucher_verified: false,
             voucher_session_id: None,
+            credit_key_hash: None,
         });
+    }
+
+    if credit_key_hash.is_some() {
+        return Ok(AuthOutcome {
+            voucher_verified: false,
+            voucher_session_id: None,
+            credit_key_hash,
+        });
+    }
+
+    if credit_key_exhausted {
+        return Err(ApiError::payment_required(
+            state,
+            max_tokens,
+            "API key credit balance exhausted (0 tokens remaining). Top up via GET /v1/credits/quote and POST /v1/credits/claim with your api_key.",
+        ));
     }
 
     if state.config.require_payment {
         return Err(ApiError::payment_required(
             state,
             max_tokens,
-            "payment or API key required: supply Authorization: Bearer <key> or a signed DAUNTLESS_CC_V01 ChunkVoucher via X-Dauntless-Voucher or chunk_voucher",
+            "payment or API key required: supply Authorization: Bearer <key> (mint one with SOL via GET /v1/credits/quote & POST /v1/credits/claim) or a signed DAUNTLESS_CC_V01 ChunkVoucher",
         ));
     }
 
     Ok(AuthOutcome {
         voucher_verified: false,
         voucher_session_id: None,
+        credit_key_hash: None,
     })
+}
+
+fn attach_tokens_remaining_header(headers: &mut HeaderMap, tokens_remaining: Option<u64>) {
+    if let Some(rem) = tokens_remaining {
+        if let Ok(v) = HeaderValue::from_str(&rem.to_string()) {
+            headers.insert(HeaderName::from_static(HEADER_TOKENS_REMAINING), v);
+        }
+    }
+}
+
+// ============================================================================
+// GET / (Public Landing & Live Status Page)
+// ============================================================================
+
+async fn landing_handler(State(state): State<Arc<AppState>>) -> Html<String> {
+    Html(render_landing_html(&state))
+}
+
+// ============================================================================
+// Self-Serve SOL Credits (/v1/credits/quote, /v1/credits/claim, /v1/credits/balance)
+// ============================================================================
+
+#[derive(Serialize)]
+struct CreditsQuoteResponse {
+    payout_pubkey: String,
+    node_pubkey: String,
+    program_id: String,
+    node_bond_pda: String,
+    price_lamports_per_token: u64,
+    min_deposit_lamports: u64,
+    min_deposit_sol: f64,
+    min_deposit_tokens: u64,
+    tokens_per_sol: u64,
+    claim_endpoint: &'static str,
+    balance_endpoint: &'static str,
+    rpc_configured: bool,
+    instructions: Vec<String>,
+}
+
+async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<CreditsQuoteResponse> {
+    let price = state.config.lamports_per_token.max(1);
+    let min_lamports = state.config.min_deposit_lamports;
+    let min_sol = min_lamports as f64 / 1e9;
+    let min_tokens = min_lamports / price;
+    let tokens_per_sol = 1_000_000_000u64 / price;
+    let payout = state.node_address.to_string();
+
+    Json(CreditsQuoteResponse {
+        payout_pubkey: payout.clone(),
+        node_pubkey: payout.clone(),
+        program_id: state.config.program_id.to_string(),
+        node_bond_pda: state.node_bond_pda.to_string(),
+        price_lamports_per_token: price,
+        min_deposit_lamports: min_lamports,
+        min_deposit_sol: min_sol,
+        min_deposit_tokens: min_tokens,
+        tokens_per_sol,
+        claim_endpoint: "/v1/credits/claim",
+        balance_endpoint: "/v1/credits/balance",
+        rpc_configured: state.config.rpc_url.is_some(),
+        instructions: vec![
+            format!(
+                "1. Send at least {min_sol:.4} SOL ({min_lamports} lamports = {min_tokens} tokens) of native SOL to {payout} on Solana."
+            ),
+            "2. Wait for confirmation (~1s), then POST {\"tx_signature\": \"<solana_tx_sig>\"} to /v1/credits/claim (optionally include \"api_key\": \"dnt_...\" to top up an existing key).".to_string(),
+            "3. Pass the returned api_key as Authorization: Bearer dnt_... to /v1/chat/completions or /v1/infer.".to_string(),
+        ],
+    })
+}
+
+#[derive(Deserialize)]
+struct CreditsClaimRequest {
+    tx_signature: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn credits_claim_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreditsClaimRequest>,
+) -> Result<Json<crate::credits::CreditClaimOutcome>, ApiError> {
+    let payout_pubkey = state.node_address.to_string();
+    let outcome = state
+        .credits
+        .claim_sol_deposit(
+            &state.rpc_http,
+            state.config.rpc_url.as_deref(),
+            &payout_pubkey,
+            &req.tx_signature,
+            req.api_key.as_deref(),
+            state.config.lamports_per_token,
+            state.config.min_deposit_lamports,
+        )
+        .await?;
+
+    info!(
+        tx_signature = %outcome.tx_signature,
+        lamports_received = outcome.lamports_received,
+        tokens_added = outcome.tokens_added,
+        tokens_remaining = outcome.tokens_remaining,
+        top_up = req.api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+        "credited self-serve SOL deposit"
+    );
+
+    Ok(Json(outcome))
+}
+
+async fn credits_balance_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<crate::credits::CreditBalanceView>, ApiError> {
+    let token = extract_bearer_token(&headers).ok_or_else(|| {
+        ApiError::unauthorized("missing Authorization: Bearer dnt_... header")
+    })?;
+    let view = state
+        .credits
+        .balance_for_key(token)
+        .ok_or_else(|| ApiError::unauthorized("unknown or invalid credit API key"))?;
+    Ok(Json(view))
 }
 
 fn attach_receipt_headers(
@@ -475,6 +738,9 @@ struct HealthResponse {
     program_id: String,
     node_bond_pda: String,
     gpu: GpuStatus,
+    active_model: String,
+    uptime_secs: u64,
+    requests_served: u64,
     active_sessions: usize,
     bond_status: BondStatusSummary,
     llama_upstream_configured: bool,
@@ -507,6 +773,9 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         program_id: state.config.program_id.to_string(),
         node_bond_pda: state.node_bond_pda.to_string(),
         gpu: state.engine.gpu_status().clone(),
+        active_model: state.config.llama_model_name.clone(),
+        uptime_secs: state.uptime_secs(),
+        requests_served: state.requests_served(),
         active_sessions: state.engine.active_sessions(),
         bond_status,
         llama_upstream_configured: state.config.llama_server.is_some(),
@@ -861,6 +1130,39 @@ async fn chat_completions_handler(
         ));
     }
 
+    let actual_total_tokens: u64 = completion_json
+        .get("usage")
+        .and_then(|u| {
+            u.get("total_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    let p = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let c = u
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let sum = p.saturating_add(c);
+                    (sum > 0).then_some(sum)
+                })
+        })
+        .unwrap_or(reported_completion_tokens.max(1) as u64)
+        .max(1);
+
+    let tokens_remaining = if let Some(ref kh) = auth.credit_key_hash {
+        match state.credits.deduct_tokens(kh, actual_total_tokens) {
+            Ok(rem) => Some(rem),
+            Err(e) => {
+                warn!(error = %e, "failed to persist credit deduction after chat completion");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    state.requests_served.fetch_add(1, Ordering::Relaxed);
+
     let mut resp = Json(completion_json).into_response();
     attach_receipt_headers(
         resp.headers_mut(),
@@ -868,6 +1170,7 @@ async fn chat_completions_handler(
         &session_id_hex,
         &state.config.program_id,
     );
+    attach_tokens_remaining_header(resp.headers_mut(), tokens_remaining);
     Ok(resp)
 }
 
@@ -1053,6 +1356,21 @@ async fn infer_handler(
         elapsed_us: out.elapsed_us,
     };
 
+    let actual_tokens = out.receipt.output_tokens.len().max(1) as u64;
+    let tokens_remaining = if let Some(ref kh) = auth.credit_key_hash {
+        match state.credits.deduct_tokens(kh, actual_tokens) {
+            Ok(rem) => Some(rem),
+            Err(e) => {
+                warn!(error = %e, "failed to persist credit deduction after infer");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    state.requests_served.fetch_add(1, Ordering::Relaxed);
+
     let mut resp = Json(body).into_response();
     attach_receipt_headers(
         resp.headers_mut(),
@@ -1060,6 +1378,7 @@ async fn infer_handler(
         &session_id_hex,
         &state.config.program_id,
     );
+    attach_tokens_remaining_header(resp.headers_mut(), tokens_remaining);
     Ok(resp)
 }
 

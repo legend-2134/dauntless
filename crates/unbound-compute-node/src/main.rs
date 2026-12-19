@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use unbound_compute_court_prog::state::MIN_NODE_BOND_LAMPORTS;
 use unbound_compute_node::{
+    credits::{CreditStore, DEFAULT_MIN_DEPOSIT_LAMPORTS},
     cuda_ffi::CudaTileBackend,
     engine::ComputeEngine,
     server::{
@@ -126,6 +127,19 @@ enum Commands {
         /// Comma-separated allowed CORS origins.
         #[arg(long, env = "COMPUTE_CORS_ORIGINS", default_value = DEFAULT_CORS_ORIGINS)]
         cors_origins: String,
+
+        /// Path to atomic JSON ledger for self-serve SOL credits & replay protection.
+        /// Defaults to `~/.config/solana/dauntless-compute/credits.json` unless `--ephemeral-keypair` is used.
+        #[arg(long, env = "COMPUTE_CREDITS_FILE")]
+        credits_file: Option<PathBuf>,
+
+        /// Minimum native SOL deposit in lamports accepted on `POST /v1/credits/claim` (default 0.01 SOL).
+        #[arg(
+            long,
+            env = "COMPUTE_MIN_DEPOSIT_LAMPORTS",
+            default_value_t = DEFAULT_MIN_DEPOSIT_LAMPORTS
+        )]
+        min_deposit_lamports: u64,
     },
 
     /// Build and submit `0x00 RegisterNode` to bond a GPU node in ComputeCourt (min 0.10 SOL).
@@ -250,6 +264,8 @@ async fn main() -> Result<()> {
             api_keys_file,
             require_payment,
             cors_origins,
+            credits_file,
+            min_deposit_lamports,
         } => {
             let program_addr =
                 Address::from_str(&program_id).context("invalid --program-id base58")?;
@@ -287,6 +303,20 @@ async fn main() -> Result<()> {
                 }
             };
 
+            let resolved_credits_file = match credits_file {
+                Some(p) => Some(p),
+                None if !ephemeral_keypair => std::env::var_os("HOME").map(|home| {
+                    PathBuf::from(home).join(".config/solana/dauntless-compute/credits.json")
+                }),
+                None => None,
+            };
+
+            let credits_store = match resolved_credits_file.clone() {
+                Some(path) => Arc::new(CreditStore::open_or_create(path)?),
+                None => Arc::new(CreditStore::in_memory()),
+            };
+            let (credit_accounts, claimed_txs) = credits_store.counts();
+
             let api_keys = match api_keys_file {
                 Some(ref path) => load_api_keys_file(path)?,
                 None => Vec::new(),
@@ -299,7 +329,7 @@ async fn main() -> Result<()> {
             let engine = ComputeEngine::new(node_sk, cuda, max_cached_sessions);
 
             let llama_upstream_configured = resolved_llama.is_some();
-            let state = Arc::new(AppState::new(
+            let state = Arc::new(AppState::new_with_credits(
                 NodeConfig {
                     node_name: node_name.clone(),
                     program_id: program_addr,
@@ -312,8 +342,11 @@ async fn main() -> Result<()> {
                     api_keys,
                     require_payment,
                     cors_origins: parsed_cors,
+                    credits_file: resolved_credits_file.clone(),
+                    min_deposit_lamports,
                 },
                 engine,
+                credits_store,
             ));
 
             let gpu = state.engine.gpu_status();
@@ -331,6 +364,10 @@ async fn main() -> Result<()> {
                 max_chat_tokens = state.config.max_chat_tokens,
                 payment_gate_enabled = require_payment,
                 api_keys_loaded,
+                credits_persisted = resolved_credits_file.is_some(),
+                credit_accounts,
+                claimed_txs,
+                min_deposit_lamports = state.config.min_deposit_lamports,
                 "starting Dauntless Compute Genesis Node"
             );
 
