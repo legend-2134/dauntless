@@ -1,7 +1,7 @@
 # Track A State — Permissionless Third-Party Compute + `vminfer` Fraud-Proof Court (Phase 1A + 1B)
 
 Branch: `feat/compute-court` (off `vminfer-mainnet` @ `d534727`)  
-Status: **Complete & Verified (Local Commit Only; Not Pushed)**
+Status: **LIVE on Solana Mainnet + Genesis Node #1 Running on RTX 3090 (Local Commit Only; Not Pushed)**
 
 ---
 
@@ -84,12 +84,20 @@ All builds and tests were executed with `CUDA_VISIBLE_DEVICES="" RAYON_NUM_THREA
   - **Live RTX 3090 (`cuda-sm86`) vs CPU (`cpu-ref`) HTTP Smoke Test:**
     - Verified `GET /health` (`NVIDIA GeForce RTX 3090`, CC `8.6`, `libvminfer_int_tile.so` loaded), `GET /v1/node-info`, `POST /v1/infer`, `POST /v1/dispute/midpoint`, `POST /v1/dispute/tile-proof` on ephemeral ports with ephemeral keypairs.
     - Verified **100% bit-for-bit parity** between `cuda-sm86` and `cpu-ref` (`layer_merkle_root`, `logits_sha256`, `output_tokens`, `acc_out`, `y_q24`, and `IX_RESOLVE_SINGLE_TILE` payload) plus strict Ed25519 verification of `DAUNTLESS_CC_R01` receipts.
-  - **Solana Devnet / Mainnet Rent & Bond Readiness (Post-Optimization, ~80.3% Cost Reduction):**
-    - Verified end-to-end in LiteSVM against the 55,352-byte sBPFv3 ELF (`sha256: 3724d6dba68059526510ec2369fefdb3dc08866c51de611414a2f13b5c382d19`, `Flags: 0x3, CPU Version: 3`).
-    - Exact Mainnet cost verified via `scripts/deploy-compute-court.sh --cluster mainnet --dry-run` & `solana rent`:
-      - ProgramData rent (55,397 bytes, `--max-len 55352`): `0.142976875 SOL` (down from `0.237263075 SOL`)
-      - Program account rent (36 bytes): `0.000422300 SOL`
-      - Deploy tx fees (~55 chunk writes, priority fee 0): `0.000295000 SOL`
-      - Temporary deploy buffer (refunded immediately): `0.142956275 SOL` (peak balance needed during deploy: `0.286650450 SOL`; permanent program deploy cost: `0.143694175 SOL`)
-      - Genesis Node #1 `0x00 RegisterNode` bond: `0.100000000 SOL` recoverable bond + `0.000638600 SOL` (`NodeBondAccount` 120-byte PDA rent) + `0.000010000 SOL` funding/register tx fees = `0.100648600 SOL`
-      - **Total Mainnet permanent outlay (deploy + Genesis Node #1 bond):** **`0.244342775 SOL`** (`< 0.25 SOL`, down **80.3%** from `1.238803975 SOL`; of which `0.100000000 SOL` is recoverable node bond and `0.144342775 SOL` is non-recoverable rent/fees).
+  - **LIVE Solana Mainnet Deployment & Genesis Node #1 (2026-12-19 UTC):**
+    - **ComputeCourt Program ID:** `7FTuSaLcSUWbKgiBvW3G9gJWMfXEfF16RyWh5GTQa5XL`
+      - Upgrade authority / deployer: `FvZBNgDGAHvVDdBvfKPD6Sfyx68J247xqqWVBk3i2SK9`
+      - On-chain ELF: `55,352` bytes (`sha256: 3724d6dba68059526510ec2369fefdb3dc08866c51de611414a2f13b5c382d19`, `Flags: 0x3, CPU Version: 3`), verified byte-for-byte via `solana program dump`
+      - Deploy signature: `4zGyEC5mwZE2P7GxqsHU7hryHkrJCSsdBY1xt2hw1Te5ukrhbUzoADP3ayKorTRh4QM6yabLgSRHHcAW6PcMNCmM`
+      - Manifest: `deploy/compute-court-manifest.json`
+    - **Genesis Node #1 (`0x00 RegisterNode`):**
+      - Node & operator pubkey: `3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3`
+      - `NodeBondAccount` PDA: `CNzELakStHiqF8kRBdoLztJeS9ViaytmFmxwYZkP6G9` (bump `255`, status `active`, `100_000_000` lamports = `0.10 SOL` recoverable bond)
+      - Funding tx (`0.11 SOL`): `4sTXPagTwYSd9jBtpdMt1STwtWKPNCTL7N4HyYd7D7ogZhaZYsoqrNG9GwrkVTy81XLJnj1X1mA7Td3dCQ9ExDHD`
+      - `RegisterNode` tx: `26woK2JY5h1s9pmUYLJmQcQ6GPPSTHomq6GJhJkYAuksbxjZ5YvZGtnYWvg56GmkSd1MrZzeDFDyGwyMK8gQZk7G`
+    - **Exact SOL Spent (80.3% reduction vs pre-optimization `1.2388 SOL`, strictly `< 0.25 SOL`):**
+      - Deployer before: `9.532889372 SOL` → after deploy: `9.389180197 SOL` (`0.143709175 SOL` program rent + fees) → after `0.11 SOL` node funding: `9.279175197 SOL` (`0.253714175 SOL` gross delta, with `0.009356400 SOL` liquid gas reserve remaining on `genesis-node-1`).
+      - **Net permanent Mainnet outlay:** **`0.244357775 SOL`** (`0.144357775 SOL` non-recoverable program/PDA rent + tx fees + `0.100000000 SOL` recoverable node bond).
+    - **Live Service (`dauntless-compute-node.service`):**
+      - Active & enabled user systemd unit listening on `0.0.0.0:8420`, backed by `NVIDIA GeForce RTX 3090` (`cuda-sm86`, CC `8.6`, `target/cuda/libvminfer_int_tile.so` loaded).
+      - Verified live `GET /health` (`status: "ok"`, `bond_status.source: "onchain"`, `bond_status.status: "active"`), `GET /v1/node-info`, and `POST /v1/infer` (`2.63 ms` on `cuda-sm86`, cryptographically verified Ed25519 `DAUNTLESS_CC_R01` receipt).

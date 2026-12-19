@@ -1,0 +1,10 @@
+{
+  "mainnet": {
+    "program_id": "7FTuSaLcSUWbKgiBvW3G9gJWMfXEfF16RyWh5GTQa5XL",
+    "upgrade_authority": "FvZBNgDGAHvVDdBvfKPD6Sfyx68J247xqqWVBk3i2SK9",
+    "elf_bytes": 55352,
+    "elf_sha256": "3724d6dba68059526510ec2369fefdb3dc08866c51de611414a2f13b5c382d19",
+    "permanent_rent_and_fees_lamports": 143694175,
+    "deployed_at_utc": "2026-12-19T14:55:34Z"
+  }
+}

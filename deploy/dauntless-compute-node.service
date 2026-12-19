@@ -1,14 +1,13 @@
 # User systemd service template for Dauntless Compute Genesis Node #1.
-# DO NOT enable on Mainnet until ComputeCourt is deployed and operator sign-off is given.
 #
 # Install (user service):
-#   mkdir -p ~/.config/systemd/user ~/.config/dauntless-compute
+#   mkdir -p ~/.config/systemd/user ~/.config/solana/dauntless-compute
 #   cp deploy/dauntless-compute-node.service ~/.config/systemd/user/
-#   # Create ~/.config/dauntless-compute/node.env (chmod 600) with:
-#   #   DAUNTLESS_NODE_KEYPAIR=/path/to/genesis-node-keypair.json
+#   # Create ~/.config/solana/dauntless-compute/node.env (chmod 600) with:
+#   #   DAUNTLESS_NODE_KEYPAIR=/home/qwen/.config/solana/dauntless-compute/genesis-node-1.json
 #   #   DAUNTLESS_COMPUTE_COURT_PROGRAM_ID=<deployed_program_id>
 #   #   DAUNTLESS_RPC_ENV_FILE=/path/to/rpc.env
-#   #   DAUNTLESS_LISTEN=127.0.0.1:8090
+#   #   DAUNTLESS_LISTEN=0.0.0.0:8420
 #   #   DAUNTLESS_CUDA_DEVICE=0
 #   #   DAUNTLESS_LAMPORTS_PER_TOKEN=1000
 #   systemctl --user daemon-reload
@@ -24,7 +23,7 @@ Type=simple
 WorkingDirectory=%h/builds/dauntless-compute
 Environment=RUST_LOG=info
 Environment=CUDA_VISIBLE_DEVICES=0
-EnvironmentFile=%h/.config/dauntless-compute/node.env
+EnvironmentFile=%h/.config/solana/dauntless-compute/node.env
 ExecStart=%h/builds/dauntless-compute/target/release/dauntless-compute-node serve \
   --cuda-lib %h/builds/dauntless-compute/target/cuda/libvminfer_int_tile.so
 Restart=on-failure
