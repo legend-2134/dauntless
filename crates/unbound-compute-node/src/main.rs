@@ -378,7 +378,10 @@ async fn main() -> Result<()> {
             let local_addr = listener.local_addr()?;
             info!(listen = %local_addr, "HTTP server listening");
 
-            axum::serve(listener, app)
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
             info!("HTTP server stopped cleanly");

@@ -8,6 +8,9 @@
 //! - `GET /v1/credits/balance`
 //! - `POST /v1/chat/completions` (OpenAI-compatible verifiable GPU API backed by local `llama-server` + RTX 3090 `ComputeCourt` receipts)
 //! - `POST /v1/chat/completions/batch` (Continuous-batched parallel verifiable GPU completions)
+//! - `POST /v1/demo/chat` (Free per-IP rate-limited browser playground with live receipt + sample tile proof)
+//! - `GET /v1/network/nodes` (Cached 60s on-chain ComputeCourt bonded GPU network directory)
+//! - `GET /v1/network/proofs` (Cached 30s live Solana Mainnet proof feed + pinned landmark proofs)
 //! - `POST /v1/infer`
 //! - `POST /v1/dispute/midpoint`
 //! - `POST /v1/dispute/tile-proof`
@@ -18,14 +21,17 @@ use crate::credits::{
 use crate::cuda_ffi::GpuStatus;
 use crate::engine::{ComputeEngine, ModelInfo};
 use crate::landing::render_landing_html;
-use crate::solana_ops::{fetch_node_bond_status, BondStatusSummary};
+use crate::solana_ops::{
+    fetch_network_nodes, fetch_network_proofs, fetch_node_bond_status, BondStatusSummary,
+    NetworkNodesResponse, NetworkProofsResponse,
+};
 use anyhow::{Context, Result as AnyResult};
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use base64::{engine::general_purpose, Engine as _};
 use rand::RngCore;
@@ -33,20 +39,22 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use solana_address::Address;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::{Choice, ConstantTimeEq};
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{info, warn};
-use unbound_common::vminfer::engine::Sha;
+use unbound_common::vminfer::engine::{tile_leaf, Sha};
 use unbound_compute_court_prog::{
     processor::CourtSha,
     receipt::{ChunkVoucherView, RECEIPT_DOMAIN},
@@ -74,6 +82,15 @@ pub const BATCH_CHAT_ENDPOINT: &str = "/v1/chat/completions/batch";
 pub const DEFAULT_MAX_CHAT_TOKENS: usize = 1024;
 const DEFAULT_CHAT_REQUEST_MAX_TOKENS: usize = 256;
 const CHAT_COMMITMENT_MODEL_ID: u32 = 1;
+
+pub const DEMO_MAX_PROMPT_CHARS: usize = 500;
+pub const DEMO_MAX_TOKENS: usize = 64;
+pub const DEMO_TEMPERATURE: f64 = 0.7;
+pub const DEMO_RATE_LIMIT_MAX_REQUESTS: usize = 3;
+pub const DEMO_RATE_LIMIT_WINDOW_SECS: u64 = 3600;
+pub const NETWORK_NODES_CACHE_TTL_SECS: u64 = 60;
+pub const NETWORK_PROOFS_CACHE_TTL_SECS: u64 = 30;
+const DEMO_RATE_LIMIT_MAX_TRACKED_IPS: usize = 8192;
 
 pub struct NodeConfig {
     pub node_name: String,
@@ -146,6 +163,88 @@ pub fn load_api_keys_file(path: &Path) -> AnyResult<Vec<String>> {
     Ok(keys)
 }
 
+struct CachedEntry<T> {
+    fetched_at: Instant,
+    value: T,
+}
+
+/// Strict in-memory per-IP rolling-window rate limiter for `POST /v1/demo/chat`.
+pub struct DemoRateLimiter {
+    max_requests: usize,
+    window: Duration,
+    buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl DemoRateLimiter {
+    pub fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            max_requests: max_requests.max(1),
+            window,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Attempts to reserve a demo call slot for `client_ip`.
+    /// On success returns `(remaining_demo_calls, reserved_timestamp)`.
+    /// On limit exceeded returns `Err(retry_after_secs)`.
+    pub fn try_acquire(&self, client_ip: &str) -> Result<(usize, Instant), u64> {
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().expect("demo rate limiter mutex poisoned");
+
+        // Bound memory under high-cardinality IP traffic by pruning expired buckets.
+        if guard.len() >= DEMO_RATE_LIMIT_MAX_TRACKED_IPS {
+            guard.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= self.window {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+        }
+
+        let bucket = guard.entry(client_ip.to_string()).or_default();
+        while let Some(&front) = bucket.front() {
+            if now.duration_since(front) >= self.window {
+                bucket.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if bucket.len() >= self.max_requests {
+            let oldest = *bucket.front().unwrap();
+            let elapsed = now.duration_since(oldest);
+            let retry_after_secs = self
+                .window
+                .saturating_sub(elapsed)
+                .as_secs()
+                .max(1);
+            return Err(retry_after_secs);
+        }
+
+        bucket.push_back(now);
+        let remaining = self.max_requests.saturating_sub(bucket.len());
+        Ok((remaining, now))
+    }
+
+    /// Refunds a previously reserved timestamp if the demo request failed due to a
+    /// transient server/upstream error before producing a completion.
+    pub fn refund(&self, client_ip: &str, reserved_at: Instant) {
+        let mut guard = self.buckets.lock().expect("demo rate limiter mutex poisoned");
+        if let Some(bucket) = guard.get_mut(client_ip) {
+            if let Some(pos) = bucket.iter().rposition(|&ts| ts == reserved_at) {
+                bucket.remove(pos);
+            }
+            if bucket.is_empty() {
+                guard.remove(client_ip);
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub config: NodeConfig,
     pub engine: ComputeEngine,
@@ -153,7 +252,11 @@ pub struct AppState {
     pub rpc_http: Client,
     pub llama_http: Client,
     pub chat_semaphore: Arc<Semaphore>,
+    pub demo_semaphore: Arc<Semaphore>,
     pub chat_queue_timeout: Duration,
+    pub demo_rate_limiter: DemoRateLimiter,
+    network_nodes_cache: RwLock<Option<CachedEntry<NetworkNodesResponse>>>,
+    network_proofs_cache: RwLock<Option<CachedEntry<NetworkProofsResponse>>>,
     pub credits: Arc<CreditStore>,
     pub node_address: Address,
     pub node_bond_pda: Address,
@@ -195,8 +298,16 @@ impl AppState {
             .timeout(Duration::from_secs(90))
             .build()
             .expect("llama reqwest client");
-        let chat_semaphore = Arc::new(Semaphore::new(config.max_concurrent_chat.max(1)));
+        let max_chat = config.max_concurrent_chat.max(1);
+        let chat_semaphore = Arc::new(Semaphore::new(max_chat));
+        // Reserve at least half of chat slots for paying users when max_concurrent_chat >= 2.
+        let demo_max_concurrent = (max_chat / 2).clamp(1, 3);
+        let demo_semaphore = Arc::new(Semaphore::new(demo_max_concurrent));
         let chat_queue_timeout = Duration::from_secs(DEFAULT_CHAT_QUEUE_TIMEOUT_SECS);
+        let demo_rate_limiter = DemoRateLimiter::new(
+            DEMO_RATE_LIMIT_MAX_REQUESTS,
+            Duration::from_secs(DEMO_RATE_LIMIT_WINDOW_SECS),
+        );
         let started_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -208,7 +319,11 @@ impl AppState {
             rpc_http,
             llama_http,
             chat_semaphore,
+            demo_semaphore,
             chat_queue_timeout,
+            demo_rate_limiter,
+            network_nodes_cache: RwLock::new(None),
+            network_proofs_cache: RwLock::new(None),
             credits,
             node_address,
             node_bond_pda,
@@ -277,6 +392,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/credits/balance", get(credits_balance_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route(BATCH_CHAT_ENDPOINT, post(chat_completions_batch_handler))
+        .route("/v1/demo/chat", post(demo_chat_handler))
+        .route("/v1/network/nodes", get(network_nodes_handler))
+        .route("/v1/network/proofs", get(network_proofs_handler))
         .route("/v1/infer", post(infer_handler))
         .route("/v1/dispute/midpoint", post(dispute_midpoint_handler))
         .route("/v1/dispute/tile-proof", post(dispute_tile_proof_handler))
@@ -974,11 +1092,13 @@ struct PreparedChatItem {
     clamped_max_tokens: usize,
     temperature: Option<f64>,
     top_p: Option<f64>,
+    chat_template_kwargs: Option<Value>,
     session_id: [u8; 32],
 }
 
 struct CompletedChatItem {
     completion_json: Value,
+    session_id: [u8; 32],
     session_id_hex: String,
     receipt_sig_hex: String,
     prompt_tokens: u64,
@@ -1037,6 +1157,9 @@ async fn execute_chat_completion_item(
     if let Some(p) = item.top_p {
         upstream_body.insert("top_p".to_string(), json!(p));
     }
+    if let Some(kwargs) = item.chat_template_kwargs {
+        upstream_body.insert("chat_template_kwargs".to_string(), kwargs);
+    }
     upstream_body.insert("stream".to_string(), Value::Bool(false));
 
     let url = format!("{}/v1/chat/completions", llama_server.trim_end_matches('/'));
@@ -1074,8 +1197,12 @@ async fn execute_chat_completion_item(
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .and_then(|first| first.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
+        .and_then(|m| {
+            m.get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| m.get("reasoning_content").and_then(Value::as_str))
+        })
         .unwrap_or("");
 
     let completion_sha256 = CourtSha::hashv(&[assistant_text.as_bytes()]);
@@ -1169,6 +1296,7 @@ async fn execute_chat_completion_item(
 
     Ok(CompletedChatItem {
         completion_json,
+        session_id: out.session_id,
         session_id_hex,
         receipt_sig_hex,
         prompt_tokens,
@@ -1251,6 +1379,7 @@ async fn chat_completions_handler(
             clamped_max_tokens,
             temperature: req.temperature,
             top_p: req.top_p,
+            chat_template_kwargs: None,
             session_id,
         },
         auth.voucher_verified,
@@ -1347,6 +1476,7 @@ async fn chat_completions_batch_handler(
                 clamped_max_tokens,
                 temperature: item.temperature,
                 top_p: item.top_p,
+                chat_template_kwargs: None,
                 session_id: req_session_id.unwrap_or_else(random_session_id),
             },
             req_session_id,
@@ -1468,6 +1598,293 @@ async fn chat_completions_batch_handler(
     }
     attach_tokens_remaining_header(resp.headers_mut(), tokens_remaining);
     Ok(resp)
+}
+
+// ============================================================================
+// POST /v1/demo/chat (Free Rate-Limited Browser Playground)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct DemoChatRequest {
+    prompt: String,
+}
+
+#[derive(Serialize)]
+struct DemoSampleTileProof {
+    global_tile_idx: u32,
+    proof_depth: u8,
+    resolve_ix_bytes: usize,
+    leaf_hash_hex: String,
+    model_weight_root_hex: String,
+    expected_right_hash_hex: String,
+}
+
+fn extract_client_ip(
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+) -> String {
+    if let Some(cf_ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return cf_ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first_hop) = xff
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+        {
+            return first_hop.to_string();
+        }
+    }
+    if let Some(ConnectInfo(addr)) = connect_info {
+        return addr.ip().to_string();
+    }
+    "unknown".to_string()
+}
+
+async fn demo_chat_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(req): Json<DemoChatRequest>,
+) -> Result<Response, ApiError> {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return Err(ApiError::bad_request("prompt must not be empty"));
+    }
+    if prompt.chars().count() > DEMO_MAX_PROMPT_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "prompt exceeds maximum length of {DEMO_MAX_PROMPT_CHARS} characters"
+        )));
+    }
+
+    let llama_server = state.config.llama_server.clone().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "demo playground upstream (--llama-server) is not configured",
+        )
+    })?;
+
+    let client_ip = extract_client_ip(&headers, connect_info.as_ref().map(|Extension(ci)| ci));
+    let (remaining_demo_calls, reserved_at) = match state.demo_rate_limiter.try_acquire(&client_ip)
+    {
+        Ok(ok) => ok,
+        Err(retry_after_secs) => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!(
+                        "Free demo limit reached ({DEMO_RATE_LIMIT_MAX_REQUESTS} requests per rolling hour). Retry in {retry_after_secs}s or mint an instant SOL API key via /v1/credits/quote."
+                    ),
+                    "retry_after_secs": retry_after_secs,
+                    "limit": DEMO_RATE_LIMIT_MAX_REQUESTS,
+                    "window_secs": DEMO_RATE_LIMIT_WINDOW_SECS,
+                    "remaining_demo_calls": 0,
+                })),
+            )
+                .into_response();
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return Ok(resp);
+        }
+    };
+
+    // Global concurrency guard: cap concurrent demo requests AND share `chat_semaphore`
+    // so free playground traffic can never starve paying users.
+    let demo_wait = state.chat_queue_timeout.min(Duration::from_secs(3));
+    let demo_permit = match tokio::time::timeout(
+        demo_wait,
+        state.demo_semaphore.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            state.demo_rate_limiter.refund(&client_ip, reserved_at);
+            return Err(ApiError::service_unavailable("demo inference queue closed"));
+        }
+        Err(_) => {
+            state.demo_rate_limiter.refund(&client_ip, reserved_at);
+            return Err(ApiError::too_many_requests(
+                "demo playground is busy serving traffic; retry shortly",
+            ));
+        }
+    };
+
+    let started = Instant::now();
+    let session_id = random_session_id();
+    let prepared = PreparedChatItem {
+        upstream_model: state.config.llama_model_name.clone(),
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: Value::String(prompt.to_string()),
+        }],
+        clamped_max_tokens: DEMO_MAX_TOKENS,
+        temperature: Some(DEMO_TEMPERATURE),
+        top_p: None,
+        chat_template_kwargs: Some(json!({ "enable_thinking": false })),
+        session_id,
+    };
+
+    let completed = match execute_chat_completion_item(state.clone(), llama_server, prepared, false)
+        .await
+    {
+        Ok(item) => {
+            drop(demo_permit);
+            item
+        }
+        Err(err) => {
+            drop(demo_permit);
+            state.demo_rate_limiter.refund(&client_ip, reserved_at);
+            return Err(err);
+        }
+    };
+
+    let tile_def = state
+        .engine
+        .defender_tile_proof(&completed.session_id, 0, 0, 0)
+        .map_err(|e| ApiError::internal(format!("sample tile proof generation failed: {e}")))?;
+    let leaf_hash = tile_leaf::<CourtSha>(0, tile_def.global_tile_idx, &tile_def.witness.q4k_block);
+    let sample_tile_proof = DemoSampleTileProof {
+        global_tile_idx: tile_def.global_tile_idx,
+        proof_depth: tile_def.witness.proof_depth,
+        resolve_ix_bytes: tile_def.resolve_ix_data.len(),
+        leaf_hash_hex: hex::encode(leaf_hash),
+        model_weight_root_hex: hex::encode(tile_def.model_weight_root),
+        expected_right_hash_hex: hex::encode(tile_def.expected_right_hash),
+    };
+
+    let reply = completed
+        .completion_json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("message"))
+        .and_then(|m| {
+            m.get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| m.get("reasoning_content").and_then(Value::as_str))
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let dauntless_receipt = completed
+        .completion_json
+        .get("dauntless_receipt")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let wall_ms = started.elapsed().as_millis() as u64;
+    state.requests_served.fetch_add(1, Ordering::Relaxed);
+
+    let body = json!({
+        "reply": reply,
+        "model": state.config.llama_model_name,
+        "wall_ms": wall_ms,
+        "usage": {
+            "prompt_tokens": completed.prompt_tokens,
+            "completion_tokens": completed.completion_tokens,
+            "total_tokens": completed.total_tokens,
+        },
+        "dauntless_receipt": dauntless_receipt,
+        "sample_tile_proof": sample_tile_proof,
+        "remaining_demo_calls": remaining_demo_calls,
+    });
+
+    let mut resp = Json(body).into_response();
+    attach_receipt_headers(
+        resp.headers_mut(),
+        &completed.receipt_sig_hex,
+        &completed.session_id_hex,
+        &state.config.program_id,
+    );
+    Ok(resp)
+}
+
+// ============================================================================
+// GET /v1/network/nodes (Cached 60s On-Chain ComputeCourt Directory)
+// ============================================================================
+
+async fn network_nodes_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<NetworkNodesResponse>, ApiError> {
+    let ttl = Duration::from_secs(NETWORK_NODES_CACHE_TTL_SECS);
+    let stale_fallback = {
+        let guard = state.network_nodes_cache.read().await;
+        if let Some(entry) = guard.as_ref() {
+            if entry.fetched_at.elapsed() < ttl {
+                return Ok(Json(entry.value.clone()));
+            }
+            Some(entry.value.clone())
+        } else {
+            None
+        }
+    };
+
+    let Some(rpc_url) = state.config.rpc_url.as_deref() else {
+        let empty = NetworkNodesResponse::empty(&state.config.program_id);
+        let mut guard = state.network_nodes_cache.write().await;
+        *guard = Some(CachedEntry {
+            fetched_at: Instant::now(),
+            value: empty.clone(),
+        });
+        return Ok(Json(empty));
+    };
+
+    match fetch_network_nodes(&state.rpc_http, rpc_url, &state.config.program_id).await {
+        Ok(fresh) => {
+            let mut guard = state.network_nodes_cache.write().await;
+            *guard = Some(CachedEntry {
+                fetched_at: Instant::now(),
+                value: fresh.clone(),
+            });
+            Ok(Json(fresh))
+        }
+        Err(_) => {
+            warn!("failed to refresh /v1/network/nodes from Solana RPC");
+            if let Some(stale) = stale_fallback {
+                Ok(Json(stale))
+            } else {
+                Err(ApiError::bad_gateway(
+                    "Solana RPC unavailable while querying bonded GPU network",
+                ))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// GET /v1/network/proofs (Cached 30s Live Mainnet Proof Feed + Pinned Proofs)
+// ============================================================================
+
+async fn network_proofs_handler(
+    State(state): State<Arc<AppState>>,
+) -> Json<NetworkProofsResponse> {
+    let ttl = Duration::from_secs(NETWORK_PROOFS_CACHE_TTL_SECS);
+    {
+        let guard = state.network_proofs_cache.read().await;
+        if let Some(entry) = guard.as_ref() {
+            if entry.fetched_at.elapsed() < ttl {
+                return Json(entry.value.clone());
+            }
+        }
+    }
+
+    let fresh = fetch_network_proofs(&state.rpc_http, state.config.rpc_url.as_deref()).await;
+    let mut guard = state.network_proofs_cache.write().await;
+    *guard = Some(CachedEntry {
+        fetched_at: Instant::now(),
+        value: fresh.clone(),
+    });
+    Json(fresh)
 }
 
 // ============================================================================

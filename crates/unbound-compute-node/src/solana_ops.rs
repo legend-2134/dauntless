@@ -15,11 +15,11 @@ use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unbound_compute_court_prog::{
     state::{
-        NodeBondAccount, MIN_NODE_BOND_LAMPORTS, NODE_STATUS_ACTIVE, NODE_STATUS_INACTIVE,
-        NODE_STATUS_SLASHED, NODE_STATUS_UNBONDING,
+        NodeBondAccount, MIN_NODE_BOND_LAMPORTS, NODE_BOND_SIZE, NODE_STATUS_ACTIVE,
+        NODE_STATUS_INACTIVE, NODE_STATUS_SLASHED, NODE_STATUS_UNBONDING,
     },
     watchtower::{find_node_pda, ix_register_node},
 };
@@ -28,6 +28,34 @@ use unbound_compute_court_prog::{
 pub const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 /// Official Solana Devnet genesis hash.
 pub const DEVNET_GENESIS_HASH: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
+/// Live Solana Mainnet contracts monitored by `/v1/network/proofs`.
+pub const MAINNET_PROPAMM_POOL: &str = "DSS6oCrCWHNpYABc94EsqvbsZibEv4fazQ3yzxZR4eeN";
+pub const MAINNET_COMPUTE_COURT_PROGRAM: &str = "7FTuSaLcSUWbKgiBvW3G9gJWMfXEfF16RyWh5GTQa5XL";
+pub const MAINNET_NEURAL_VAULT: &str = "6GhupHd9XAt6a8qHehGwf2jnidHU1R8gpUREiNf4vFtG";
+
+/// Pinned landmark Solana Mainnet verification transaction signatures.
+pub const PINNED_INFERSYNC_TX: &str =
+    "4z9XkGGGv8LsvbU13q9mJyQDmSbhvMuzKHPQpttr1P5Q31v3pNKQGo2TXbFNL5U8excGidq2NyyrYbxfdmfuxm27";
+pub const PINNED_ARK0001_FINALIZE_TX: &str =
+    "4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3";
+
+fn node_status_label(status: u8) -> &'static str {
+    match status {
+        NODE_STATUS_ACTIVE => "active",
+        NODE_STATUS_UNBONDING => "unbonding",
+        NODE_STATUS_SLASHED => "slashed",
+        NODE_STATUS_INACTIVE => "inactive",
+        _ => "unknown",
+    }
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BondStatusSummary {
@@ -365,4 +393,334 @@ pub async fn register_genesis_node(
         signature: Some(sig),
         already_registered: false,
     })
+}
+
+// ============================================================================
+// Live On-Chain GPU Network Directory (`getProgramAccounts`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NetworkNodeEntry {
+    pub pda: String,
+    pub node_pubkey: String,
+    pub status: String,
+    pub bond_lamports: u64,
+    pub locked_bond_lamports: u64,
+    pub active_disputes: u32,
+    pub slashed_count: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NetworkNodesResponse {
+    pub program_id: String,
+    pub total_nodes: usize,
+    pub active_nodes: usize,
+    pub total_bonded_lamports: u64,
+    pub total_slashed_count: u64,
+    pub cached_at_unix: u64,
+    pub nodes: Vec<NetworkNodeEntry>,
+}
+
+impl NetworkNodesResponse {
+    pub fn empty(program_id: &Address) -> Self {
+        Self {
+            program_id: program_id.to_string(),
+            total_nodes: 0,
+            active_nodes: 0,
+            total_bonded_lamports: 0,
+            total_slashed_count: 0,
+            cached_at_unix: now_unix_secs(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+/// Queries all `NodeBondAccount` PDAs owned by `program_id` via `getProgramAccounts`
+/// using `encoding: "base64"` and decodes each account with `NodeBondAccount::from_bytes`.
+/// Never logs or exposes `rpc_url`.
+pub async fn fetch_network_nodes(
+    http: &Client,
+    rpc_url: &str,
+    program_id: &Address,
+) -> Result<NetworkNodesResponse> {
+    let res = rpc_call(
+        http,
+        rpc_url,
+        "getProgramAccounts",
+        json!([
+            program_id.to_string(),
+            {
+                "encoding": "base64",
+                "commitment": "confirmed",
+                "filters": [
+                    { "dataSize": NODE_BOND_SIZE }
+                ]
+            }
+        ]),
+    )
+    .await?;
+
+    let items = res
+        .as_array()
+        .ok_or_else(|| anyhow!("unexpected getProgramAccounts response shape"))?;
+
+    let mut nodes = Vec::with_capacity(items.len());
+    let mut active_nodes = 0usize;
+    let mut total_bonded_lamports = 0u64;
+    let mut total_slashed_count = 0u64;
+
+    for item in items {
+        let Some(pda) = item.get("pubkey").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(b64_str) = item
+            .get("account")
+            .and_then(|a| a.get("data"))
+            .and_then(|d| d.get(0))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Ok(raw) = B64.decode(b64_str) else {
+            continue;
+        };
+        let Ok(acc) = NodeBondAccount::from_bytes(&raw) else {
+            continue;
+        };
+
+        let status = node_status_label(acc.status);
+        if acc.status == NODE_STATUS_ACTIVE {
+            active_nodes = active_nodes.saturating_add(1);
+        }
+        total_bonded_lamports = total_bonded_lamports.saturating_add(acc.bond_lamports);
+        total_slashed_count = total_slashed_count.saturating_add(u64::from(acc.slashed_count));
+
+        nodes.push(NetworkNodeEntry {
+            pda: pda.to_string(),
+            node_pubkey: Address::new_from_array(acc.node_pubkey).to_string(),
+            status: status.to_string(),
+            bond_lamports: acc.bond_lamports,
+            locked_bond_lamports: acc.locked_bond_lamports,
+            active_disputes: acc.active_disputes,
+            slashed_count: acc.slashed_count,
+        });
+    }
+
+    // Deterministic display ordering: active first, then highest bond, then PDA ascending.
+    nodes.sort_by(|a, b| {
+        let a_active = a.status == "active";
+        let b_active = b.status == "active";
+        b_active
+            .cmp(&a_active)
+            .then_with(|| b.bond_lamports.cmp(&a.bond_lamports))
+            .then_with(|| a.pda.cmp(&b.pda))
+    });
+
+    Ok(NetworkNodesResponse {
+        program_id: program_id.to_string(),
+        total_nodes: nodes.len(),
+        active_nodes,
+        total_bonded_lamports,
+        total_slashed_count,
+        cached_at_unix: now_unix_secs(),
+        nodes,
+    })
+}
+
+// ============================================================================
+// Live Solana Mainnet Proof Feed (`getSignaturesForAddress` + Pinned Proofs)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PinnedProof {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub signature: &'static str,
+    pub solscan_url: String,
+    pub detail: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProofTransactionEntry {
+    pub signature: String,
+    pub slot: u64,
+    pub block_time: Option<i64>,
+    pub confirmation_status: Option<String>,
+    pub ok: bool,
+    pub solscan_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProofFeedGroup {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub address: &'static str,
+    pub solscan_account_url: String,
+    pub transactions: Vec<ProofTransactionEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RecentProofTransaction {
+    pub feed_id: &'static str,
+    pub feed_label: &'static str,
+    pub address: &'static str,
+    pub signature: String,
+    pub slot: u64,
+    pub block_time: Option<i64>,
+    pub confirmation_status: Option<String>,
+    pub ok: bool,
+    pub solscan_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NetworkProofsResponse {
+    pub cached_at_unix: u64,
+    pub pinned_proofs: Vec<PinnedProof>,
+    pub feeds: Vec<ProofFeedGroup>,
+    pub recent_transactions: Vec<RecentProofTransaction>,
+}
+
+pub fn pinned_mainnet_proofs() -> Vec<PinnedProof> {
+    vec![
+        PinnedProof {
+            id: "infersync_sbfv3",
+            label: "InferSync In-VM sBPFv3 Proof (227,770 CUs)",
+            category: "InferSync",
+            signature: PINNED_INFERSYNC_TX,
+            solscan_url: format!("https://solscan.io/tx/{PINNED_INFERSYNC_TX}"),
+            detail: "Deterministic Q4_K integer inference verified directly inside Solana sBPFv3 VM (227,770 CUs)",
+        },
+        PinnedProof {
+            id: "ark0001_manifest_finalize",
+            label: "Frozen ARK #0001 Manifest Finalize Tx",
+            category: "ARK #0001",
+            signature: PINNED_ARK0001_FINALIZE_TX,
+            solscan_url: format!("https://solscan.io/tx/{PINNED_ARK0001_FINALIZE_TX}"),
+            detail: "Immutable on-chain model weight Merkle root finalized for ARK #0001",
+        },
+    ]
+}
+
+async fn fetch_recent_signatures_for_address(
+    http: &Client,
+    rpc_url: &str,
+    address: &str,
+    limit: usize,
+) -> Result<Vec<ProofTransactionEntry>> {
+    let res = rpc_call(
+        http,
+        rpc_url,
+        "getSignaturesForAddress",
+        json!([
+            address,
+            {
+                "limit": limit,
+                "commitment": "confirmed"
+            }
+        ]),
+    )
+    .await?;
+
+    let items = res
+        .as_array()
+        .ok_or_else(|| anyhow!("unexpected getSignaturesForAddress response shape"))?;
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(signature) = item.get("signature").and_then(Value::as_str) else {
+            continue;
+        };
+        let slot = item.get("slot").and_then(Value::as_u64).unwrap_or(0);
+        let block_time = item.get("blockTime").and_then(Value::as_i64);
+        let confirmation_status = item
+            .get("confirmationStatus")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let ok = item.get("err").map(Value::is_null).unwrap_or(true);
+        out.push(ProofTransactionEntry {
+            signature: signature.to_string(),
+            slot,
+            block_time,
+            confirmation_status,
+            ok,
+            solscan_url: format!("https://solscan.io/tx/{signature}"),
+        });
+    }
+    Ok(out)
+}
+
+/// Fetches the latest 3 signatures for PropAMM Live Pool, ComputeCourt Program, and Neural Vault,
+/// alongside the pinned landmark Solana Mainnet verification proofs.
+/// Never logs or returns `rpc_url`.
+pub async fn fetch_network_proofs(
+    http: &Client,
+    rpc_url: Option<&str>,
+) -> NetworkProofsResponse {
+    const TARGETS: [(&str, &str, &str); 3] = [
+        ("propamm_pool", "PropAMM Live Pool", MAINNET_PROPAMM_POOL),
+        (
+            "compute_court",
+            "ComputeCourt Program",
+            MAINNET_COMPUTE_COURT_PROGRAM,
+        ),
+        ("neural_vault", "Neural Vault", MAINNET_NEURAL_VAULT),
+    ];
+
+    let (txs_0, txs_1, txs_2) = match rpc_url {
+        Some(rpc) => {
+            let (r0, r1, r2) = tokio::join!(
+                fetch_recent_signatures_for_address(http, rpc, TARGETS[0].2, 3),
+                fetch_recent_signatures_for_address(http, rpc, TARGETS[1].2, 3),
+                fetch_recent_signatures_for_address(http, rpc, TARGETS[2].2, 3),
+            );
+            (
+                r0.unwrap_or_default(),
+                r1.unwrap_or_default(),
+                r2.unwrap_or_default(),
+            )
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    let all_txs = [txs_0, txs_1, txs_2];
+    let mut feeds = Vec::with_capacity(3);
+    let mut recent_transactions = Vec::with_capacity(9);
+
+    for ((id, label, address), txs) in TARGETS.into_iter().zip(all_txs) {
+        for tx in &txs {
+            recent_transactions.push(RecentProofTransaction {
+                feed_id: id,
+                feed_label: label,
+                address,
+                signature: tx.signature.clone(),
+                slot: tx.slot,
+                block_time: tx.block_time,
+                confirmation_status: tx.confirmation_status.clone(),
+                ok: tx.ok,
+                solscan_url: tx.solscan_url.clone(),
+            });
+        }
+        feeds.push(ProofFeedGroup {
+            id,
+            label,
+            address,
+            solscan_account_url: format!("https://solscan.io/account/{address}"),
+            transactions: txs,
+        });
+    }
+
+    recent_transactions.sort_by(|a, b| {
+        b.slot
+            .cmp(&a.slot)
+            .then_with(|| b.block_time.cmp(&a.block_time))
+            .then_with(|| a.signature.cmp(&b.signature))
+    });
+
+    NetworkProofsResponse {
+        cached_at_unix: now_unix_secs(),
+        pinned_proofs: pinned_mainnet_proofs(),
+        feeds,
+        recent_transactions,
+    }
 }

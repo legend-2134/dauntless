@@ -2002,3 +2002,376 @@ async fn chat_completions_batch_validation_and_payment_gate() {
     assert_eq!(body_402["max_tokens"], 32);
     assert_eq!(body_402["required_lamports"], 32_000);
 }
+
+#[tokio::test]
+async fn demo_chat_success_validation_and_per_ip_rate_limit() {
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    // Enable require_payment=true to verify /v1/demo/chat requires NO API key!
+    let (base, node_kp, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        require_payment: true,
+        api_keys: vec!["paid-only-key".to_string()],
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. Empty / whitespace prompt -> 400
+    let r_empty = http
+        .post(format!("{base}/v1/demo/chat"))
+        .header("CF-Connecting-IP", "198.51.100.10")
+        .json(&json!({ "prompt": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), 400);
+
+    // 2. >500 chars prompt -> 400
+    let long_prompt = "a".repeat(501);
+    let r_long = http
+        .post(format!("{base}/v1/demo/chat"))
+        .header("CF-Connecting-IP", "198.51.100.10")
+        .json(&json!({ "prompt": long_prompt }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_long.status(), 400);
+
+    // 3. Three valid demo calls succeed with remaining_demo_calls 2 -> 1 -> 0
+    for expected_rem in [2u64, 1u64, 0u64] {
+        let resp = http
+            .post(format!("{base}/v1/demo/chat"))
+            .header("CF-Connecting-IP", "198.51.100.10")
+            .json(&json!({ "prompt": format!("Test verifiable GPU call {expected_rem}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("x-dauntless-receipt-sig").is_some());
+        assert!(resp.headers().get("x-dauntless-session-id").is_some());
+
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["reply"], "Hello from Dauntless verifiable GPU!");
+        assert_eq!(body["model"], DEFAULT_LLAMA_MODEL);
+        assert!(body["wall_ms"].is_u64());
+        assert_eq!(body["remaining_demo_calls"], expected_rem);
+        assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
+
+        // Verify Ed25519 DAUNTLESS_CC_R01 receipt signature strictly
+        let receipt = &body["dauntless_receipt"];
+        let preimage = hex::decode(receipt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(receipt["receipt_sig_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let parsed = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
+        assert_eq!(parsed.node_pubkey, *node_kp.pubkey().as_array());
+        let vk = VerifyingKey::from_bytes(&parsed.node_pubkey).unwrap();
+        vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
+            .expect("Ed25519 receipt signature valid");
+
+        // Verify sample_tile_proof matches cached /v1/dispute/tile-proof for tile 0
+        let sample = &body["sample_tile_proof"];
+        assert_eq!(sample["global_tile_idx"], 0);
+        assert_eq!(sample["proof_depth"], 6);
+        assert!(sample["resolve_ix_bytes"].as_u64().unwrap() > 1000);
+        let sample_leaf = sample["leaf_hash_hex"].as_str().unwrap();
+        assert_eq!(sample_leaf.len(), 64);
+
+        let full_proof: Value = http
+            .post(format!("{base}/v1/dispute/tile-proof"))
+            .json(&json!({
+                "session_id": receipt["session_id"].as_str().unwrap(),
+                "global_tile_idx": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let q4k_block = hex::decode(full_proof["q4k_block_hex"].as_str().unwrap()).unwrap();
+        let expected_leaf = hex::encode(tile_leaf::<CourtSha>(0, 0, &q4k_block));
+        assert_eq!(sample_leaf, expected_leaf);
+        assert_eq!(
+            sample["resolve_ix_bytes"].as_u64().unwrap() as usize,
+            hex::decode(full_proof["resolve_ix_data_hex"].as_str().unwrap())
+                .unwrap()
+                .len()
+        );
+    }
+
+    // 4. 4th call from the same IP -> HTTP 429 with retry_after_secs + Retry-After header
+    let r_429 = http
+        .post(format!("{base}/v1/demo/chat"))
+        .header("CF-Connecting-IP", "198.51.100.10")
+        .json(&json!({ "prompt": "Fourth call should be rate limited" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_429.status(), 429);
+    assert!(r_429.headers().get("retry-after").is_some());
+    let body_429: Value = r_429.json().await.unwrap();
+    let retry_after = body_429["retry_after_secs"].as_u64().unwrap();
+    assert!((1..=3600).contains(&retry_after));
+    assert_eq!(body_429["remaining_demo_calls"], 0);
+
+    // 5. Distinct client IP via X-Forwarded-For first hop gets its own fresh quota
+    let r_other = http
+        .post(format!("{base}/v1/demo/chat"))
+        .header("X-Forwarded-For", "203.0.113.42, 10.0.0.1")
+        .json(&json!({ "prompt": "Hello from another IP" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_other.status(), 200);
+    let body_other: Value = r_other.json().await.unwrap();
+    assert_eq!(body_other["remaining_demo_calls"], 2);
+}
+
+#[tokio::test]
+async fn network_nodes_decodes_node_bond_accounts_and_caches_60s() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use unbound_compute_court_prog::state::{
+        NodeBondAccount, NODE_BOND_SIZE, NODE_STATUS_ACTIVE, NODE_STATUS_SLASHED,
+        NODE_STATUS_UNBONDING,
+    };
+
+    let node1_pk = Keypair::new().pubkey();
+    let node2_pk = Keypair::new().pubkey();
+    let node3_pk = Keypair::new().pubkey();
+    let pda1 = Address::new_unique().to_string();
+    let pda2 = Address::new_unique().to_string();
+    let pda3 = Address::new_unique().to_string();
+    let bogus_pda = Address::new_unique().to_string();
+
+    let encode_acc = |acc: NodeBondAccount| -> String {
+        let mut buf = [0u8; NODE_BOND_SIZE];
+        acc.write_to(&mut buf).unwrap();
+        general_purpose::STANDARD.encode(buf)
+    };
+
+    let acc1_b64 = encode_acc(NodeBondAccount {
+        node_pubkey: *node1_pk.as_array(),
+        operator: *node1_pk.as_array(),
+        bond_lamports: 100_000_000,
+        locked_bond_lamports: 0,
+        unbond_requested_slot: 0,
+        unbond_ready_slot: 0,
+        active_disputes: 0,
+        slashed_count: 0,
+        status: NODE_STATUS_ACTIVE,
+        bump: 255,
+    });
+    let acc2_b64 = encode_acc(NodeBondAccount {
+        node_pubkey: *node2_pk.as_array(),
+        operator: *node2_pk.as_array(),
+        bond_lamports: 250_000_000,
+        locked_bond_lamports: 50_000_000,
+        unbond_requested_slot: 1000,
+        unbond_ready_slot: 2500,
+        active_disputes: 1,
+        slashed_count: 0,
+        status: NODE_STATUS_UNBONDING,
+        bump: 254,
+    });
+    let acc3_b64 = encode_acc(NodeBondAccount {
+        node_pubkey: *node3_pk.as_array(),
+        operator: *node3_pk.as_array(),
+        bond_lamports: 50_000_000,
+        locked_bond_lamports: 0,
+        unbond_requested_slot: 0,
+        unbond_ready_slot: 0,
+        active_disputes: 0,
+        slashed_count: 2,
+        status: NODE_STATUS_SLASHED,
+        bump: 253,
+    });
+    // Non-NodeBondAccount bytes (wrong discriminator) must be ignored gracefully
+    let bogus_b64 = general_purpose::STANDARD.encode([0xAAu8; NODE_BOND_SIZE]);
+
+    let rpc_hits = Arc::new(AtomicUsize::new(0));
+    let rpc_hits_srv = rpc_hits.clone();
+    let payload_entries = json!([
+        { "pubkey": pda2, "account": { "data": [acc2_b64, "base64"] } },
+        { "pubkey": bogus_pda, "account": { "data": [bogus_b64, "base64"] } },
+        { "pubkey": pda1, "account": { "data": [acc1_b64, "base64"] } },
+        { "pubkey": pda3, "account": { "data": [acc3_b64, "base64"] } },
+    ]);
+
+    let rpc_app = AxumRouter::new().route(
+        "/",
+        axum_post(move |AxumJson(req): AxumJson<Value>| {
+            let hits = rpc_hits_srv.clone();
+            let entries = payload_entries.clone();
+            async move {
+                assert_eq!(req["method"], "getProgramAccounts");
+                hits.fetch_add(1, Ordering::SeqCst);
+                AxumJson(json!({ "jsonrpc": "2.0", "id": 1, "result": entries }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, rpc_app).await.unwrap();
+    });
+
+    let (base, _, program_id, _) = spawn_test_server_with_opts(TestServerOpts {
+        rpc_url: Some(format!("http://{rpc_addr}")),
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // First call hits mock RPC and decodes all 3 valid NodeBondAccounts
+    let first: Value = http
+        .get(format!("{base}/v1/network/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["program_id"], program_id.to_string());
+    assert_eq!(first["total_nodes"], 3);
+    assert_eq!(first["active_nodes"], 1);
+    assert_eq!(first["total_bonded_lamports"], 400_000_000);
+    assert_eq!(first["total_slashed_count"], 2);
+    assert!(first["cached_at_unix"].as_u64().unwrap() > 0);
+
+    let nodes = first["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 3);
+    // Active node sorted first
+    assert_eq!(nodes[0]["pda"], pda1);
+    assert_eq!(nodes[0]["node_pubkey"], node1_pk.to_string());
+    assert_eq!(nodes[0]["status"], "active");
+    assert_eq!(nodes[0]["bond_lamports"], 100_000_000);
+    assert_eq!(nodes[0]["locked_bond_lamports"], 0);
+    assert_eq!(nodes[0]["active_disputes"], 0);
+    assert_eq!(nodes[0]["slashed_count"], 0);
+
+    // Second call must hit the 60-second cache (mock RPC counter remains 1)
+    let second: Value = http
+        .get(format!("{base}/v1/network/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["cached_at_unix"], first["cached_at_unix"]);
+    assert_eq!(rpc_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn network_proofs_fetches_live_feeds_pinned_proofs_and_caches_30s() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use unbound_compute_node::solana_ops::{
+        MAINNET_COMPUTE_COURT_PROGRAM, MAINNET_NEURAL_VAULT, MAINNET_PROPAMM_POOL,
+        PINNED_ARK0001_FINALIZE_TX, PINNED_INFERSYNC_TX,
+    };
+
+    let rpc_hits = Arc::new(AtomicUsize::new(0));
+    let rpc_hits_srv = rpc_hits.clone();
+
+    let rpc_app = AxumRouter::new().route(
+        "/",
+        axum_post(move |AxumJson(req): AxumJson<Value>| {
+            let hits = rpc_hits_srv.clone();
+            async move {
+                assert_eq!(req["method"], "getSignaturesForAddress");
+                hits.fetch_add(1, Ordering::SeqCst);
+                let addr = req["params"][0].as_str().unwrap_or("");
+                let result = match addr {
+                    MAINNET_PROPAMM_POOL => json!([
+                        { "signature": "PropAmmSig111", "slot": 350000100u64, "blockTime": 1766177100i64, "confirmationStatus": "finalized", "err": null },
+                        { "signature": "PropAmmSig222", "slot": 350000050u64, "blockTime": 1766177050i64, "confirmationStatus": "finalized", "err": null }
+                    ]),
+                    MAINNET_COMPUTE_COURT_PROGRAM => json!([
+                        { "signature": "CourtSig111", "slot": 350000200u64, "blockTime": 1766177200i64, "confirmationStatus": "confirmed", "err": null }
+                    ]),
+                    MAINNET_NEURAL_VAULT => json!([
+                        { "signature": "VaultSig111", "slot": 350000150u64, "blockTime": 1766177150i64, "confirmationStatus": "finalized", "err": null }
+                    ]),
+                    _ => json!([]),
+                };
+                AxumJson(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, rpc_app).await.unwrap();
+    });
+
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        rpc_url: Some(format!("http://{rpc_addr}")),
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    let first: Value = http
+        .get(format!("{base}/v1/network/proofs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Pinned landmark proofs always included
+    let pinned = first["pinned_proofs"].as_array().unwrap();
+    assert_eq!(pinned.len(), 2);
+    assert_eq!(pinned[0]["signature"], PINNED_INFERSYNC_TX);
+    assert_eq!(pinned[1]["signature"], PINNED_ARK0001_FINALIZE_TX);
+
+    // 3 feeds populated
+    let feeds = first["feeds"].as_array().unwrap();
+    assert_eq!(feeds.len(), 3);
+    assert_eq!(feeds[0]["address"], MAINNET_PROPAMM_POOL);
+    assert_eq!(feeds[0]["transactions"].as_array().unwrap().len(), 2);
+    assert_eq!(feeds[1]["address"], MAINNET_COMPUTE_COURT_PROGRAM);
+    assert_eq!(feeds[2]["address"], MAINNET_NEURAL_VAULT);
+
+    // Merged recent_transactions sorted by slot descending
+    let recent = first["recent_transactions"].as_array().unwrap();
+    assert_eq!(recent.len(), 4);
+    assert_eq!(recent[0]["signature"], "CourtSig111");
+    assert_eq!(recent[1]["signature"], "VaultSig111");
+    assert_eq!(recent[2]["signature"], "PropAmmSig111");
+    assert_eq!(recent[3]["signature"], "PropAmmSig222");
+
+    // Second call uses 30-second cache (RPC hit count remains 3)
+    let second: Value = http
+        .get(format!("{base}/v1/network/proofs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["cached_at_unix"], first["cached_at_unix"]);
+    assert_eq!(rpc_hits.load(Ordering::SeqCst), 3);
+
+    // Also verify landing page HTML advertises playground, directory, proof feed, and join script
+    let html = http
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("Test Live on RTX 3090 (Free Demo)"));
+    assert!(html.contains("/v1/demo/chat"));
+    assert!(html.contains("Live Bonded GPU Network (On-Chain)"));
+    assert!(html.contains("/v1/network/nodes"));
+    assert!(html.contains("Live Solana Mainnet Proof Feed"));
+    assert!(html.contains("/v1/network/proofs"));
+    assert!(html.contains(PINNED_INFERSYNC_TX));
+    assert!(html.contains(PINNED_ARK0001_FINALIZE_TX));
+    assert!(html.contains("join-dauntless-compute.sh"));
+}

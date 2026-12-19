@@ -1,8 +1,9 @@
 //! Public landing & live status page (`GET /`) for `https://compute.dauntless.rip`.
 //!
 //! Zero external CDN dependencies: pure inline CSS matching the `dauntless.rip` dark phosphor
-//! terminal aesthetic plus tiny vanilla JS that auto-refreshes live stats from `/health`,
-//! `/v1/node-info`, and `/v1/credits/quote`, and powers interactive self-serve SOL credit claims.
+//! terminal aesthetic plus tiny vanilla JS that powers the free RTX 3090 playground (`/v1/demo/chat`),
+//! live on-chain bonded GPU directory (`/v1/network/nodes`), live Solana Mainnet proof feed
+//! (`/v1/network/proofs`), live telemetry (`/health`, `/v1/node-info`), and self-serve SOL credits.
 
 use crate::server::AppState;
 
@@ -203,6 +204,84 @@ pub fn render_landing_html(state: &AppState) -> String {
     font-family: var(--mono); font-size: 11.5px; color: var(--muted);
   }}
   .small-muted {{ font-size: 13px; color: var(--muted); margin: 4px 0 8px; }}
+  .section.featured {{
+    border-color: rgba(0, 255, 102, 0.35);
+    box-shadow: 0 0 0 1px rgba(0, 255, 102, 0.08), 0 16px 40px rgba(0, 0, 0, 0.38);
+  }}
+  .chip-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }}
+  .chip {{
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border-hi);
+    border-radius: 999px; padding: 6px 12px; font-family: var(--mono); font-size: 11.5px;
+    cursor: pointer; transition: border-color 0.15s, color 0.15s, background 0.15s;
+    text-align: left;
+  }}
+  .chip:hover {{ border-color: var(--phosphor); color: var(--phosphor); background: var(--phosphor-dim); }}
+  textarea.demo-input {{
+    width: 100%; min-height: 76px; resize: vertical;
+    background: #05070b; color: var(--text); border: 1px solid var(--border-hi);
+    border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 13px; line-height: 1.45;
+  }}
+  textarea.demo-input:focus {{ outline: none; border-color: var(--phosphor); }}
+  .demo-controls {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-top: 10px;
+  }}
+  .demo-meta {{ font-family: var(--mono); font-size: 11.5px; color: var(--muted); }}
+  .demo-result {{
+    margin-top: 14px; display: none; border-top: 1px solid var(--border); padding-top: 14px;
+  }}
+  .demo-result.visible {{ display: block; }}
+  .demo-reply {{
+    background: #05070b; border: 1px solid rgba(0, 255, 102, 0.35); border-radius: 8px;
+    padding: 14px 16px; font-size: 14px; line-height: 1.6; white-space: pre-wrap; color: var(--text);
+  }}
+  .demo-kpis {{
+    display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0;
+  }}
+  .kpi-pill {{
+    font-family: var(--mono); font-size: 11.5px; padding: 4px 9px; border-radius: 6px;
+    background: var(--surface-2); border: 1px solid var(--border-hi); color: var(--text);
+  }}
+  .kpi-pill.green {{ border-color: rgba(0, 255, 102, 0.4); color: var(--phosphor); }}
+  .kpi-pill.amber {{ border-color: rgba(255, 176, 0, 0.4); color: var(--amber); }}
+  .proof-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }}
+  .kv-list {{ margin: 6px 0 0; font-family: var(--mono); font-size: 11.5px; }}
+  .kv-row {{ display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-bottom: 1px dashed rgba(43, 56, 71, 0.45); }}
+  .kv-row:last-child {{ border-bottom: none; }}
+  .kv-k {{ color: var(--muted); flex: 0 0 auto; }}
+  .kv-v {{ color: var(--text); text-align: right; word-break: break-all; }}
+  .table-wrap {{ overflow-x: auto; margin-top: 10px; }}
+  table.data-table {{
+    width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px;
+  }}
+  table.data-table th {{
+    text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border-hi);
+    color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+    white-space: nowrap;
+  }}
+  table.data-table td {{
+    padding: 9px 10px; border-bottom: 1px solid rgba(30, 38, 48, 0.7);
+    vertical-align: middle; white-space: nowrap;
+  }}
+  table.data-table tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
+  .status-pill {{
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10.5px;
+    font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+  }}
+  .status-pill.active {{ background: var(--phosphor-dim); color: var(--phosphor); border: 1px solid rgba(0, 255, 102, 0.4); }}
+  .status-pill.unbonding {{ background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(255, 176, 0, 0.4); }}
+  .status-pill.slashed {{ background: rgba(255, 59, 92, 0.14); color: #ff8095; border: 1px solid rgba(255, 59, 92, 0.45); }}
+  .status-pill.inactive {{ background: var(--surface-2); color: var(--muted); border: 1px solid var(--border-hi); }}
+  .feed-tag {{
+    display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 10.5px;
+    background: var(--surface-2); border: 1px solid var(--border-hi); color: var(--amber);
+  }}
+  .pinned-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; margin-bottom: 14px; }}
+  .pinned-card {{
+    background: linear-gradient(135deg, rgba(0, 255, 102, 0.06), rgba(255, 176, 0, 0.04));
+    border: 1px solid rgba(0, 255, 102, 0.28); border-radius: 8px; padding: 12px 14px;
+  }}
+  .btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
 </style>
 </head>
 <body>
@@ -213,13 +292,15 @@ pub fn render_landing_html(state: &AppState) -> String {
       <span>DAUNTLESS // COMPUTE</span>
     </div>
     <nav class="nav-links">
+      <a href="#playground">Free Demo</a>
+      <a href="#network">GPU Network</a>
+      <a href="#proofs">Mainnet Proofs</a>
       <a href="#credits">Pay With SOL</a>
       <a href="#quickstart">API Quickstart</a>
-      <a href="#verify">Verify Receipts</a>
       <a href="#operators">Run a GPU Node</a>
       <a href="/health">/health</a>
-      <a href="/v1/node-info">/v1/node-info</a>
-      <a href="/v1/credits/quote">/v1/credits/quote</a>
+      <a href="/v1/network/nodes">/v1/network/nodes</a>
+      <a href="/v1/network/proofs">/v1/network/proofs</a>
       <a href="https://github.com/legend-2134/dauntless" target="_blank" rel="noopener">GitHub</a>
     </nav>
   </header>
@@ -263,6 +344,130 @@ pub fn render_landing_html(state: &AppState) -> String {
       <div class="stat-label">Uptime &amp; Traffic</div>
       <div class="stat-val" id="stat-uptime">{uptime_secs}s</div>
       <div class="stat-sub" id="stat-reqs">{requests_served} requests served · auto-refresh 10s</div>
+    </div>
+  </section>
+
+  <section class="section featured" id="playground">
+    <div class="section-head">
+      <h2>Test Live on RTX 3090 (Free Demo)</h2>
+      <span class="section-meta">No API key · 3 free calls / rolling hour · Live {active_model} + 64-tile ComputeCourt proof</span>
+    </div>
+    <p class="small-muted">
+      Don't take anyone's word for it — fire a live prompt directly at Genesis Node #1 right now. Every demo call runs
+      <code class="mono">{active_model}</code> on the RTX 3090, executes the fused <code class="mono">cuda-sm86</code> CUDA Graph
+      <code class="mono">DAUNTLESS_CC_R01</code> commitment, signs it with the bonded node's Ed25519 key, and returns a real
+      Tile-0 <code class="mono">ComputeCourt</code> Merkle proof.
+    </p>
+    <div class="chip-row" aria-label="Preset Demo Prompts">
+      <button class="chip" type="button" data-demo-chip="Explain Solana ComputeCourt optimistic slashing in 2 crisp sentences.">Explain ComputeCourt slashing</button>
+      <button class="chip" type="button" data-demo-chip="Why is deterministic integer Q4_K inference required for on-chain dispute proofs?">Why deterministic integer Q4_K?</button>
+      <button class="chip" type="button" data-demo-chip="Write a 3-line cyberpunk haiku about an RTX 3090 proving math on Solana.">RTX 3090 Solana haiku</button>
+    </div>
+    <textarea id="demo-prompt" class="demo-input" maxlength="500" placeholder="Type any prompt (max 500 chars) and run live verifiable inference on RTX 3090..."></textarea>
+    <div class="demo-controls">
+      <span class="demo-meta"><span id="demo-char-count">0</span> / 500 chars · max 64 output tokens · <span id="demo-remaining">3 free calls / hr per IP</span></span>
+      <button class="btn" id="btn-demo-run" type="button">Run Live on RTX 3090</button>
+    </div>
+    <div id="demo-err" class="out-box"></div>
+    <div id="demo-result" class="demo-result">
+      <div class="stat-label" style="margin-bottom: 6px;">Live {active_model} Reply</div>
+      <div id="demo-reply" class="demo-reply"></div>
+      <div class="demo-kpis">
+        <span class="kpi-pill green" id="demo-kpi-wall">wall: -- ms</span>
+        <span class="kpi-pill" id="demo-kpi-backend">backend: --</span>
+        <span class="kpi-pill" id="demo-kpi-tokens">tokens: --</span>
+        <span class="kpi-pill amber" id="demo-kpi-rem">remaining: -- / 3</span>
+      </div>
+      <div class="proof-grid">
+        <div class="chain-card">
+          <div class="k">Ed25519 DAUNTLESS_CC_R01 Receipt</div>
+          <div class="kv-list">
+            <div class="kv-row"><span class="kv-k">Ed25519 Sig</span><span class="kv-v" id="demo-sig">--</span></div>
+            <div class="kv-row"><span class="kv-k">Merkle Root</span><span class="kv-v" id="demo-root">--</span></div>
+            <div class="kv-row"><span class="kv-k">Session ID</span><span class="kv-v" id="demo-sid">--</span></div>
+            <div class="kv-row"><span class="kv-k">Tiles Committed</span><span class="kv-v" id="demo-tiles">--</span></div>
+          </div>
+        </div>
+        <div class="chain-card">
+          <div class="k">Sample ComputeCourt Merkle Proof (Tile #0)</div>
+          <div class="kv-list">
+            <div class="kv-row"><span class="kv-k">global_tile_idx</span><span class="kv-v" id="demo-tile-idx">0</span></div>
+            <div class="kv-row"><span class="kv-k">proof_depth</span><span class="kv-v" id="demo-tile-depth">--</span></div>
+            <div class="kv-row"><span class="kv-k">resolve_ix_bytes</span><span class="kv-v" id="demo-tile-ix">--</span></div>
+            <div class="kv-row"><span class="kv-k">leaf_hash_hex</span><span class="kv-v" id="demo-tile-leaf">--</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="network">
+    <div class="section-head">
+      <h2>Live Bonded GPU Network (On-Chain)</h2>
+      <span class="section-meta" id="network-meta">Synced from Solana ComputeCourt · cached 60s</span>
+    </div>
+    <div class="demo-kpis" style="margin-top: 0;">
+      <span class="kpi-pill green" id="net-kpi-active">Active Nodes: --</span>
+      <span class="kpi-pill" id="net-kpi-total">Total Bonded: --</span>
+      <span class="kpi-pill amber" id="net-kpi-sol">Total Stake: -- SOL</span>
+      <span class="kpi-pill" id="net-kpi-slashes">Total Slashes: --</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" aria-label="On-Chain Bonded GPU Nodes">
+        <thead>
+          <tr>
+            <th>Node Bond PDA</th>
+            <th>Node Identity</th>
+            <th>Status</th>
+            <th>Bond (SOL)</th>
+            <th>Locked</th>
+            <th>Disputes</th>
+            <th>Slashes</th>
+          </tr>
+        </thead>
+        <tbody id="network-tbody">
+          <tr><td colspan="7" style="color: var(--muted);">Loading live on-chain NodeBondAccounts from Solana...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="proofs">
+    <div class="section-head">
+      <h2>Live Solana Mainnet Proof Feed</h2>
+      <span class="section-meta" id="proofs-meta">PropAMM · ComputeCourt · Neural Vault · cached 30s</span>
+    </div>
+    <div class="pinned-grid" id="pinned-proofs-grid">
+      <div class="pinned-card">
+        <div class="k" style="font-family:var(--mono);font-size:11px;color:var(--phosphor);">PINNED LANDMARK // INFERSYNC IN-VM sBPFv3 (227,770 CUs)</div>
+        <div class="v" style="font-family:var(--mono);font-size:12px;margin-top:4px;word-break:break-all;">4z9XkGGGv8LsvbU13q9mJyQDmSbhvMuzKHPQpttr1P5Q31v3pNKQGo2TXbFNL5U8excGidq2NyyrYbxfdmfuxm27</div>
+        <div class="actions" style="margin-top:8px;font-family:var(--mono);font-size:11px;">
+          <a href="https://solscan.io/tx/4z9XkGGGv8LsvbU13q9mJyQDmSbhvMuzKHPQpttr1P5Q31v3pNKQGo2TXbFNL5U8excGidq2NyyrYbxfdmfuxm27" target="_blank" rel="noopener">Inspect on Solscan &rarr;</a>
+        </div>
+      </div>
+      <div class="pinned-card">
+        <div class="k" style="font-family:var(--mono);font-size:11px;color:var(--amber);">PINNED LANDMARK // FROZEN ARK #0001 MANIFEST FINALIZE</div>
+        <div class="v" style="font-family:var(--mono);font-size:12px;margin-top:4px;word-break:break-all;">4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3</div>
+        <div class="actions" style="margin-top:8px;font-family:var(--mono);font-size:11px;">
+          <a href="https://solscan.io/tx/4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3" target="_blank" rel="noopener">Inspect on Solscan &rarr;</a>
+        </div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" aria-label="Live Solana Mainnet Proof Transactions">
+        <thead>
+          <tr>
+            <th>Contract</th>
+            <th>Transaction Signature</th>
+            <th>Slot</th>
+            <th>Timestamp (UTC)</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody id="proofs-tbody">
+          <tr><td colspan="5" style="color: var(--muted);">Loading live Solana Mainnet transactions...</td></tr>
+        </tbody>
+      </table>
     </div>
   </section>
 
@@ -483,8 +688,15 @@ curl -sS -X POST https://compute.dauntless.rip/v1/dispute/tile-proof \
 
     <div class="code-wrap" style="margin-top: 14px;">
       <button class="copy-btn" data-copy-target="code-op">Copy</button>
-      <pre id="code-op"># 1. Clone &amp; build
+      <pre id="code-op"># Fast path: One-command GPU operator installer (checks GPU/nvcc/cargo/solana,
+# builds libvminfer_int_tile.so + dauntless-compute-node, generates systemd unit,
+# and prints safe 0.10 SOL RegisterNode command — NEVER auto-spends SOL):
 git clone https://github.com/legend-2134/dauntless.git &amp;&amp; cd dauntless
+./scripts/join-dauntless-compute.sh
+
+# Or run the 3 steps explicitly:
+# 1. Build CUDA tile kernel + release node binary
+./scripts/build-cuda-kernel.sh
 cargo build --release -p unbound-compute-node
 
 # 2. Bond 0.10 SOL via ComputeCourt RegisterNode (Solana Mainnet)
@@ -689,8 +901,285 @@ cargo build --release -p unbound-compute-node
     }}
   }});
 
+  function shortKey(s, head, tail) {{
+    s = String(s || "");
+    head = head || 8;
+    tail = tail || 6;
+    if (s.length <= head + tail + 3) return s;
+    return s.slice(0, head) + "..." + s.slice(-tail);
+  }}
+
+  function fmtSol(lamports) {{
+    return (Number(lamports || 0) / 1e9).toFixed(4);
+  }}
+
+  function fmtUtc(unixSecs) {{
+    if (!unixSecs) return "--";
+    return new Date(Number(unixSecs) * 1000).toISOString().replace("T", " ").slice(0, 19) + "Z";
+  }}
+
+  function makeLink(href, text) {{
+    const a = document.createElement("a");
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.textContent = text;
+    return a;
+  }}
+
+  async function runDemoPlayground(customPrompt) {{
+    const input = document.getElementById("demo-prompt");
+    const btn = document.getElementById("btn-demo-run");
+    const errBox = document.getElementById("demo-err");
+    const resultBox = document.getElementById("demo-result");
+    const prompt = (typeof customPrompt === "string" ? customPrompt : input.value).trim();
+    if (!prompt) {{
+      errBox.className = "out-box err";
+      errBox.textContent = "Enter a prompt (1-500 chars) or click one of the preset chips above.";
+      return;
+    }}
+    if (prompt.length > 500) {{
+      errBox.className = "out-box err";
+      errBox.textContent = "Prompt must be 500 characters or fewer.";
+      return;
+    }}
+    errBox.className = "out-box ok";
+    errBox.textContent = "Running live on RTX 3090 + generating 64-tile CUDA Graph DAUNTLESS_CC_R01 receipt & Tile-0 Merkle proof...";
+    btn.disabled = true;
+    btn.textContent = "Running on RTX 3090...";
+    try {{
+      const res = await fetch("/v1/demo/chat", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ prompt: prompt }})
+      }});
+      const data = await res.json();
+      if (!res.ok) {{
+        errBox.className = "out-box err";
+        if (res.status === 429 && data.retry_after_secs) {{
+          errBox.textContent = "Rate limit reached (3 free calls/hr). Retry in " + fmtUptime(data.retry_after_secs) + " or mint an instant SOL API key below.";
+        }} else {{
+          errBox.textContent = "Demo error (" + res.status + "): " + (data.error || JSON.stringify(data));
+        }}
+        return;
+      }}
+      errBox.className = "out-box";
+      errBox.textContent = "";
+      resultBox.className = "demo-result visible";
+
+      const receipt = data.dauntless_receipt || {{}};
+      const proof = data.sample_tile_proof || {{}};
+      const usage = data.usage || {{}};
+
+      document.getElementById("demo-reply").textContent = data.reply || "(empty reply)";
+      document.getElementById("demo-kpi-wall").textContent = "wall: " + fmtNum(data.wall_ms) + " ms";
+      document.getElementById("demo-kpi-backend").textContent = "backend: " + (receipt.backend || "unknown");
+      document.getElementById("demo-kpi-tokens").textContent =
+        "tokens: " + fmtNum(usage.completion_tokens || 0) + " out (" + fmtNum(usage.total_tokens || 0) + " total)";
+      document.getElementById("demo-kpi-rem").textContent =
+        "remaining: " + (typeof data.remaining_demo_calls === "number" ? data.remaining_demo_calls : "?") + " / 3 this hr";
+      document.getElementById("demo-remaining").textContent =
+        (typeof data.remaining_demo_calls === "number" ? data.remaining_demo_calls : "?") + " / 3 free calls remaining this hour";
+
+      document.getElementById("demo-sig").textContent = shortKey(receipt.receipt_sig_hex || "--", 18, 12);
+      document.getElementById("demo-sig").title = receipt.receipt_sig_hex || "";
+      document.getElementById("demo-root").textContent = shortKey(receipt.layer_merkle_root || "--", 18, 12);
+      document.getElementById("demo-root").title = receipt.layer_merkle_root || "";
+      document.getElementById("demo-sid").textContent = shortKey(receipt.session_id || "--", 18, 12);
+      document.getElementById("demo-sid").title = receipt.session_id || "";
+      document.getElementById("demo-tiles").textContent = String(receipt.verified_tiles || 64) + " Q4_K tiles";
+
+      document.getElementById("demo-tile-idx").textContent = String(proof.global_tile_idx ?? 0);
+      document.getElementById("demo-tile-depth").textContent = String(proof.proof_depth ?? 6) + " (64-tile binary Merkle tree)";
+      document.getElementById("demo-tile-ix").textContent = fmtNum(proof.resolve_ix_bytes || 0) + " bytes";
+      document.getElementById("demo-tile-leaf").textContent = shortKey(proof.leaf_hash_hex || "--", 18, 12);
+      document.getElementById("demo-tile-leaf").title = proof.leaf_hash_hex || "";
+    }} catch (e) {{
+      errBox.className = "out-box err";
+      errBox.textContent = "Network error while calling /v1/demo/chat.";
+    }} finally {{
+      btn.disabled = false;
+      btn.textContent = "Run Live on RTX 3090";
+    }}
+  }}
+
+  async function refreshNetworkNodes() {{
+    const tbody = document.getElementById("network-tbody");
+    try {{
+      const res = await fetch("/v1/network/nodes", {{ cache: "no-store" }});
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      document.getElementById("net-kpi-active").textContent = "Active Nodes: " + fmtNum(data.active_nodes);
+      document.getElementById("net-kpi-total").textContent = "Total Bonded: " + fmtNum(data.total_nodes);
+      document.getElementById("net-kpi-sol").textContent = "Total Stake: " + fmtSol(data.total_bonded_lamports) + " SOL";
+      document.getElementById("net-kpi-slashes").textContent = "Total Slashes: " + fmtNum(data.total_slashed_count);
+      document.getElementById("network-meta").textContent =
+        "Program " + shortKey(data.program_id, 6, 4) + " · cached " + fmtUtc(data.cached_at_unix);
+
+      tbody.textContent = "";
+      const nodes = data.nodes || [];
+      if (!nodes.length) {{
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.style.color = "var(--muted)";
+        td.textContent = "No bonded NodeBondAccounts found yet for this program.";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }}
+      nodes.forEach(function (n) {{
+        const tr = document.createElement("tr");
+
+        const tdPda = document.createElement("td");
+        tdPda.appendChild(makeLink("https://solscan.io/account/" + encodeURIComponent(n.pda), shortKey(n.pda, 8, 6)));
+        tdPda.title = n.pda;
+        tr.appendChild(tdPda);
+
+        const tdNode = document.createElement("td");
+        tdNode.appendChild(makeLink("https://solscan.io/account/" + encodeURIComponent(n.node_pubkey), shortKey(n.node_pubkey, 8, 6)));
+        tdNode.title = n.node_pubkey;
+        tr.appendChild(tdNode);
+
+        const tdSt = document.createElement("td");
+        const st = String(n.status || "unknown").toLowerCase();
+        const pill = document.createElement("span");
+        pill.className = "status-pill " + (["active", "unbonding", "slashed"].includes(st) ? st : "inactive");
+        pill.textContent = st;
+        tdSt.appendChild(pill);
+        tr.appendChild(tdSt);
+
+        const tdBond = document.createElement("td");
+        tdBond.textContent = fmtSol(n.bond_lamports) + " SOL";
+        tdBond.title = fmtNum(n.bond_lamports) + " lamports";
+        tr.appendChild(tdBond);
+
+        const tdLocked = document.createElement("td");
+        tdLocked.textContent = fmtSol(n.locked_bond_lamports) + " SOL";
+        tr.appendChild(tdLocked);
+
+        const tdDisp = document.createElement("td");
+        tdDisp.textContent = fmtNum(n.active_disputes);
+        tr.appendChild(tdDisp);
+
+        const tdSlash = document.createElement("td");
+        tdSlash.textContent = fmtNum(n.slashed_count);
+        tr.appendChild(tdSlash);
+
+        tbody.appendChild(tr);
+      }});
+    }} catch (e) {{
+      tbody.textContent = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.style.color = "var(--muted)";
+      td.textContent = "Unable to load on-chain bonded GPU directory right now; retrying automatically.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }}
+  }}
+
+  async function refreshNetworkProofs() {{
+    const tbody = document.getElementById("proofs-tbody");
+    try {{
+      const res = await fetch("/v1/network/proofs", {{ cache: "no-store" }});
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      document.getElementById("proofs-meta").textContent =
+        "PropAMM · ComputeCourt · Neural Vault · synced " + fmtUtc(data.cached_at_unix);
+
+      tbody.textContent = "";
+      const txs = data.recent_transactions || [];
+      if (!txs.length) {{
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.style.color = "var(--muted)";
+        td.textContent = "Waiting for recent Solana Mainnet signatures (pinned landmark proofs above remain verifiable 24/7).";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }}
+      txs.forEach(function (tx) {{
+        const tr = document.createElement("tr");
+
+        const tdFeed = document.createElement("td");
+        const tag = document.createElement("span");
+        tag.className = "feed-tag";
+        tag.textContent = tx.feed_label || tx.feed_id;
+        tdFeed.appendChild(tag);
+        tr.appendChild(tdFeed);
+
+        const tdSig = document.createElement("td");
+        tdSig.appendChild(makeLink(tx.solscan_url || ("https://solscan.io/tx/" + encodeURIComponent(tx.signature)), shortKey(tx.signature, 12, 8)));
+        tdSig.title = tx.signature;
+        tr.appendChild(tdSig);
+
+        const tdSlot = document.createElement("td");
+        tdSlot.textContent = fmtNum(tx.slot);
+        tr.appendChild(tdSlot);
+
+        const tdTime = document.createElement("td");
+        tdTime.textContent = fmtUtc(tx.block_time);
+        tr.appendChild(tdTime);
+
+        const tdOk = document.createElement("td");
+        const pill = document.createElement("span");
+        pill.className = "status-pill " + (tx.ok ? "active" : "slashed");
+        pill.textContent = tx.ok ? "OK" : "ERR";
+        tdOk.appendChild(pill);
+        tr.appendChild(tdOk);
+
+        tbody.appendChild(tr);
+      }});
+    }} catch (e) {{
+      tbody.textContent = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.style.color = "var(--muted)";
+      td.textContent = "Unable to refresh live Mainnet proof feed right now; retrying automatically.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }}
+  }}
+
+  const demoInput = document.getElementById("demo-prompt");
+  const demoCounter = document.getElementById("demo-char-count");
+  if (demoInput && demoCounter) {{
+    demoInput.addEventListener("input", function () {{
+      demoCounter.textContent = String(demoInput.value.length);
+    }});
+    demoInput.addEventListener("keydown", function (ev) {{
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {{
+        runDemoPlayground();
+      }}
+    }});
+  }}
+
+  document.querySelectorAll("[data-demo-chip]").forEach(function (chip) {{
+    chip.addEventListener("click", function () {{
+      const txt = chip.getAttribute("data-demo-chip") || "";
+      if (demoInput) {{
+        demoInput.value = txt;
+        if (demoCounter) demoCounter.textContent = String(txt.length);
+      }}
+      runDemoPlayground(txt);
+    }});
+  }});
+
+  const demoBtn = document.getElementById("btn-demo-run");
+  if (demoBtn) {{
+    demoBtn.addEventListener("click", function () {{ runDemoPlayground(); }});
+  }}
+
   refreshLive();
+  refreshNetworkNodes();
+  refreshNetworkProofs();
   setInterval(refreshLive, 10000);
+  setInterval(refreshNetworkNodes, 60000);
+  setInterval(refreshNetworkProofs, 30000);
 }})();
 </script>
 </body>
