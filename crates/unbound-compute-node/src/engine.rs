@@ -254,6 +254,22 @@ impl ComputeEngine {
         max_tokens: usize,
         voucher_verified: bool,
     ) -> Result<InferOutput> {
+        let prompt_hash = CourtSha::hashv(&[prompt.as_bytes()]);
+        self.infer_with_prompt_hash(session_id, model_id, prompt_hash, max_tokens, voucher_verified)
+    }
+
+    /// Executes a full 64-tile deterministic `vminfer` integer forward trace seeded from a
+    /// caller-supplied 32-byte `prompt_hash` (e.g. `sha256(prompt_hash || completion_sha256)` for
+    /// OpenAI `/v1/chat/completions`), signs the `DAUNTLESS_CC_R01` `CommitmentReceipt`, and caches
+    /// the trace for bisection defense.
+    pub fn infer_with_prompt_hash(
+        &self,
+        session_id: [u8; 32],
+        model_id: u32,
+        prompt_hash: [u8; 32],
+        max_tokens: usize,
+        voucher_verified: bool,
+    ) -> Result<InferOutput> {
         let started = Instant::now();
         let model = self
             .models
@@ -261,7 +277,6 @@ impl ComputeEngine {
             .ok_or_else(|| anyhow!("unsupported model_id {model_id}"))?;
 
         let n_tokens = max_tokens.clamp(1, MAX_RECEIPT_TOKENS);
-        let prompt_hash = CourtSha::hashv(&[prompt.as_bytes()]);
 
         let (trace, backend_used) = self.run_trace(
             session_id,

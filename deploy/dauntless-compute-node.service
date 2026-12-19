@@ -10,11 +10,18 @@
 #   #   DAUNTLESS_LISTEN=0.0.0.0:8420
 #   #   DAUNTLESS_CUDA_DEVICE=0
 #   #   DAUNTLESS_LAMPORTS_PER_TOKEN=1000
+#   #   COMPUTE_LLAMA_SERVER=http://127.0.0.1:8081
+#   #   COMPUTE_LLAMA_MODEL=unbound-35b-q4_k_m
+#   #   COMPUTE_MAX_CONCURRENT_CHAT=2
+#   #   COMPUTE_MAX_CHAT_TOKENS=1024
+#   #   COMPUTE_API_KEYS_FILE=/home/qwen/.config/solana/dauntless-compute/api-keys.txt
+#   #   COMPUTE_REQUIRE_PAYMENT=1
+#   #   COMPUTE_CORS_ORIGINS=https://dauntless.rip,https://www.dauntless.rip,http://localhost:3000
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now dauntless-compute-node.service
 
 [Unit]
-Description=Dauntless Compute Genesis Node #1 (Verifiable vminfer Inference & ComputeCourt Defender)
+Description=Dauntless Compute Genesis Node #1 (Verifiable OpenAI GPU API & ComputeCourt Defender)
 After=network-online.target
 Wants=network-online.target
 
@@ -23,6 +30,11 @@ Type=simple
 WorkingDirectory=%h/builds/dauntless-compute
 Environment=RUST_LOG=info
 Environment=CUDA_VISIBLE_DEVICES=0
+Environment=COMPUTE_LLAMA_SERVER=http://127.0.0.1:8081
+Environment=COMPUTE_LLAMA_MODEL=unbound-35b-q4_k_m
+Environment=COMPUTE_MAX_CONCURRENT_CHAT=2
+Environment=COMPUTE_MAX_CHAT_TOKENS=1024
+Environment=COMPUTE_REQUIRE_PAYMENT=1
 EnvironmentFile=%h/.config/solana/dauntless-compute/node.env
 ExecStart=%h/builds/dauntless-compute/target/release/dauntless-compute-node serve \
   --cuda-lib %h/builds/dauntless-compute/target/cuda/libvminfer_int_tile.so

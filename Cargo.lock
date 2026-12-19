@@ -5954,6 +5954,7 @@ dependencies = [
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",
+ "subtle",
  "tokio",
  "tower-http",
  "tracing",

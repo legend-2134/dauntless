@@ -1,6 +1,8 @@
 //! Production Axum HTTP API for Genesis Node #1 (`dauntless-compute-node`):
 //! - `GET /health`
 //! - `GET /v1/node-info`
+//! - `GET /v1/models`
+//! - `POST /v1/chat/completions` (OpenAI-compatible verifiable GPU API backed by local `llama-server` + RTX 3090 `ComputeCourt` receipts)
 //! - `POST /v1/infer`
 //! - `POST /v1/dispute/midpoint`
 //! - `POST /v1/dispute/tile-proof`
@@ -8,21 +10,28 @@
 use crate::cuda_ffi::GpuStatus;
 use crate::engine::{ComputeEngine, ModelInfo};
 use crate::solana_ops::{fetch_node_bond_status, BondStatusSummary};
+use anyhow::{Context, Result as AnyResult};
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose, Engine as _};
 use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use solana_address::Address;
+use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
-use tower_http::cors::{Any, CorsLayer};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subtle::{Choice, ConstantTimeEq};
+use tokio::sync::Semaphore;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use unbound_common::vminfer::engine::Sha;
 use unbound_compute_court_prog::{
     processor::CourtSha,
@@ -36,21 +45,94 @@ use unbound_compute_court_prog::{
     watchtower::{find_node_pda, SignedChunkVoucher},
 };
 
+pub const HEADER_VOUCHER: &str = "x-dauntless-voucher";
+pub const HEADER_RECEIPT_SIG: &str = "x-dauntless-receipt-sig";
+pub const HEADER_SESSION_ID: &str = "x-dauntless-session-id";
+pub const HEADER_PROGRAM_ID: &str = "x-dauntless-program-id";
+
+pub const DEFAULT_CORS_ORIGINS: &str =
+    "https://dauntless.rip,https://www.dauntless.rip,http://localhost:3000";
+pub const DEFAULT_LLAMA_MODEL: &str = "unbound-35b-q4_k_m";
+pub const DEFAULT_MAX_CONCURRENT_CHAT: usize = 2;
+pub const DEFAULT_MAX_CHAT_TOKENS: usize = 1024;
+const DEFAULT_CHAT_REQUEST_MAX_TOKENS: usize = 256;
+const CHAT_COMMITMENT_MODEL_ID: u32 = 1;
+
 pub struct NodeConfig {
     pub node_name: String,
     pub program_id: Address,
     pub lamports_per_token: u64,
     /// Optional Solana JSON-RPC URL for live bond status queries (NEVER logged or returned).
     pub rpc_url: Option<String>,
+    /// Optional local `llama-server` base URL (e.g. `http://127.0.0.1:8081`).
+    pub llama_server: Option<String>,
+    /// Public OpenAI model identifier advertised when `llama_server` is configured.
+    pub llama_model_name: String,
+    /// Maximum concurrent `/v1/chat/completions` requests forwarded to `llama-server`.
+    pub max_concurrent_chat: usize,
+    /// Upper clamp for `max_tokens` on `/v1/chat/completions`.
+    pub max_chat_tokens: usize,
+    /// Valid bearer API keys loaded from `--api-keys-file` (NEVER logged or returned).
+    pub api_keys: Vec<String>,
+    /// When true, `/v1/infer` and `/v1/chat/completions` require a valid Bearer API key or signed `ChunkVoucher`.
+    pub require_payment: bool,
+    /// Allowed CORS origins.
+    pub cors_origins: Vec<String>,
+}
+
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("node_name", &self.node_name)
+            .field("program_id", &self.program_id)
+            .field("lamports_per_token", &self.lamports_per_token)
+            .field("rpc_url_configured", &self.rpc_url.is_some())
+            .field("llama_server_configured", &self.llama_server.is_some())
+            .field("llama_model_name", &self.llama_model_name)
+            .field("max_concurrent_chat", &self.max_concurrent_chat)
+            .field("max_chat_tokens", &self.max_chat_tokens)
+            .field("api_keys_count", &self.api_keys.len())
+            .field("require_payment", &self.require_payment)
+            .field("cors_origins", &self.cors_origins)
+            .finish()
+    }
+}
+
+/// Parses a comma-separated list of CORS origins, trimming whitespace and skipping empty entries.
+pub fn parse_cors_origins(csv: &str) -> Vec<String> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Loads bearer API keys from a file (one key per line; blank lines and `#` comments ignored).
+/// Key values are never logged.
+pub fn load_api_keys_file(path: &Path) -> AnyResult<Vec<String>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read api keys file {}", path.display()))?;
+    let mut keys = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        keys.push(trimmed.to_string());
+    }
+    Ok(keys)
 }
 
 pub struct AppState {
     pub config: NodeConfig,
     pub engine: ComputeEngine,
     pub http: Client,
+    pub llama_http: Client,
+    pub chat_semaphore: Arc<Semaphore>,
     pub node_address: Address,
     pub node_bond_pda: Address,
     pub node_bond_bump: u8,
+    pub started_unix: u64,
 }
 
 impl AppState {
@@ -62,26 +144,63 @@ impl AppState {
             .timeout(Duration::from_secs(3))
             .build()
             .expect("reqwest client");
+        let llama_http = Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .expect("llama reqwest client");
+        let chat_semaphore = Arc::new(Semaphore::new(config.max_concurrent_chat.max(1)));
+        let started_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         Self {
             config,
             engine,
             http,
+            llama_http,
+            chat_semaphore,
             node_address,
             node_bond_pda,
             node_bond_bump,
+            started_unix,
         }
     }
 }
 
+fn build_cors_layer(origins: &[String]) -> CorsLayer {
+    let allow_origin = if origins.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        let parsed: Vec<HeaderValue> = origins
+            .iter()
+            .filter_map(|o| HeaderValue::from_str(o).ok())
+            .collect();
+        AllowOrigin::list(parsed)
+    };
+
+    CorsLayer::new()
+        .allow_origin(allow_origin)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static(HEADER_VOUCHER),
+        ])
+        .expose_headers([
+            HeaderName::from_static(HEADER_RECEIPT_SIG),
+            HeaderName::from_static(HEADER_SESSION_ID),
+            HeaderName::from_static(HEADER_PROGRAM_ID),
+        ])
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = build_cors_layer(&state.config.cors_origins);
 
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/node-info", get(node_info_handler))
+        .route("/v1/models", get(models_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/infer", post(infer_handler))
         .route("/v1/dispute/midpoint", post(dispute_midpoint_handler))
         .route("/v1/dispute/tile-proof", post(dispute_tile_proof_handler))
@@ -92,41 +211,255 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
-    message: String,
+    body: Value,
 }
 
 impl ApiError {
     fn bad_request(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
-            message: msg.into(),
+            body: json!({ "error": msg.into() }),
         }
     }
 
     fn not_found(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
-            message: msg.into(),
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
+    fn too_many_requests(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
+    fn bad_gateway(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
+    fn gateway_timeout(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
+    fn service_unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: json!({ "error": msg.into() }),
         }
     }
 
     fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: msg.into(),
+            body: json!({ "error": msg.into() }),
+        }
+    }
+
+    fn payment_required(state: &AppState, max_tokens: usize, detail: impl Into<String>) -> Self {
+        let required_lamports = (max_tokens as u64).saturating_mul(state.config.lamports_per_token);
+        Self {
+            status: StatusCode::PAYMENT_REQUIRED,
+            body: json!({
+                "error": {
+                    "message": detail.into(),
+                    "type": "payment_required",
+                    "code": "payment_required"
+                },
+                "lamports_per_token": state.config.lamports_per_token,
+                "required_lamports": required_lamports,
+                "max_tokens": max_tokens,
+                "node_pubkey": state.node_address.to_string(),
+                "program_id": state.config.program_id.to_string(),
+                "node_bond_pda": state.node_bond_pda.to_string(),
+                "accepted_headers": [
+                    "Authorization: Bearer <key>",
+                    "X-Dauntless-Voucher: <base64-json DAUNTLESS_CC_V01 ChunkVoucher>"
+                ],
+                "accepted_body_field": "chunk_voucher"
+            }),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(serde_json::json!({
-                "error": self.message,
-            })),
-        )
-            .into_response()
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+// ============================================================================
+// Payment / Auth Gate
+// ============================================================================
+
+struct AuthOutcome {
+    voucher_verified: bool,
+    voucher_session_id: Option<[u8; 32]>,
+}
+
+struct VerifiedVoucher {
+    session_id: [u8; 32],
+    cumulative_lamports: u64,
+}
+
+fn check_bearer_auth(headers: &HeaderMap, api_keys: &[String]) -> bool {
+    if api_keys.is_empty() {
+        return false;
+    }
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(token) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let token_bytes = token.as_bytes();
+    let mut matched = Choice::from(0u8);
+    for key in api_keys {
+        matched |= token_bytes.ct_eq(key.as_bytes());
+    }
+    bool::from(matched)
+}
+
+fn decode_voucher_header(headers: &HeaderMap) -> Result<Option<ChunkVoucherInput>, String> {
+    let Some(val) = headers.get(HEADER_VOUCHER) else {
+        return Ok(None);
+    };
+    let raw = val
+        .to_str()
+        .map_err(|_| "X-Dauntless-Voucher header is not valid ASCII/UTF-8".to_string())?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let decoded = general_purpose::STANDARD
+        .decode(raw)
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(raw))
+        .or_else(|_| general_purpose::URL_SAFE.decode(raw))
+        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(raw))
+        .map_err(|_| "X-Dauntless-Voucher header is not valid base64".to_string())?;
+    let parsed: ChunkVoucherInput = serde_json::from_slice(&decoded)
+        .map_err(|e| format!("X-Dauntless-Voucher JSON decode failed: {e}"))?;
+    Ok(Some(parsed))
+}
+
+fn authorize_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    body_voucher: Option<&ChunkVoucherInput>,
+    req_session_id: Option<[u8; 32]>,
+    req_user_pubkey: Option<[u8; 32]>,
+    max_tokens: usize,
+) -> Result<AuthOutcome, ApiError> {
+    let bearer_ok = check_bearer_auth(headers, &state.config.api_keys);
+
+    let header_voucher = match decode_voucher_header(headers) {
+        Ok(v) => v,
+        Err(msg) => {
+            if state.config.require_payment && !bearer_ok {
+                return Err(ApiError::payment_required(state, max_tokens, msg));
+            }
+            return Err(ApiError::bad_request(msg));
+        }
+    };
+
+    let voucher_candidate = body_voucher.or(header_voucher.as_ref());
+    let required_lamports = (max_tokens as u64).saturating_mul(state.config.lamports_per_token);
+
+    if let Some(v_input) = voucher_candidate {
+        match verify_incoming_voucher(
+            v_input,
+            req_session_id,
+            &state.engine.node_pubkey_bytes(),
+            req_user_pubkey,
+        ) {
+            Ok(verified) => {
+                if bearer_ok {
+                    return Ok(AuthOutcome {
+                        voucher_verified: true,
+                        voucher_session_id: Some(verified.session_id),
+                    });
+                }
+                if state.config.require_payment && verified.cumulative_lamports < required_lamports
+                {
+                    return Err(ApiError::payment_required(
+                        state,
+                        max_tokens,
+                        format!(
+                            "insufficient chunk_voucher cumulative_lamports: got {}, need >= {} ({} tokens * {} lamports/token)",
+                            verified.cumulative_lamports,
+                            required_lamports,
+                            max_tokens,
+                            state.config.lamports_per_token
+                        ),
+                    ));
+                }
+                return Ok(AuthOutcome {
+                    voucher_verified: true,
+                    voucher_session_id: Some(verified.session_id),
+                });
+            }
+            Err(err_msg) => {
+                if state.config.require_payment && !bearer_ok {
+                    return Err(ApiError::payment_required(state, max_tokens, err_msg));
+                }
+                return Err(ApiError::bad_request(err_msg));
+            }
+        }
+    }
+
+    if bearer_ok {
+        return Ok(AuthOutcome {
+            voucher_verified: false,
+            voucher_session_id: None,
+        });
+    }
+
+    if state.config.require_payment {
+        return Err(ApiError::payment_required(
+            state,
+            max_tokens,
+            "payment or API key required: supply Authorization: Bearer <key> or a signed DAUNTLESS_CC_V01 ChunkVoucher via X-Dauntless-Voucher or chunk_voucher",
+        ));
+    }
+
+    Ok(AuthOutcome {
+        voucher_verified: false,
+        voucher_session_id: None,
+    })
+}
+
+fn attach_receipt_headers(
+    headers: &mut HeaderMap,
+    receipt_sig_hex: &str,
+    session_id_hex: &str,
+    program_id: &Address,
+) {
+    if let Ok(v) = HeaderValue::from_str(receipt_sig_hex) {
+        headers.insert(HeaderName::from_static(HEADER_RECEIPT_SIG), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(session_id_hex) {
+        headers.insert(HeaderName::from_static(HEADER_SESSION_ID), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&program_id.to_string()) {
+        headers.insert(HeaderName::from_static(HEADER_PROGRAM_ID), v);
     }
 }
 
@@ -144,6 +477,8 @@ struct HealthResponse {
     gpu: GpuStatus,
     active_sessions: usize,
     bond_status: BondStatusSummary,
+    llama_upstream_configured: bool,
+    payment_gate_enabled: bool,
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -174,6 +509,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         gpu: state.engine.gpu_status().clone(),
         active_sessions: state.engine.active_sessions(),
         bond_status,
+        llama_upstream_configured: state.config.llama_server.is_some(),
+        payment_gate_enabled: state.config.require_payment,
     })
 }
 
@@ -211,6 +548,8 @@ struct NodeInfoResponse {
     pricing: PricingInfo,
     court_params: CourtParamsInfo,
     backend: String,
+    llama_upstream_configured: bool,
+    payment_gate_enabled: bool,
 }
 
 async fn node_info_handler(State(state): State<Arc<AppState>>) -> Json<NodeInfoResponse> {
@@ -237,7 +576,299 @@ async fn node_info_handler(State(state): State<Arc<AppState>>) -> Json<NodeInfoR
             unbond_cooldown_slots: UNBOND_COOLDOWN_SLOTS,
         },
         backend: state.engine.backend_name().to_string(),
+        llama_upstream_configured: state.config.llama_server.is_some(),
+        payment_gate_enabled: state.config.require_payment,
     })
+}
+
+// ============================================================================
+// GET /v1/models
+// ============================================================================
+
+#[derive(Serialize)]
+struct OpenAiModelItem {
+    id: String,
+    object: &'static str,
+    created: u64,
+    owned_by: &'static str,
+    quantization: String,
+    verifiable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    court_model_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_weight_root_hex: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OpenAiModelsResponse {
+    object: &'static str,
+    data: Vec<OpenAiModelItem>,
+}
+
+async fn models_handler(State(state): State<Arc<AppState>>) -> Json<OpenAiModelsResponse> {
+    let mut data = Vec::new();
+    if state.config.llama_server.is_some() {
+        data.push(OpenAiModelItem {
+            id: state.config.llama_model_name.clone(),
+            object: "model",
+            created: state.started_unix,
+            owned_by: "dauntless-compute",
+            quantization: "Q4_K_M".to_string(),
+            verifiable: true,
+            court_model_id: Some(CHAT_COMMITMENT_MODEL_ID),
+            model_weight_root_hex: state
+                .engine
+                .get_model(CHAT_COMMITMENT_MODEL_ID)
+                .map(|m| m.info.model_weight_root_hex.clone()),
+        });
+    }
+    for m in state.engine.supported_models() {
+        data.push(OpenAiModelItem {
+            id: m.name,
+            object: "model",
+            created: state.started_unix,
+            owned_by: "dauntless-compute",
+            quantization: m.quantization,
+            verifiable: true,
+            court_model_id: Some(m.model_id),
+            model_weight_root_hex: Some(m.model_weight_root_hex),
+        });
+    }
+
+    Json(OpenAiModelsResponse {
+        object: "list",
+        data,
+    })
+}
+
+// ============================================================================
+// POST /v1/chat/completions
+// ============================================================================
+
+#[derive(Deserialize, Serialize, Clone)]
+struct ChatMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionsRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    user_pubkey: Option<String>,
+    #[serde(default)]
+    chunk_voucher: Option<ChunkVoucherInput>,
+}
+
+async fn chat_completions_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatCompletionsRequest>,
+) -> Result<Response, ApiError> {
+    let clamped_max_tokens = match req.max_tokens {
+        Some(0) => return Err(ApiError::bad_request("max_tokens must be >= 1")),
+        Some(n) => n.min(state.config.max_chat_tokens.max(1)),
+        None => DEFAULT_CHAT_REQUEST_MAX_TOKENS.min(state.config.max_chat_tokens.max(1)),
+    };
+
+    let req_session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_or_derive_32);
+
+    let req_user_pubkey = match req
+        .user_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => Some(parse_pubkey_32(u)?),
+        None => None,
+    };
+
+    let auth = authorize_request(
+        &state,
+        &headers,
+        req.chunk_voucher.as_ref(),
+        req_session_id,
+        req_user_pubkey,
+        clamped_max_tokens,
+    )?;
+
+    if req.stream == Some(true) {
+        return Err(ApiError::bad_request(
+            "streaming not yet supported; set stream=false",
+        ));
+    }
+
+    if req.messages.is_empty() {
+        return Err(ApiError::bad_request("messages must not be empty"));
+    }
+
+    let llama_server = state.config.llama_server.as_deref().ok_or_else(|| {
+        ApiError::service_unavailable("chat completions upstream (--llama-server) is not configured")
+    })?;
+
+    let _permit = state.chat_semaphore.try_acquire().map_err(|_| {
+        ApiError::too_many_requests("all chat inference slots are currently busy; retry shortly")
+    })?;
+
+    let canonical_messages_val = serde_json::to_value(&req.messages)
+        .map_err(|e| ApiError::internal(format!("failed to build upstream messages: {e}")))?;
+    let canonical_messages_json = serde_json::to_vec(&canonical_messages_val)
+        .map_err(|e| ApiError::internal(format!("failed to serialize messages: {e}")))?;
+    let prompt_hash = CourtSha::hashv(&[&canonical_messages_json]);
+
+    let upstream_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&state.config.llama_model_name);
+
+    let mut upstream_body = serde_json::Map::new();
+    upstream_body.insert("model".to_string(), Value::String(upstream_model.to_string()));
+    upstream_body.insert("messages".to_string(), canonical_messages_val);
+    upstream_body.insert("max_tokens".to_string(), json!(clamped_max_tokens));
+    if let Some(t) = req.temperature {
+        upstream_body.insert("temperature".to_string(), json!(t));
+    }
+    if let Some(p) = req.top_p {
+        upstream_body.insert("top_p".to_string(), json!(p));
+    }
+    upstream_body.insert("stream".to_string(), Value::Bool(false));
+
+    let url = format!("{}/v1/chat/completions", llama_server.trim_end_matches('/'));
+    let upstream_resp = state
+        .llama_http
+        .post(&url)
+        .json(&Value::Object(upstream_body))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                ApiError::gateway_timeout("upstream inference server timed out after 90s")
+            } else {
+                ApiError::bad_gateway("upstream inference server unavailable")
+            }
+        })?;
+
+    if !upstream_resp.status().is_success() {
+        let code = upstream_resp.status().as_u16();
+        return Err(ApiError::bad_gateway(format!(
+            "upstream inference server returned HTTP {code}"
+        )));
+    }
+
+    let mut completion_json: Value = upstream_resp
+        .json()
+        .await
+        .map_err(|_| ApiError::bad_gateway("invalid JSON response from upstream inference server"))?;
+
+    let assistant_text = completion_json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+
+    let completion_sha256 = CourtSha::hashv(&[assistant_text.as_bytes()]);
+    let commitment_seed = CourtSha::hashv(&[&prompt_hash, &completion_sha256]);
+
+    let session_id = req_session_id
+        .or(auth.voucher_session_id)
+        .unwrap_or_else(|| {
+            let mut buf = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut buf);
+            buf
+        });
+
+    let reported_completion_tokens = completion_json
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(clamped_max_tokens);
+
+    let state_for_compute = state.clone();
+    let voucher_verified = auth.voucher_verified;
+    let out = tokio::task::spawn_blocking(move || {
+        state_for_compute.engine.infer_with_prompt_hash(
+            session_id,
+            CHAT_COMMITMENT_MODEL_ID,
+            commitment_seed,
+            reported_completion_tokens,
+            voucher_verified,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("compute task join failure: {e}")))?
+    .map_err(|e| ApiError::internal(format!("verifiable commitment execution failed: {e}")))?;
+
+    let session_id_hex = hex::encode(out.session_id);
+    let receipt_sig_hex = hex::encode(out.receipt.ed25519_sig);
+    let preimage = out.receipt.encode_preimage();
+    let total_tiles =
+        (out.layer_count as u32) * (out.phase_count as u32) * (out.tile_count as u32);
+
+    let dauntless_receipt = json!({
+        "program_id": state.config.program_id.to_string(),
+        "node_pubkey": state.node_address.to_string(),
+        "node_bond_pda": state.node_bond_pda.to_string(),
+        "session_id": session_id_hex,
+        "prompt_hash": hex::encode(prompt_hash),
+        "completion_sha256": hex::encode(completion_sha256),
+        "commitment_seed": hex::encode(commitment_seed),
+        "layer_merkle_root": hex::encode(out.receipt.layer_merkle_root),
+        "logits_sha256": hex::encode(out.receipt.logits_sha256),
+        "receipt_sig_hex": receipt_sig_hex,
+        "receipt_preimage_hex": hex::encode(&preimage),
+        "model_id": out.model_id,
+        "model_weight_root": hex::encode(out.model_weight_root),
+        "output_tokens": out.receipt.output_tokens,
+        "backend": out.backend,
+        "verified_tiles": total_tiles,
+        "voucher_verified": out.voucher_verified,
+    });
+
+    if let Some(obj) = completion_json.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            Value::String(state.config.llama_model_name.clone()),
+        );
+        obj.insert("dauntless_receipt".to_string(), dauntless_receipt);
+    } else {
+        return Err(ApiError::bad_gateway(
+            "upstream inference server returned non-object JSON",
+        ));
+    }
+
+    let mut resp = Json(completion_json).into_response();
+    attach_receipt_headers(
+        resp.headers_mut(),
+        &receipt_sig_hex,
+        &session_id_hex,
+        &state.config.program_id,
+    );
+    Ok(resp)
 }
 
 // ============================================================================
@@ -250,6 +881,10 @@ struct ChunkVoucherInput {
     #[serde(default)]
     preimage_hex: Option<String>,
     /// ...or provide individual fields:
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    user_pubkey: Option<String>,
     #[serde(default)]
     chunk_index: Option<u32>,
     #[serde(default)]
@@ -329,8 +964,9 @@ struct InferResponse {
 
 async fn infer_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<InferRequest>,
-) -> Result<Json<InferResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     if req.prompt.is_empty() {
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
@@ -338,26 +974,34 @@ async fn infer_handler(
         return Err(ApiError::bad_request("max_tokens must be >= 1"));
     }
 
-    let session_id = match &req.session_id {
-        Some(s) if !s.trim().is_empty() => parse_or_derive_32(s.trim()),
-        _ => {
-            let mut buf = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut buf);
-            buf
-        }
-    };
+    let req_session_id = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_or_derive_32);
 
     let user_pubkey = match &req.user_pubkey {
         Some(u) if !u.trim().is_empty() => Some(parse_pubkey_32(u.trim())?),
         _ => None,
     };
 
-    let voucher_verified = if let Some(v) = &req.chunk_voucher {
-        verify_incoming_voucher(v, &session_id, &state.engine.node_pubkey_bytes(), user_pubkey)?;
-        true
-    } else {
-        false
-    };
+    let auth = authorize_request(
+        &state,
+        &headers,
+        req.chunk_voucher.as_ref(),
+        req_session_id,
+        user_pubkey,
+        req.max_tokens,
+    )?;
+
+    let session_id = req_session_id
+        .or(auth.voucher_session_id)
+        .unwrap_or_else(|| {
+            let mut buf = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut buf);
+            buf
+        });
 
     let out = state
         .engine
@@ -366,16 +1010,18 @@ async fn infer_handler(
             req.model_id,
             &req.prompt,
             req.max_tokens,
-            voucher_verified,
+            auth.voucher_verified,
         )
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let preimage = out.receipt.encode_preimage();
     let total_tiles =
         (out.layer_count as u32) * (out.phase_count as u32) * (out.tile_count as u32);
+    let session_id_hex = hex::encode(out.session_id);
+    let receipt_sig_hex = hex::encode(out.receipt.ed25519_sig);
 
-    Ok(Json(InferResponse {
-        session_id: hex::encode(out.session_id),
+    let body = InferResponse {
+        session_id: session_id_hex.clone(),
         model_id: out.model_id,
         model_weight_root: hex::encode(out.model_weight_root),
         output_tokens: out.receipt.output_tokens.clone(),
@@ -391,7 +1037,7 @@ async fn infer_handler(
             node_pubkey_hex: hex::encode(out.receipt.node_pubkey),
             preimage_hex: hex::encode(&preimage),
         },
-        receipt_sig_hex: hex::encode(out.receipt.ed25519_sig),
+        receipt_sig_hex: receipt_sig_hex.clone(),
         receipt_sha256_hex: hex::encode(out.receipt.sha256()),
         layer_merkle_root: hex::encode(out.receipt.layer_merkle_root),
         logits_sha256: hex::encode(out.receipt.logits_sha256),
@@ -405,81 +1051,120 @@ async fn infer_handler(
         voucher_verified: out.voucher_verified,
         backend: out.backend,
         elapsed_us: out.elapsed_us,
-    }))
+    };
+
+    let mut resp = Json(body).into_response();
+    attach_receipt_headers(
+        resp.headers_mut(),
+        &receipt_sig_hex,
+        &session_id_hex,
+        &state.config.program_id,
+    );
+    Ok(resp)
 }
 
 fn verify_incoming_voucher(
     input: &ChunkVoucherInput,
-    session_id: &[u8; 32],
+    expected_session_id: Option<[u8; 32]>,
     node_pubkey: &[u8; 32],
     user_pubkey: Option<[u8; 32]>,
-) -> Result<(), ApiError> {
+) -> Result<VerifiedVoucher, String> {
     let sig_bytes = hex::decode(&input.ed25519_sig_hex)
-        .map_err(|_| ApiError::bad_request("invalid chunk_voucher.ed25519_sig_hex"))?;
+        .map_err(|_| "invalid chunk_voucher.ed25519_sig_hex".to_string())?;
     let ed25519_sig: [u8; 64] = sig_bytes
         .try_into()
-        .map_err(|_| ApiError::bad_request("chunk_voucher.ed25519_sig_hex must be 64 bytes"))?;
+        .map_err(|_| "chunk_voucher.ed25519_sig_hex must be 64 bytes".to_string())?;
 
     let voucher = if let Some(pre_hex) = &input.preimage_hex {
         let pre = hex::decode(pre_hex)
-            .map_err(|_| ApiError::bad_request("invalid chunk_voucher.preimage_hex"))?;
+            .map_err(|_| "invalid chunk_voucher.preimage_hex".to_string())?;
         ChunkVoucherView::parse(&pre)
-            .map_err(|e| ApiError::bad_request(format!("invalid DAUNTLESS_CC_V01 voucher: {e:?}")))?
+            .map_err(|e| format!("invalid DAUNTLESS_CC_V01 voucher: {e:?}"))?
     } else {
-        let upk = user_pubkey.ok_or_else(|| {
-            ApiError::bad_request("user_pubkey is required when chunk_voucher omits preimage_hex")
-        })?;
+        let sid = expected_session_id
+            .or_else(|| {
+                input
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_or_derive_32)
+            })
+            .ok_or_else(|| {
+                "session_id is required when chunk_voucher omits preimage_hex".to_string()
+            })?;
+        let upk = match user_pubkey {
+            Some(pk) => pk,
+            None => match input
+                .user_pubkey
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => parse_pubkey_32_str(s)?,
+                None => {
+                    return Err(
+                        "user_pubkey is required when chunk_voucher omits preimage_hex".to_string(),
+                    );
+                }
+            },
+        };
         let receipt_hash: [u8; 32] = match &input.chunk_receipt_hash_hex {
-            Some(h) => parse_hex_32(h)?,
+            Some(h) => parse_hex_32_str(h)?,
             None => [0u8; 32],
         };
         ChunkVoucherView {
-            session_id: *session_id,
+            session_id: sid,
             user_pubkey: upk,
             node_pubkey: *node_pubkey,
             chunk_index: input
                 .chunk_index
-                .ok_or_else(|| ApiError::bad_request("chunk_voucher.chunk_index required"))?,
+                .ok_or_else(|| "chunk_voucher.chunk_index required".to_string())?,
             chunk_tokens: input
                 .chunk_tokens
-                .ok_or_else(|| ApiError::bad_request("chunk_voucher.chunk_tokens required"))?,
+                .ok_or_else(|| "chunk_voucher.chunk_tokens required".to_string())?,
             cumulative_tokens: input
                 .cumulative_tokens
-                .ok_or_else(|| ApiError::bad_request("chunk_voucher.cumulative_tokens required"))?,
-            cumulative_lamports: input.cumulative_lamports.ok_or_else(|| {
-                ApiError::bad_request("chunk_voucher.cumulative_lamports required")
-            })?,
+                .ok_or_else(|| "chunk_voucher.cumulative_tokens required".to_string())?,
+            cumulative_lamports: input
+                .cumulative_lamports
+                .ok_or_else(|| "chunk_voucher.cumulative_lamports required".to_string())?,
             chunk_receipt_hash: receipt_hash,
         }
     };
 
-    if &voucher.session_id != session_id {
-        return Err(ApiError::bad_request("chunk_voucher session_id mismatch"));
+    if let Some(sid) = expected_session_id {
+        if voucher.session_id != sid {
+            return Err("chunk_voucher session_id mismatch".to_string());
+        }
     }
     if &voucher.node_pubkey != node_pubkey {
-        return Err(ApiError::bad_request("chunk_voucher node_pubkey mismatch"));
+        return Err("chunk_voucher node_pubkey mismatch".to_string());
     }
     if let Some(upk) = user_pubkey {
         if voucher.user_pubkey != upk {
-            return Err(ApiError::bad_request("chunk_voucher user_pubkey mismatch"));
+            return Err("chunk_voucher user_pubkey mismatch".to_string());
         }
     }
     if voucher.chunk_tokens < MIN_CHUNK_TOKENS || voucher.chunk_tokens > MAX_CHUNK_TOKENS {
-        return Err(ApiError::bad_request(format!(
+        return Err(format!(
             "chunk_voucher chunk_tokens {} outside [{MIN_CHUNK_TOKENS}, {MAX_CHUNK_TOKENS}]",
             voucher.chunk_tokens
-        )));
+        ));
     }
+    let cumulative_lamports = voucher.cumulative_lamports;
+    let session_id = voucher.session_id;
     let signed = SignedChunkVoucher {
         voucher,
         ed25519_sig,
     };
     if !signed.verify_strict() {
-        return Err(ApiError::bad_request(
-            "chunk_voucher Ed25519 signature verification failed",
-        ));
+        return Err("chunk_voucher Ed25519 signature verification failed".to_string());
     }
-    Ok(())
+    Ok(VerifiedVoucher {
+        session_id,
+        cumulative_lamports,
+    })
 }
 
 // ============================================================================
@@ -645,21 +1330,25 @@ async fn dispute_tile_proof_handler(
 // Parsing Helpers
 // ============================================================================
 
-fn parse_hex_32(s: &str) -> Result<[u8; 32], ApiError> {
-    let raw = hex::decode(s).map_err(|_| ApiError::bad_request("expected 64-char hex string"))?;
+fn parse_hex_32_str(s: &str) -> Result<[u8; 32], String> {
+    let raw = hex::decode(s).map_err(|_| "expected 64-char hex string".to_string())?;
     raw.try_into()
-        .map_err(|_| ApiError::bad_request("expected exactly 32 bytes hex"))
+        .map_err(|_| "expected exactly 32 bytes hex".to_string())
 }
 
-fn parse_pubkey_32(s: &str) -> Result<[u8; 32], ApiError> {
+fn parse_pubkey_32_str(s: &str) -> Result<[u8; 32], String> {
     if s.len() == 64 {
-        if let Ok(arr) = parse_hex_32(s) {
+        if let Ok(arr) = parse_hex_32_str(s) {
             return Ok(arr);
         }
     }
     let addr = Address::from_str(s)
-        .map_err(|_| ApiError::bad_request("invalid pubkey (expected base58 or 64-char hex)"))?;
+        .map_err(|_| "invalid pubkey (expected base58 or 64-char hex)".to_string())?;
     Ok(*addr.as_array())
+}
+
+fn parse_pubkey_32(s: &str) -> Result<[u8; 32], ApiError> {
+    parse_pubkey_32_str(s).map_err(ApiError::bad_request)
 }
 
 fn parse_or_derive_32(s: &str) -> [u8; 32] {

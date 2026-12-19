@@ -13,7 +13,11 @@ use unbound_compute_court_prog::state::MIN_NODE_BOND_LAMPORTS;
 use unbound_compute_node::{
     cuda_ffi::CudaTileBackend,
     engine::ComputeEngine,
-    server::{build_router, AppState, NodeConfig},
+    server::{
+        build_router, load_api_keys_file, parse_cors_origins, AppState, NodeConfig,
+        DEFAULT_CORS_ORIGINS, DEFAULT_LLAMA_MODEL, DEFAULT_MAX_CHAT_TOKENS,
+        DEFAULT_MAX_CONCURRENT_CHAT,
+    },
     solana_ops::{
         fetch_node_bond_status, keypair_to_signing_key, load_solana_keypair, read_env_var_from_file,
         register_genesis_node,
@@ -89,6 +93,39 @@ enum Commands {
         /// Maximum number of session execution traces cached for bisection dispute defense.
         #[arg(long, env = "DAUNTLESS_MAX_CACHED_SESSIONS", default_value_t = 1024)]
         max_cached_sessions: usize,
+
+        /// Local OpenAI-compatible `llama-server` base URL (empty = disabled).
+        #[arg(long, env = "COMPUTE_LLAMA_SERVER", default_value = "")]
+        llama_server: String,
+
+        /// Public OpenAI model name advertised for the `llama-server` upstream.
+        #[arg(long, env = "COMPUTE_LLAMA_MODEL", default_value = DEFAULT_LLAMA_MODEL)]
+        llama_model_name: String,
+
+        /// Maximum concurrent `/v1/chat/completions` requests forwarded to `llama-server`.
+        #[arg(long, env = "COMPUTE_MAX_CONCURRENT_CHAT", default_value_t = DEFAULT_MAX_CONCURRENT_CHAT)]
+        max_concurrent_chat: usize,
+
+        /// Hard maximum `max_tokens` allowed on `/v1/chat/completions`.
+        #[arg(long, env = "COMPUTE_MAX_CHAT_TOKENS", default_value_t = DEFAULT_MAX_CHAT_TOKENS)]
+        max_chat_tokens: usize,
+
+        /// Optional file containing bearer API keys (one per line, `#` comments ignored; never logged).
+        #[arg(long, env = "COMPUTE_API_KEYS_FILE")]
+        api_keys_file: Option<PathBuf>,
+
+        /// Require Bearer API key or signed `DAUNTLESS_CC_V01` ChunkVoucher on `/v1/infer` and `/v1/chat/completions`.
+        #[arg(
+            long,
+            env = "COMPUTE_REQUIRE_PAYMENT",
+            default_value_t = false,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        require_payment: bool,
+
+        /// Comma-separated allowed CORS origins.
+        #[arg(long, env = "COMPUTE_CORS_ORIGINS", default_value = DEFAULT_CORS_ORIGINS)]
+        cors_origins: String,
     },
 
     /// Build and submit `0x00 RegisterNode` to bond a GPU node in ComputeCourt (min 0.10 SOL).
@@ -206,6 +243,13 @@ async fn main() -> Result<()> {
             node_name,
             lamports_per_token,
             max_cached_sessions,
+            llama_server,
+            llama_model_name,
+            max_concurrent_chat,
+            max_chat_tokens,
+            api_keys_file,
+            require_payment,
+            cors_origins,
         } => {
             let program_addr =
                 Address::from_str(&program_id).context("invalid --program-id base58")?;
@@ -234,16 +278,40 @@ async fn main() -> Result<()> {
                 None
             };
 
+            let resolved_llama = {
+                let trimmed = llama_server.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
+
+            let api_keys = match api_keys_file {
+                Some(ref path) => load_api_keys_file(path)?,
+                None => Vec::new(),
+            };
+            let api_keys_loaded = api_keys.len();
+            let parsed_cors = parse_cors_origins(&cors_origins);
+
             let cuda = CudaTileBackend::try_init(&cuda_lib, cuda_device, force_cpu);
             let node_sk = keypair_to_signing_key(&kp);
             let engine = ComputeEngine::new(node_sk, cuda, max_cached_sessions);
 
+            let llama_upstream_configured = resolved_llama.is_some();
             let state = Arc::new(AppState::new(
                 NodeConfig {
                     node_name: node_name.clone(),
                     program_id: program_addr,
                     lamports_per_token,
                     rpc_url: resolved_rpc,
+                    llama_server: resolved_llama,
+                    llama_model_name: llama_model_name.clone(),
+                    max_concurrent_chat: max_concurrent_chat.max(1),
+                    max_chat_tokens: max_chat_tokens.max(1),
+                    api_keys,
+                    require_payment,
+                    cors_origins: parsed_cors,
                 },
                 engine,
             ));
@@ -257,6 +325,12 @@ async fn main() -> Result<()> {
                 backend = %gpu.backend,
                 device = %gpu.device_name,
                 cuda_lib_loaded = gpu.cuda_lib_loaded,
+                llama_upstream_configured,
+                llama_model_name = %llama_model_name,
+                max_concurrent_chat = state.config.max_concurrent_chat,
+                max_chat_tokens = state.config.max_chat_tokens,
+                payment_gate_enabled = require_payment,
+                api_keys_loaded,
                 "starting Dauntless Compute Genesis Node"
             );
 
@@ -355,5 +429,44 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_require_payment_accepts_flag_and_env_boolish() {
+        // Explicit CLI flag
+        let cli = Cli::try_parse_from([
+            "dauntless-compute-node",
+            "serve",
+            "--ephemeral-keypair",
+            "--require-payment",
+        ])
+        .expect("flag should parse");
+        match cli.command {
+            Commands::Serve {
+                require_payment, ..
+            } => assert!(require_payment),
+            _ => panic!("expected serve"),
+        }
+
+        // Env var COMPUTE_REQUIRE_PAYMENT=1
+        std::env::set_var("COMPUTE_REQUIRE_PAYMENT", "1");
+        let cli_env = Cli::try_parse_from([
+            "dauntless-compute-node",
+            "serve",
+            "--ephemeral-keypair",
+        ])
+        .expect("COMPUTE_REQUIRE_PAYMENT=1 should parse");
+        std::env::remove_var("COMPUTE_REQUIRE_PAYMENT");
+        match cli_env.command {
+            Commands::Serve {
+                require_payment, ..
+            } => assert!(require_payment),
+            _ => panic!("expected serve"),
+        }
     }
 }

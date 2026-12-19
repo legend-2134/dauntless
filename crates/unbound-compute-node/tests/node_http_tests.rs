@@ -2,6 +2,8 @@
 //! verification, `DAUNTLESS_CC_V01` ChunkVoucher validation, 6-round bisection midpoint +
 //! single-tile Q4_K Merkle proof defense, and bit-exact CPU/CUDA parity.
 
+use axum::{routing::post as axum_post, Json as AxumJson, Router as AxumRouter};
+use base64::{engine::general_purpose, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -10,8 +12,7 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use std::path::PathBuf;
 use std::sync::Arc;
-use unbound_common::vminfer::engine::climb;
-use unbound_common::vminfer::engine::tile_leaf;
+use unbound_common::vminfer::engine::{climb, tile_leaf, Sha};
 use unbound_compute_court_prog::{
     processor::CourtSha,
     receipt::{ChunkVoucherView, CommitmentReceiptView},
@@ -22,17 +23,44 @@ use unbound_compute_court_prog::{
 use unbound_compute_node::{
     cuda_ffi::CudaTileBackend,
     engine::ComputeEngine,
-    server::{build_router, AppState, NodeConfig},
+    server::{
+        build_router, parse_cors_origins, AppState, NodeConfig, DEFAULT_CORS_ORIGINS,
+        DEFAULT_LLAMA_MODEL, DEFAULT_MAX_CHAT_TOKENS, DEFAULT_MAX_CONCURRENT_CHAT,
+    },
     solana_ops::keypair_to_signing_key,
 };
 
-async fn spawn_test_server(force_cpu: bool) -> (String, Keypair, Address, Arc<AppState>) {
+struct TestServerOpts {
+    force_cpu: bool,
+    llama_server: Option<String>,
+    max_concurrent_chat: usize,
+    max_chat_tokens: usize,
+    api_keys: Vec<String>,
+    require_payment: bool,
+}
+
+impl Default for TestServerOpts {
+    fn default() -> Self {
+        Self {
+            force_cpu: true,
+            llama_server: None,
+            max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
+            max_chat_tokens: DEFAULT_MAX_CHAT_TOKENS,
+            api_keys: Vec::new(),
+            require_payment: false,
+        }
+    }
+}
+
+async fn spawn_test_server_with_opts(
+    opts: TestServerOpts,
+) -> (String, Keypair, Address, Arc<AppState>) {
     let node_kp = Keypair::new();
     let node_sk = keypair_to_signing_key(&node_kp);
     let program_id = Address::new_unique();
     let cuda_lib = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/cuda/libvminfer_int_tile.so");
-    let cuda = CudaTileBackend::try_init(&cuda_lib, 0, force_cpu);
+    let cuda = CudaTileBackend::try_init(&cuda_lib, 0, opts.force_cpu);
     let engine = ComputeEngine::new(node_sk, cuda, 16);
 
     let state = Arc::new(AppState::new(
@@ -41,6 +69,13 @@ async fn spawn_test_server(force_cpu: bool) -> (String, Keypair, Address, Arc<Ap
             program_id,
             lamports_per_token: 1_000,
             rpc_url: None,
+            llama_server: opts.llama_server,
+            llama_model_name: DEFAULT_LLAMA_MODEL.to_string(),
+            max_concurrent_chat: opts.max_concurrent_chat,
+            max_chat_tokens: opts.max_chat_tokens,
+            api_keys: opts.api_keys,
+            require_payment: opts.require_payment,
+            cors_origins: parse_cors_origins(DEFAULT_CORS_ORIGINS),
         },
         engine,
     ));
@@ -53,6 +88,55 @@ async fn spawn_test_server(force_cpu: bool) -> (String, Keypair, Address, Arc<Ap
     });
 
     (format!("http://{addr}"), node_kp, program_id, state)
+}
+
+async fn spawn_test_server(force_cpu: bool) -> (String, Keypair, Address, Arc<AppState>) {
+    spawn_test_server_with_opts(TestServerOpts {
+        force_cpu,
+        ..TestServerOpts::default()
+    })
+    .await
+}
+
+async fn spawn_mock_llama_upstream(delay_ms: u64) -> String {
+    let app = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(move |AxumJson(body): AxumJson<Value>| async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let max_tokens = body
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16);
+            AxumJson(json!({
+                "id": "chatcmpl-mock-001",
+                "object": "chat.completion",
+                "created": 1734600123u64,
+                "model": "/mnt/internal/hidden/unbound-35b-q4_k_m.gguf",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Hello from Dauntless verifiable GPU!"
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": max_tokens.min(7),
+                    "total_tokens": 12 + max_tokens.min(7)
+                }
+            }))
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
 }
 
 #[tokio::test]
@@ -532,3 +616,504 @@ async fn http_genesis_node_defends_live_litesvm_compute_court_dispute() {
     assert_eq!(final_node.active_disputes, 0);
 }
 
+
+#[tokio::test]
+async fn openai_models_list_and_health_flags() {
+    // Without llama_server configured
+    let (base_no_llama, _, _, _) = spawn_test_server(true).await;
+    let http = Client::new();
+
+    let health_no: Value = http
+        .get(format!("{base_no_llama}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_no["llama_upstream_configured"], false);
+    assert_eq!(health_no["payment_gate_enabled"], false);
+
+    let models_no: Value = http
+        .get(format!("{base_no_llama}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_no["object"], "list");
+    let ids_no: Vec<&str> = models_no["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids_no.contains(&"unbound-35b-q4_k_m"));
+    assert!(ids_no.contains(&"dauntless-q4km-64t-v1"));
+    assert!(ids_no.contains(&"dauntless-q4km-64t-court-test"));
+
+    // With llama_server + payment gate enabled
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        require_payment: true,
+        api_keys: vec!["test-bearer-key-01".to_string()],
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let health: Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["llama_upstream_configured"], true);
+    assert_eq!(health["payment_gate_enabled"], true);
+
+    let info: Value = http
+        .get(format!("{base}/v1/node-info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["llama_upstream_configured"], true);
+    assert_eq!(info["payment_gate_enabled"], true);
+
+    let models: Value = http
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["object"], "list");
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids[0], "unbound-35b-q4_k_m");
+    assert!(ids.contains(&"dauntless-q4km-64t-v1"));
+    assert!(ids.contains(&"dauntless-q4km-64t-court-test"));
+}
+
+#[tokio::test]
+async fn payment_gate_rejects_unauth_with_402_and_accepts_bearer_and_voucher() {
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let bearer_secret = "dauntless-test-key-super-secret";
+    let (base, node_kp, program_id, state) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        require_payment: true,
+        api_keys: vec![bearer_secret.to_string()],
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. Unauthenticated POST /v1/chat/completions -> 402 Payment Required
+    let unauth_chat = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 32
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_chat.status(), 402);
+    let body_402: Value = unauth_chat.json().await.unwrap();
+    assert_eq!(body_402["lamports_per_token"], 1_000);
+    assert_eq!(body_402["required_lamports"], 32_000);
+    assert_eq!(body_402["node_pubkey"], node_kp.pubkey().to_string());
+    assert_eq!(body_402["program_id"], program_id.to_string());
+    assert_eq!(body_402["node_bond_pda"], state.node_bond_pda.to_string());
+
+    // 2. Unauthenticated POST /v1/infer -> 402 Payment Required
+    let unauth_infer = http
+        .post(format!("{base}/v1/infer"))
+        .json(&json!({
+            "model_id": 1,
+            "prompt": "Unauth test",
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_infer.status(), 402);
+
+    // 3. Wrong Bearer key -> 402 Payment Required
+    let wrong_bearer = http
+        .post(format!("{base}/v1/infer"))
+        .header("Authorization", "Bearer wrong-key")
+        .json(&json!({
+            "model_id": 1,
+            "prompt": "Wrong key test",
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_bearer.status(), 402);
+
+    // 4. Valid Bearer key passes /v1/infer and /v1/chat/completions
+    let ok_bearer_infer = http
+        .post(format!("{base}/v1/infer"))
+        .header("Authorization", format!("Bearer {bearer_secret}"))
+        .json(&json!({
+            "model_id": 1,
+            "prompt": "Bearer key test",
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_bearer_infer.status(), 200);
+
+    let ok_bearer_chat = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {bearer_secret}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Bearer chat test"}],
+            "max_tokens": 32
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_bearer_chat.status(), 200);
+
+    // 5. Valid signed DAUNTLESS_CC_V01 ChunkVoucher with insufficient lamports -> 402
+    let user_kp = Keypair::new();
+    let user_sk = keypair_to_signing_key(&user_kp);
+    let session_underpaid = [0x11u8; 32];
+    let underpaid_voucher = SignedChunkVoucher::sign(
+        &user_sk,
+        ChunkVoucherView {
+            session_id: session_underpaid,
+            user_pubkey: *user_kp.pubkey().as_array(),
+            node_pubkey: *node_kp.pubkey().as_array(),
+            chunk_index: 1,
+            chunk_tokens: 16,
+            cumulative_tokens: 16,
+            cumulative_lamports: 10_000, // needs >= 32_000 for max_tokens=32
+            chunk_receipt_hash: [0u8; 32],
+        },
+    );
+    let underpaid_hdr = general_purpose::STANDARD.encode(
+        serde_json::to_vec(&json!({
+            "preimage_hex": hex::encode(underpaid_voucher.voucher.encode()),
+            "ed25519_sig_hex": hex::encode(underpaid_voucher.ed25519_sig),
+        }))
+        .unwrap(),
+    );
+    let underpaid_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("X-Dauntless-Voucher", underpaid_hdr)
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Underpaid test"}],
+            "max_tokens": 32
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(underpaid_resp.status(), 402);
+
+    // 6. Valid signed DAUNTLESS_CC_V01 ChunkVoucher via X-Dauntless-Voucher header passes /v1/chat/completions
+    let session_hdr = [0x22u8; 32];
+    let paid_voucher = SignedChunkVoucher::sign(
+        &user_sk,
+        ChunkVoucherView {
+            session_id: session_hdr,
+            user_pubkey: *user_kp.pubkey().as_array(),
+            node_pubkey: *node_kp.pubkey().as_array(),
+            chunk_index: 1,
+            chunk_tokens: 32,
+            cumulative_tokens: 32,
+            cumulative_lamports: 32_000,
+            chunk_receipt_hash: [0u8; 32],
+        },
+    );
+    let paid_hdr = general_purpose::STANDARD.encode(
+        serde_json::to_vec(&json!({
+            "preimage_hex": hex::encode(paid_voucher.voucher.encode()),
+            "ed25519_sig_hex": hex::encode(paid_voucher.ed25519_sig),
+        }))
+        .unwrap(),
+    );
+    let ok_voucher_chat = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("X-Dauntless-Voucher", paid_hdr)
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Voucher header chat test"}],
+            "max_tokens": 32
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_voucher_chat.status(), 200);
+    let vchat_json: Value = ok_voucher_chat.json().await.unwrap();
+    assert_eq!(vchat_json["dauntless_receipt"]["voucher_verified"], true);
+    assert_eq!(
+        vchat_json["dauntless_receipt"]["session_id"],
+        hex::encode(session_hdr)
+    );
+
+    // 7. Valid signed DAUNTLESS_CC_V01 ChunkVoucher in JSON body passes /v1/infer
+    let session_body = [0x33u8; 32];
+    let body_voucher = SignedChunkVoucher::sign(
+        &user_sk,
+        ChunkVoucherView {
+            session_id: session_body,
+            user_pubkey: *user_kp.pubkey().as_array(),
+            node_pubkey: *node_kp.pubkey().as_array(),
+            chunk_index: 1,
+            chunk_tokens: 16,
+            cumulative_tokens: 16,
+            cumulative_lamports: 16_000,
+            chunk_receipt_hash: [0u8; 32],
+        },
+    );
+    let ok_voucher_infer = http
+        .post(format!("{base}/v1/infer"))
+        .json(&json!({
+            "session_id": hex::encode(session_body),
+            "model_id": 1,
+            "prompt": "Paid infer via body voucher",
+            "max_tokens": 16,
+            "user_pubkey": user_kp.pubkey().to_string(),
+            "chunk_voucher": {
+                "preimage_hex": hex::encode(body_voucher.voucher.encode()),
+                "ed25519_sig_hex": hex::encode(body_voucher.ed25519_sig),
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_voucher_infer.status(), 200);
+}
+
+#[tokio::test]
+async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof() {
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let (base, node_kp, program_id, state) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        require_payment: false,
+        max_chat_tokens: 64,
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. stream: true returns HTTP 400 with unambiguous message
+    let stream_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), 400);
+    let stream_err: Value = stream_resp.json().await.unwrap();
+    assert_eq!(
+        stream_err["error"],
+        "streaming not yet supported; set stream=false"
+    );
+
+    // 2. Non-streaming chat completion returns OpenAI JSON + dauntless_receipt + headers
+    let messages = json!([{"role": "user", "content": "Say hello in 5 words."}]);
+    let resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Origin", "https://dauntless.rip")
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": messages,
+            "max_tokens": 500,
+            "temperature": 0.2,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Check CORS & Dauntless response headers
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://dauntless.rip")
+    );
+    let hdr_sig = resp
+        .headers()
+        .get("x-dauntless-receipt-sig")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let hdr_sid = resp
+        .headers()
+        .get("x-dauntless-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let hdr_pid = resp
+        .headers()
+        .get("x-dauntless-program-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], "chat.completion");
+    // Internal GGUF path from mock upstream must be replaced by configured public model name
+    assert_eq!(body["model"], "unbound-35b-q4_k_m");
+    let assistant_text = body["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(assistant_text, "Hello from Dauntless verifiable GPU!");
+
+    let rcpt = &body["dauntless_receipt"];
+    assert_eq!(rcpt["program_id"], program_id.to_string());
+    assert_eq!(rcpt["node_pubkey"], node_kp.pubkey().to_string());
+    assert_eq!(rcpt["node_bond_pda"], state.node_bond_pda.to_string());
+    assert_eq!(rcpt["backend"], "cpu-ref");
+    assert_eq!(rcpt["verified_tiles"], 64);
+    assert_eq!(rcpt["receipt_sig_hex"].as_str().unwrap(), hdr_sig);
+    assert_eq!(rcpt["session_id"].as_str().unwrap(), hdr_sid);
+    assert_eq!(rcpt["program_id"].as_str().unwrap(), hdr_pid);
+
+    // Verify canonical hashes: prompt_hash, completion_sha256, commitment_seed
+    let expected_prompt_hash = CourtSha::hashv(&[&serde_json::to_vec(&messages).unwrap()]);
+    let expected_completion_sha256 = CourtSha::hashv(&[assistant_text.as_bytes()]);
+    let expected_seed = CourtSha::hashv(&[&expected_prompt_hash, &expected_completion_sha256]);
+    assert_eq!(
+        rcpt["prompt_hash"].as_str().unwrap(),
+        hex::encode(expected_prompt_hash)
+    );
+    assert_eq!(
+        rcpt["completion_sha256"].as_str().unwrap(),
+        hex::encode(expected_completion_sha256)
+    );
+    assert_eq!(
+        rcpt["commitment_seed"].as_str().unwrap(),
+        hex::encode(expected_seed)
+    );
+
+    // Verify DAUNTLESS_CC_R01 Ed25519 signature strictly
+    let preimage = hex::decode(rcpt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
+    let sig_bytes: [u8; 64] = hex::decode(&hdr_sig).unwrap().try_into().unwrap();
+    let parsed = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
+    assert_eq!(parsed.prompt_hash, expected_seed);
+    assert_eq!(parsed.node_pubkey, *node_kp.pubkey().as_array());
+    assert_eq!(hex::encode(parsed.session_id), hdr_sid);
+    let vk = VerifyingKey::from_bytes(&parsed.node_pubkey).unwrap();
+    vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
+        .expect("chat completion receipt signature must verify strictly");
+
+    // 3. Verify POST /v1/dispute/tile-proof works for this chat completion session_id
+    let proof_resp = http
+        .post(format!("{base}/v1/dispute/tile-proof"))
+        .json(&json!({
+            "session_id": hdr_sid,
+            "global_tile_idx": 17,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proof_resp.status(), 200);
+    let proof: Value = proof_resp.json().await.unwrap();
+    assert_eq!(proof["session_id"], hdr_sid);
+    assert_eq!(proof["global_tile_idx"], 17);
+    assert_eq!(proof["proof_depth"], 6);
+
+    let q4k_block = hex::decode(proof["q4k_block_hex"].as_str().unwrap()).unwrap();
+    let proof_nodes = hex::decode(proof["proof_nodes_hex"].as_str().unwrap()).unwrap();
+    let leaf = tile_leaf::<CourtSha>(0, 17, &q4k_block);
+    let climbed = climb::<CourtSha>(leaf, 17, &proof_nodes);
+    assert_eq!(
+        hex::encode(climbed),
+        proof["model_weight_root_hex"].as_str().unwrap()
+    );
+    let chain_in: [u8; 32] = hex::decode(proof["chain_in_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let x_q20 = hex::decode(proof["x_q20_hex"].as_str().unwrap()).unwrap();
+    let acc_in = hex::decode(proof["acc_in_hex"].as_str().unwrap()).unwrap();
+    let (expected_right, _, y_q24) = eval_single_tile_expected_hash::<CourtSha>(
+        &parsed.session_id,
+        1,
+        17,
+        4,
+        24,
+        &chain_in,
+        &x_q20,
+        acc_from_bytes(&acc_in),
+        &q4k_block,
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(expected_right),
+        proof["expected_right_hash_hex"].as_str().unwrap()
+    );
+    assert_eq!(y_q24, proof["y_q24"].as_i64().unwrap());
+}
+
+#[tokio::test]
+async fn chat_completions_enforces_concurrency_semaphore_with_429() {
+    let slow_mock = spawn_mock_llama_upstream(250).await;
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(slow_mock),
+        max_concurrent_chat: 1,
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    let req_body = json!({
+        "model": "unbound-35b-q4_k_m",
+        "messages": [{"role": "user", "content": "Slot test"}],
+        "max_tokens": 8
+    });
+
+    let c1 = http.clone();
+    let b1 = base.clone();
+    let p1 = req_body.clone();
+    let f1 = tokio::spawn(async move {
+        c1.post(format!("{b1}/v1/chat/completions"))
+            .json(&p1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+
+    // Give the first request a moment to acquire the single semaphore permit
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let s2 = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let s1 = f1.await.unwrap();
+
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 429);
+}
