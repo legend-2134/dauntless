@@ -16,14 +16,19 @@
 //! - `POST /v1/dispute/tile-proof`
 
 use crate::credits::{
-    CreditClaimError, CreditStore, DEFAULT_MIN_DEPOSIT_LAMPORTS, HEADER_TOKENS_REMAINING,
+    compute_min_deposit_dauntless_raw, compute_tokens_per_1000_dauntless, dauntless_raw_to_ui,
+    BurnsSummaryResponse, CreditClaimError, CreditStore, DEFAULT_MIN_DEPOSIT_LAMPORTS,
+    HEADER_TOKENS_REMAINING,
 };
 use crate::cuda_ffi::GpuStatus;
 use crate::engine::{ComputeEngine, ModelInfo};
 use crate::landing::render_landing_html;
 use crate::solana_ops::{
-    fetch_network_nodes, fetch_network_proofs, fetch_node_bond_status, BondStatusSummary,
-    NetworkNodesResponse, NetworkProofsResponse,
+    dauntless_mint_address, derive_associated_token_address, fetch_network_nodes,
+    fetch_network_proofs, fetch_node_bond_status, BondStatusSummary, DauntlessBurnExecutor,
+    DauntlessPriceOracle, NetworkNodesResponse, NetworkProofsResponse, RpcDauntlessBurnExecutor,
+    DAUNTLESS_BURN_BPS, DAUNTLESS_DECIMALS, DAUNTLESS_DISCOUNT_BPS, DAUNTLESS_MINT,
+    SPL_TOKEN_PROGRAM_ID,
 };
 use anyhow::{Context, Result as AnyResult};
 use axum::{
@@ -116,6 +121,8 @@ pub struct NodeConfig {
     pub credits_file: Option<PathBuf>,
     /// Minimum native SOL deposit (lamports) accepted on `POST /v1/credits/claim`.
     pub min_deposit_lamports: u64,
+    /// Optional static override for lamports per 1.0 `$DAUNTLESS` (`COMPUTE_DAUNTLESS_LAMPORTS_PER_TOKEN_UNIT`).
+    pub dauntless_lamports_per_unit_override: Option<u64>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -134,6 +141,10 @@ impl fmt::Debug for NodeConfig {
             .field("cors_origins", &self.cors_origins)
             .field("credits_file_configured", &self.credits_file.is_some())
             .field("min_deposit_lamports", &self.min_deposit_lamports)
+            .field(
+                "dauntless_lamports_per_unit_override",
+                &self.dauntless_lamports_per_unit_override,
+            )
             .finish()
     }
 }
@@ -259,6 +270,9 @@ pub struct AppState {
     network_proofs_cache: RwLock<Option<CachedEntry<NetworkProofsResponse>>>,
     pub credits: Arc<CreditStore>,
     pub node_address: Address,
+    pub dauntless_payout_ata: Address,
+    pub dauntless_price_oracle: Arc<DauntlessPriceOracle>,
+    pub dauntless_burn_executor: Arc<dyn DauntlessBurnExecutor>,
     pub node_bond_pda: Address,
     pub node_bond_bump: u8,
     pub started_unix: u64,
@@ -285,6 +299,14 @@ impl AppState {
         }
         let node_bytes = engine.node_pubkey_bytes();
         let node_address = Address::new_from_array(node_bytes);
+        let (dauntless_payout_ata, _) =
+            derive_associated_token_address(&node_address, &dauntless_mint_address());
+        let dauntless_price_oracle = Arc::new(DauntlessPriceOracle::new(
+            config.dauntless_lamports_per_unit_override,
+            None,
+        ));
+        let dauntless_burn_executor: Arc<dyn DauntlessBurnExecutor> =
+            Arc::new(RpcDauntlessBurnExecutor::new(engine.node_solana_keypair()));
         let (node_bond_pda, node_bond_bump) = find_node_pda(&config.program_id, &node_bytes);
         let http = Client::builder()
             .timeout(Duration::from_secs(3))
@@ -326,6 +348,9 @@ impl AppState {
             network_proofs_cache: RwLock::new(None),
             credits,
             node_address,
+            dauntless_payout_ata,
+            dauntless_price_oracle,
+            dauntless_burn_executor,
             node_bond_pda,
             node_bond_bump,
             started_unix,
@@ -336,6 +361,18 @@ impl AppState {
     /// Overrides the queue wait timeout on `chat_semaphore` (used by integration tests).
     pub fn with_chat_queue_timeout(mut self, timeout: Duration) -> Self {
         self.chat_queue_timeout = timeout;
+        self
+    }
+
+    /// Overrides the SPL Token `Burn` executor (used by unit & HTTP integration tests).
+    pub fn with_burn_executor(mut self, executor: Arc<dyn DauntlessBurnExecutor>) -> Self {
+        self.dauntless_burn_executor = executor;
+        self
+    }
+
+    /// Overrides the `$DAUNTLESS` price oracle (used by unit & HTTP integration tests).
+    pub fn with_dauntless_price_oracle(mut self, oracle: Arc<DauntlessPriceOracle>) -> Self {
+        self.dauntless_price_oracle = oracle;
         self
     }
 
@@ -390,6 +427,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/credits/quote", get(credits_quote_handler))
         .route("/v1/credits/claim", post(credits_claim_handler))
         .route("/v1/credits/balance", get(credits_balance_handler))
+        .route("/v1/credits/burns", get(credits_burns_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route(BATCH_CHAT_ENDPOINT, post(chat_completions_batch_handler))
         .route("/v1/demo/chat", post(demo_chat_handler))
@@ -491,6 +529,8 @@ impl ApiError {
                 "credits_quote": "/v1/credits/quote",
                 "credits_claim": "/v1/credits/claim",
                 "credits_balance": "/v1/credits/balance",
+                "credits_burns": "/v1/credits/burns",
+                "dauntless_payout_ata": state.dauntless_payout_ata.to_string(),
                 "min_deposit_lamports": state.config.min_deposit_lamports,
                 "accepted_headers": [
                     "Authorization: Bearer <key>",
@@ -740,8 +780,25 @@ async fn landing_handler(State(state): State<Arc<AppState>>) -> Html<String> {
 }
 
 // ============================================================================
-// Self-Serve SOL Credits (/v1/credits/quote, /v1/credits/claim, /v1/credits/balance)
+// Self-Serve SOL & $DAUNTLESS Credits (/v1/credits/quote, /claim, /balance, /burns)
 // ============================================================================
+
+#[derive(Serialize)]
+struct DauntlessQuoteInfo {
+    mint: &'static str,
+    decimals: u8,
+    token_program: &'static str,
+    payout_owner: String,
+    payout_ata: String,
+    burn_bps: u16,
+    discount_bps: u16,
+    lamports_per_dauntless: u64,
+    price_source: String,
+    tokens_per_1000_dauntless: u64,
+    min_deposit_dauntless_raw: u64,
+    min_deposit_dauntless_ui: f64,
+    instructions: Vec<String>,
+}
 
 #[derive(Serialize)]
 struct CreditsQuoteResponse {
@@ -756,8 +813,10 @@ struct CreditsQuoteResponse {
     tokens_per_sol: u64,
     claim_endpoint: &'static str,
     balance_endpoint: &'static str,
+    burns_endpoint: &'static str,
     rpc_configured: bool,
     instructions: Vec<String>,
+    dauntless: DauntlessQuoteInfo,
 }
 
 async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<CreditsQuoteResponse> {
@@ -767,6 +826,41 @@ async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<Credi
     let min_tokens = min_lamports / price;
     let tokens_per_sol = 1_000_000_000u64 / price;
     let payout = state.node_address.to_string();
+    let payout_ata = state.dauntless_payout_ata.to_string();
+
+    let dauntless_price = state
+        .dauntless_price_oracle
+        .quote_lamports_per_unit(&state.http)
+        .await;
+    let lpd = dauntless_price.lamports_per_dauntless;
+    let min_dauntless_raw = compute_min_deposit_dauntless_raw(min_lamports, lpd);
+    let min_dauntless_ui = dauntless_raw_to_ui(min_dauntless_raw);
+    let tokens_per_1000 =
+        compute_tokens_per_1000_dauntless(lpd, price, DAUNTLESS_DISCOUNT_BPS);
+
+    let dauntless = DauntlessQuoteInfo {
+        mint: DAUNTLESS_MINT,
+        decimals: DAUNTLESS_DECIMALS,
+        token_program: SPL_TOKEN_PROGRAM_ID,
+        payout_owner: payout.clone(),
+        payout_ata: payout_ata.clone(),
+        burn_bps: DAUNTLESS_BURN_BPS,
+        discount_bps: DAUNTLESS_DISCOUNT_BPS,
+        lamports_per_dauntless: lpd,
+        price_source: dauntless_price.source,
+        tokens_per_1000_dauntless: tokens_per_1000,
+        min_deposit_dauntless_raw: min_dauntless_raw,
+        min_deposit_dauntless_ui: min_dauntless_ui,
+        instructions: vec![
+            format!(
+                "1. Send at least {min_dauntless_ui:.2} $DAUNTLESS (mint {DAUNTLESS_MINT}) to the node's SPL Associated Token Account {payout_ata} (owner {payout})."
+            ),
+            format!(
+                "2. Paying in $DAUNTLESS gives 20% off vs SOL (1.25x compute tokens: ~{tokens_per_1000} tokens per 1,000 $DAUNTLESS), and 30% of every $DAUNTLESS deposit is permanently burned on-chain via SPL Token Burn."
+            ),
+            "3. Wait for confirmation (~1s), then POST {\"tx_signature\": \"<solana_tx_sig>\"} to /v1/credits/claim to execute the 30% burn on-chain and receive your dnt_... API key + burn_tx_signature receipt.".to_string(),
+        ],
+    };
 
     Json(CreditsQuoteResponse {
         payout_pubkey: payout.clone(),
@@ -780,14 +874,16 @@ async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<Credi
         tokens_per_sol,
         claim_endpoint: "/v1/credits/claim",
         balance_endpoint: "/v1/credits/balance",
+        burns_endpoint: "/v1/credits/burns",
         rpc_configured: state.config.rpc_url.is_some(),
         instructions: vec![
             format!(
-                "1. Send at least {min_sol:.4} SOL ({min_lamports} lamports = {min_tokens} tokens) of native SOL to {payout} on Solana."
+                "1. Send at least {min_sol:.4} SOL ({min_lamports} lamports = {min_tokens} tokens) of native SOL to {payout} on Solana — OR pay in $DAUNTLESS (20% off, 30% burned on-chain) to ATA {payout_ata}."
             ),
             "2. Wait for confirmation (~1s), then POST {\"tx_signature\": \"<solana_tx_sig>\"} to /v1/credits/claim (optionally include \"api_key\": \"dnt_...\" to top up an existing key).".to_string(),
             "3. Pass the returned api_key as Authorization: Bearer dnt_... to /v1/chat/completions or /v1/infer.".to_string(),
         ],
+        dauntless,
     })
 }
 
@@ -803,29 +899,45 @@ async fn credits_claim_handler(
     Json(req): Json<CreditsClaimRequest>,
 ) -> Result<Json<crate::credits::CreditClaimOutcome>, ApiError> {
     let payout_pubkey = state.node_address.to_string();
+    let dauntless_price = state
+        .dauntless_price_oracle
+        .quote_lamports_per_unit(&state.http)
+        .await;
+
     let outcome = state
         .credits
-        .claim_sol_deposit(
+        .claim_deposit(
             &state.rpc_http,
             state.config.rpc_url.as_deref(),
             &payout_pubkey,
+            &state.dauntless_payout_ata,
             &req.tx_signature,
             req.api_key.as_deref(),
             state.config.lamports_per_token,
             state.config.min_deposit_lamports,
+            dauntless_price.lamports_per_dauntless,
+            state.dauntless_burn_executor.as_ref(),
         )
         .await?;
 
     info!(
+        payment_asset = %outcome.payment_asset,
         tx_signature = %outcome.tx_signature,
+        burn_tx_signature = outcome.burn_tx_signature.as_deref().unwrap_or(""),
         lamports_received = outcome.lamports_received,
+        dauntless_received_raw = outcome.dauntless_received_raw.unwrap_or(0),
+        dauntless_burned_raw = outcome.dauntless_burned_raw.unwrap_or(0),
         tokens_added = outcome.tokens_added,
         tokens_remaining = outcome.tokens_remaining,
         top_up = req.api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
-        "credited self-serve SOL deposit"
+        "credited self-serve compute deposit"
     );
 
     Ok(Json(outcome))
+}
+
+async fn credits_burns_handler(State(state): State<Arc<AppState>>) -> Json<BurnsSummaryResponse> {
+    Json(state.credits.burns_summary())
 }
 
 async fn credits_balance_handler(

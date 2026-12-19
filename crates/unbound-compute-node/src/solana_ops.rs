@@ -9,13 +9,17 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use solana_address::Address;
 use solana_hash::Hash;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_message::{Message as LegacyMessage, VersionedMessage};
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 use unbound_compute_court_prog::{
     state::{
         NodeBondAccount, MIN_NODE_BOND_LAMPORTS, NODE_BOND_SIZE, NODE_STATUS_ACTIVE,
@@ -39,6 +43,362 @@ pub const PINNED_INFERSYNC_TX: &str =
     "4z9XkGGGv8LsvbU13q9mJyQDmSbhvMuzKHPQpttr1P5Q31v3pNKQGo2TXbFNL5U8excGidq2NyyrYbxfdmfuxm27";
 pub const PINNED_ARK0001_FINALIZE_TX: &str =
     "4ZeAHo7YMb5toK3bT9sRaytATzSGZ8MFTJ4sPeT9M2iRUD5gRKxnYv4oCUnJ2ycp8AQSNQYPVqDCeuXsf2XgvSX3";
+
+/// `$DAUNTLESS` SPL Token Mint (Mainnet, 6 decimals, standard SPL Token program).
+pub const DAUNTLESS_MINT: &str = "EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa";
+pub const DAUNTLESS_DECIMALS: u8 = 6;
+pub const DAUNTLESS_RAW_PER_UNIT: u64 = 1_000_000;
+/// Standard Solana SPL Token program ID.
+pub const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+/// Standard Solana Associated Token Account (ATA) program ID.
+pub const SPL_ATA_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+/// SPL Token `Burn` instruction opcode (`8u8` + little-endian `u64` amount).
+pub const SPL_TOKEN_IX_BURN: u8 = 8;
+/// Percentage of every `$DAUNTLESS` compute purchase permanently burned on-chain (30.00%).
+pub const DAUNTLESS_BURN_BPS: u16 = 3_000;
+/// Discount granted when paying in `$DAUNTLESS` vs SOL (20.00% off = 1.25x compute tokens).
+pub const DAUNTLESS_DISCOUNT_BPS: u16 = 2_000;
+/// Live DexScreener token pairs endpoint for `$DAUNTLESS`.
+pub const DEXSCREENER_DAUNTLESS_URL: &str =
+    "https://api.dexscreener.com/latest/dex/tokens/EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa";
+/// Cache TTL for live DexScreener `$DAUNTLESS` price quote.
+pub const DAUNTLESS_PRICE_CACHE_TTL_SECS: u64 = 60;
+/// Sanity clamp lower bound: `1e-9` SOL per 1.0 `$DAUNTLESS` (1 lamport).
+pub const MIN_DAUNTLESS_LAMPORTS_PER_UNIT: u64 = 1;
+/// Sanity clamp upper bound: `1e-2` SOL per 1.0 `$DAUNTLESS` (10,000,000 lamports).
+pub const MAX_DAUNTLESS_LAMPORTS_PER_UNIT: u64 = 10_000_000;
+/// Safe fallback price (lamports per 1.0 `$DAUNTLESS`) if DexScreener is unreachable.
+pub const DEFAULT_DAUNTLESS_LAMPORTS_PER_UNIT: u64 = 600;
+
+/// Returns the parsed `$DAUNTLESS` SPL Mint `Address`.
+pub fn dauntless_mint_address() -> Address {
+    Address::from_str(DAUNTLESS_MINT).expect("valid DAUNTLESS_MINT constant")
+}
+
+/// Returns the parsed SPL Token Program `Address`.
+pub fn spl_token_program_address() -> Address {
+    Address::from_str(SPL_TOKEN_PROGRAM_ID).expect("valid SPL_TOKEN_PROGRAM_ID constant")
+}
+
+/// Returns the parsed Associated Token Account Program `Address`.
+pub fn spl_ata_program_address() -> Address {
+    Address::from_str(SPL_ATA_PROGRAM_ID).expect("valid SPL_ATA_PROGRAM_ID constant")
+}
+
+/// Deterministically derives the canonical SPL Associated Token Account (ATA) PDA:
+/// `find_program_address(&[owner, TOKEN_PROGRAM, mint], ATA_PROGRAM)`.
+pub fn derive_associated_token_address(owner: &Address, mint: &Address) -> (Address, u8) {
+    let token_program = spl_token_program_address();
+    let ata_program = spl_ata_program_address();
+    Address::find_program_address(
+        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+        &ata_program,
+    )
+}
+
+/// Builds a canonical SPL Token `Burn` instruction (opcode `8` + 8-byte LE `u64` amount).
+/// Accounts: `[source_ata (writable), mint (writable), owner (signer)]`.
+pub fn ix_spl_token_burn(
+    source_ata: Address,
+    mint: Address,
+    owner: Address,
+    amount_raw: u64,
+) -> Instruction {
+    let mut data = Vec::with_capacity(9);
+    data.push(SPL_TOKEN_IX_BURN);
+    data.extend_from_slice(&amount_raw.to_le_bytes());
+
+    Instruction {
+        program_id: spl_token_program_address(),
+        accounts: vec![
+            AccountMeta::new(source_ata, false),
+            AccountMeta::new(mint, false),
+            AccountMeta::new_readonly(owner, true),
+        ],
+        data,
+    }
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Abstraction for broadcasting and confirming an on-chain SPL Token `Burn` transaction,
+/// allowing unit and HTTP integration tests to inject deterministic mocks without spending SOL.
+pub trait DauntlessBurnExecutor: Send + Sync {
+    fn burn_dauntless<'a>(
+        &'a self,
+        http: &'a Client,
+        rpc_url: &'a str,
+        source_ata: Address,
+        mint: Address,
+        amount_raw: u64,
+    ) -> BoxFuture<'a, Result<String>>;
+}
+
+/// Production SPL Token `Burn` executor signed with the node's Ed25519 keypair.
+pub struct RpcDauntlessBurnExecutor {
+    keypair: Keypair,
+}
+
+impl RpcDauntlessBurnExecutor {
+    pub fn new(keypair: Keypair) -> Self {
+        Self { keypair }
+    }
+}
+
+impl DauntlessBurnExecutor for RpcDauntlessBurnExecutor {
+    fn burn_dauntless<'a>(
+        &'a self,
+        http: &'a Client,
+        rpc_url: &'a str,
+        source_ata: Address,
+        mint: Address,
+        amount_raw: u64,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            if amount_raw == 0 {
+                bail!("refusing to broadcast zero-amount SPL Burn transaction");
+            }
+            let owner_pk = self.keypair.pubkey();
+            let ix = ix_spl_token_burn(source_ata, mint, owner_pk, amount_raw);
+
+            let bh_res = rpc_call(
+                http,
+                rpc_url,
+                "getLatestBlockhash",
+                json!([{"commitment": "confirmed"}]),
+            )
+            .await?;
+            let bh_str = bh_res["value"]["blockhash"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing blockhash in getLatestBlockhash response"))?;
+            let blockhash = Hash::from_str(bh_str).map_err(|_| anyhow!("invalid blockhash"))?;
+
+            let msg = LegacyMessage::new_with_blockhash(&[ix], Some(&owner_pk), &blockhash);
+            let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[&self.keypair])
+                .map_err(|e| anyhow!("failed to sign SPL Burn transaction: {e}"))?;
+
+            let raw = wincode::serialize(&tx).map_err(|e| anyhow!("SPL Burn tx serialize failed: {e}"))?;
+            let b64 = B64.encode(&raw);
+
+            let sig_val = rpc_call(
+                http,
+                rpc_url,
+                "sendTransaction",
+                json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 3}]),
+            )
+            .await?;
+            let sig = sig_val
+                .as_str()
+                .ok_or_else(|| anyhow!("missing signature in sendTransaction response"))?
+                .to_string();
+
+            // Poll for confirmation (up to 30s). Only return Ok once confirmed/finalized with err == null.
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Ok(st) = rpc_call(
+                    http,
+                    rpc_url,
+                    "getSignatureStatuses",
+                    json!([[&sig], {"searchTransactionHistory": true}]),
+                )
+                .await
+                {
+                    let status_obj = &st["value"][0];
+                    if !status_obj.is_null() {
+                        if !status_obj["err"].is_null() {
+                            bail!("SPL Burn transaction failed on-chain: {}", status_obj["err"]);
+                        }
+                        let conf = status_obj["confirmationStatus"].as_str().unwrap_or("");
+                        if conf == "confirmed" || conf == "finalized" {
+                            return Ok(sig);
+                        }
+                    }
+                }
+            }
+
+            bail!("SPL Burn transaction {sig} was not confirmed within 30s")
+        })
+    }
+}
+
+/// Snapshot of the live `$DAUNTLESS` price in lamports per 1.0 `$DAUNTLESS` token.
+#[derive(Clone, Debug, Serialize)]
+pub struct DauntlessPriceQuote {
+    pub lamports_per_dauntless: u64,
+    pub price_native_sol: f64,
+    pub source: String,
+    pub liquidity_usd: Option<f64>,
+    pub fetched_at_unix: u64,
+}
+
+struct CachedDauntlessPrice {
+    fetched_at: Instant,
+    quote: DauntlessPriceQuote,
+}
+
+/// Safe, sanity-clamped, 60-second-cached `$DAUNTLESS` price oracle backed by DexScreener
+/// with optional static env override (`COMPUTE_DAUNTLESS_LAMPORTS_PER_TOKEN_UNIT`) and fallback.
+pub struct DauntlessPriceOracle {
+    override_lamports_per_unit: Option<u64>,
+    dexscreener_url: String,
+    cache_ttl: Duration,
+    cache: RwLock<Option<CachedDauntlessPrice>>,
+}
+
+impl DauntlessPriceOracle {
+    pub fn new(
+        override_lamports_per_unit: Option<u64>,
+        dexscreener_url: Option<String>,
+    ) -> Self {
+        let clamped_override = override_lamports_per_unit.map(|v| {
+            v.clamp(
+                MIN_DAUNTLESS_LAMPORTS_PER_UNIT,
+                MAX_DAUNTLESS_LAMPORTS_PER_UNIT,
+            )
+        });
+        Self {
+            override_lamports_per_unit: clamped_override,
+            dexscreener_url: dexscreener_url
+                .unwrap_or_else(|| DEXSCREENER_DAUNTLESS_URL.to_string()),
+            cache_ttl: Duration::from_secs(DAUNTLESS_PRICE_CACHE_TTL_SECS),
+            cache: RwLock::new(None),
+        }
+    }
+
+    /// Returns a bounded, never-zero `$DAUNTLESS` price quote (lamports per 1.0 `$DAUNTLESS`).
+    pub async fn quote_lamports_per_unit(&self, http: &Client) -> DauntlessPriceQuote {
+        if let Some(ov) = self.override_lamports_per_unit {
+            return DauntlessPriceQuote {
+                lamports_per_dauntless: ov,
+                price_native_sol: ov as f64 / 1e9,
+                source: "env_override".to_string(),
+                liquidity_usd: None,
+                fetched_at_unix: now_unix_secs(),
+            };
+        }
+
+        if let Some(ref cached) = *self.cache.read().await {
+            if cached.fetched_at.elapsed() < self.cache_ttl {
+                return cached.quote.clone();
+            }
+        }
+
+        match fetch_dexscreener_dauntless_quote(http, &self.dexscreener_url).await {
+            Ok(quote) => {
+                let mut w = self.cache.write().await;
+                *w = Some(CachedDauntlessPrice {
+                    fetched_at: Instant::now(),
+                    quote: quote.clone(),
+                });
+                quote
+            }
+            Err(_) => {
+                if let Some(ref cached) = *self.cache.read().await {
+                    let mut stale = cached.quote.clone();
+                    stale.source = "dexscreener_stale_cache".to_string();
+                    return stale;
+                }
+                DauntlessPriceQuote {
+                    lamports_per_dauntless: DEFAULT_DAUNTLESS_LAMPORTS_PER_UNIT,
+                    price_native_sol: DEFAULT_DAUNTLESS_LAMPORTS_PER_UNIT as f64 / 1e9,
+                    source: "fallback_default".to_string(),
+                    liquidity_usd: None,
+                    fetched_at_unix: now_unix_secs(),
+                }
+            }
+        }
+    }
+}
+
+/// Parses a DexScreener token pairs JSON payload and picks the highest-liquidity Solana pair
+/// where `baseToken.address == DAUNTLESS_MINT`, applying the `[1e-9, 1e-2]` SOL sanity clamp.
+pub fn parse_dexscreener_dauntless_lamports(body: &Value) -> Option<(u64, f64, Option<f64>)> {
+    let pairs = body.get("pairs").and_then(Value::as_array)?;
+    let mut best: Option<(f64, f64, Option<f64>)> = None; // (liq_sort, price_native, liq_opt)
+
+    for pair in pairs {
+        let chain_ok = pair
+            .get("chainId")
+            .and_then(Value::as_str)
+            .map(|c| c.eq_ignore_ascii_case("solana"))
+            .unwrap_or(false);
+        if !chain_ok {
+            continue;
+        }
+        let base_ok = pair
+            .pointer("/baseToken/address")
+            .and_then(Value::as_str)
+            .map(|a| a == DAUNTLESS_MINT)
+            .unwrap_or(false);
+        if !base_ok {
+            continue;
+        }
+        let price_native: f64 = match pair.get("priceNative") {
+            Some(Value::String(s)) => match s.trim().parse::<f64>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(Value::Number(n)) => match n.as_f64() {
+                Some(v) => v,
+                None => continue,
+            },
+            _ => continue,
+        };
+        if !price_native.is_finite() || price_native <= 0.0 {
+            continue;
+        }
+        let liq_usd = pair
+            .pointer("/liquidity/usd")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let liq_sort = liq_usd.unwrap_or(0.0);
+
+        match best {
+            Some((best_liq, _, _)) if liq_sort <= best_liq => {}
+            _ => best = Some((liq_sort, price_native, liq_usd)),
+        }
+    }
+
+    let (_, raw_price_native, liq_usd) = best?;
+    let min_sol = MIN_DAUNTLESS_LAMPORTS_PER_UNIT as f64 / 1e9;
+    let max_sol = MAX_DAUNTLESS_LAMPORTS_PER_UNIT as f64 / 1e9;
+    let clamped_sol = raw_price_native.clamp(min_sol, max_sol);
+    let lamports = (clamped_sol * 1e9)
+        .round()
+        .clamp(
+            MIN_DAUNTLESS_LAMPORTS_PER_UNIT as f64,
+            MAX_DAUNTLESS_LAMPORTS_PER_UNIT as f64,
+        ) as u64;
+    Some((lamports, clamped_sol, liq_usd))
+}
+
+async fn fetch_dexscreener_dauntless_quote(
+    http: &Client,
+    url: &str,
+) -> Result<DauntlessPriceQuote> {
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| anyhow!("DexScreener HTTP request failed"))?;
+    if !resp.status().is_success() {
+        bail!("DexScreener returned HTTP {}", resp.status());
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| anyhow!("DexScreener returned non-JSON body"))?;
+    let (lamports, price_native_sol, liquidity_usd) =
+        parse_dexscreener_dauntless_lamports(&body)
+            .ok_or_else(|| anyhow!("no valid Solana DAUNTLESS pair found in DexScreener response"))?;
+    Ok(DauntlessPriceQuote {
+        lamports_per_dauntless: lamports,
+        price_native_sol,
+        source: "dexscreener".to_string(),
+        liquidity_usd,
+        fetched_at_unix: now_unix_secs(),
+    })
+}
 
 fn node_status_label(status: u8) -> &'static str {
     match status {
@@ -722,5 +1082,104 @@ pub async fn fetch_network_proofs(
         pinned_proofs: pinned_mainnet_proofs(),
         feeds,
         recent_transactions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_canonical_ata_matches_spl_token_cli() {
+        let owner = Address::from_str("3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3").unwrap();
+        let mint = dauntless_mint_address();
+        let (ata, _bump) = derive_associated_token_address(&owner, &mint);
+        assert_eq!(
+            ata.to_string(),
+            "6MZSv4G2tE7Xw8AWw1NK71WVuFhi3sSyJYRBB9VxycDw"
+        );
+    }
+
+    #[test]
+    fn spl_token_burn_instruction_binary_layout_and_accounts() {
+        let owner = Address::from_str("3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3").unwrap();
+        let mint = dauntless_mint_address();
+        let (ata, _) = derive_associated_token_address(&owner, &mint);
+        let amount_raw: u64 = 300_000_000; // 300.000000 $DAUNTLESS
+
+        let ix = ix_spl_token_burn(ata, mint, owner, amount_raw);
+        assert_eq!(ix.program_id, spl_token_program_address());
+        assert_eq!(ix.data.len(), 9);
+        assert_eq!(ix.data[0], 8u8);
+        assert_eq!(&ix.data[1..9], &amount_raw.to_le_bytes());
+
+        assert_eq!(ix.accounts.len(), 3);
+        assert_eq!(ix.accounts[0], AccountMeta::new(ata, false));
+        assert_eq!(ix.accounts[1], AccountMeta::new(mint, false));
+        assert_eq!(ix.accounts[2], AccountMeta::new_readonly(owner, true));
+    }
+
+    #[test]
+    fn dexscreener_parser_picks_highest_liquidity_solana_pair_and_clamps() {
+        let payload = json!({
+            "pairs": [
+                {
+                    "chainId": "ethereum",
+                    "baseToken": { "address": DAUNTLESS_MINT },
+                    "priceNative": "0.005",
+                    "liquidity": { "usd": 999999.0 }
+                },
+                {
+                    "chainId": "solana",
+                    "baseToken": { "address": "WrongMint111111111111111111111111111111111" },
+                    "priceNative": "0.004",
+                    "liquidity": { "usd": 500000.0 }
+                },
+                {
+                    "chainId": "solana",
+                    "baseToken": { "address": DAUNTLESS_MINT },
+                    "priceNative": "0.0000006128",
+                    "liquidity": { "usd": 35.94 }
+                },
+                {
+                    "chainId": "solana",
+                    "baseToken": { "address": DAUNTLESS_MINT },
+                    "priceNative": "0.0000006026",
+                    "liquidity": { "usd": 14551.93 }
+                }
+            ]
+        });
+
+        let (lamports, _sol, liq) = parse_dexscreener_dauntless_lamports(&payload).unwrap();
+        assert_eq!(lamports, 603);
+        assert_eq!(liq, Some(14551.93));
+
+        // Upper clamp: 5.0 SOL per token -> clamped to 1e-2 SOL = 10_000_000 lamports
+        let huge = json!({
+            "pairs": [{
+                "chainId": "solana",
+                "baseToken": { "address": DAUNTLESS_MINT },
+                "priceNative": "5.0",
+                "liquidity": { "usd": 100.0 }
+            }]
+        });
+        assert_eq!(
+            parse_dexscreener_dauntless_lamports(&huge).unwrap().0,
+            MAX_DAUNTLESS_LAMPORTS_PER_UNIT
+        );
+
+        // Lower clamp: 1e-14 SOL per token -> clamped to 1e-9 SOL = 1 lamport
+        let tiny = json!({
+            "pairs": [{
+                "chainId": "solana",
+                "baseToken": { "address": DAUNTLESS_MINT },
+                "priceNative": "0.00000000000001",
+                "liquidity": { "usd": 100.0 }
+            }]
+        });
+        assert_eq!(
+            parse_dexscreener_dauntless_lamports(&tiny).unwrap().0,
+            MIN_DAUNTLESS_LAMPORTS_PER_UNIT
+        );
     }
 }

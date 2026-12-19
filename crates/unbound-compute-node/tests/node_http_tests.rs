@@ -2,7 +2,10 @@
 //! verification, `DAUNTLESS_CC_V01` ChunkVoucher validation, 6-round bisection midpoint +
 //! single-tile Q4_K Merkle proof defense, and bit-exact CPU/CUDA parity.
 
-use axum::{routing::post as axum_post, Json as AxumJson, Router as AxumRouter};
+use axum::{
+    routing::{get as axum_get, post as axum_post},
+    Json as AxumJson, Router as AxumRouter,
+};
 use base64::{engine::general_purpose, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::Client;
@@ -28,7 +31,11 @@ use unbound_compute_node::{
         build_router, parse_cors_origins, AppState, NodeConfig, DEFAULT_CORS_ORIGINS,
         DEFAULT_LLAMA_MODEL, DEFAULT_MAX_CHAT_TOKENS, DEFAULT_MAX_CONCURRENT_CHAT,
     },
-    solana_ops::keypair_to_signing_key,
+    solana_ops::{
+        dauntless_mint_address, derive_associated_token_address, keypair_to_signing_key, BoxFuture,
+        DauntlessBurnExecutor, DauntlessPriceOracle, DAUNTLESS_BURN_BPS, DAUNTLESS_DECIMALS,
+        DAUNTLESS_DISCOUNT_BPS, DAUNTLESS_MINT, SPL_TOKEN_PROGRAM_ID,
+    },
 };
 
 struct TestServerOpts {
@@ -37,6 +44,9 @@ struct TestServerOpts {
     rpc_url: Option<String>,
     lamports_per_token: u64,
     min_deposit_lamports: u64,
+    dauntless_lamports_per_unit_override: Option<u64>,
+    dauntless_dexscreener_url: Option<String>,
+    burn_executor: Option<Arc<dyn DauntlessBurnExecutor>>,
     credits_file: Option<PathBuf>,
     max_concurrent_chat: usize,
     chat_queue_timeout: Option<std::time::Duration>,
@@ -54,6 +64,9 @@ impl Default for TestServerOpts {
             rpc_url: None,
             lamports_per_token: 1_000,
             min_deposit_lamports: DEFAULT_MIN_DEPOSIT_LAMPORTS,
+            dauntless_lamports_per_unit_override: Some(600),
+            dauntless_dexscreener_url: None,
+            burn_executor: None,
             credits_file: None,
             max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
             chat_queue_timeout: None,
@@ -91,11 +104,21 @@ async fn spawn_test_server_with_opts(
             cors_origins: parse_cors_origins(DEFAULT_CORS_ORIGINS),
             credits_file: opts.credits_file,
             min_deposit_lamports: opts.min_deposit_lamports,
+            dauntless_lamports_per_unit_override: opts.dauntless_lamports_per_unit_override,
         },
         engine,
     );
     if let Some(timeout) = opts.chat_queue_timeout {
         state_raw = state_raw.with_chat_queue_timeout(timeout);
+    }
+    if let Some(dex_url) = opts.dauntless_dexscreener_url {
+        state_raw = state_raw.with_dauntless_price_oracle(Arc::new(DauntlessPriceOracle::new(
+            opts.dauntless_lamports_per_unit_override,
+            Some(dex_url),
+        )));
+    }
+    if let Some(executor) = opts.burn_executor {
+        state_raw = state_raw.with_burn_executor(executor);
     }
     let state = Arc::new(state_raw);
 
@@ -2374,4 +2397,443 @@ async fn network_proofs_fetches_live_feeds_pinned_proofs_and_caches_30s() {
     assert!(html.contains(PINNED_INFERSYNC_TX));
     assert!(html.contains(PINNED_ARK0001_FINALIZE_TX));
     assert!(html.contains("join-dauntless-compute.sh"));
+    assert!(html.contains("$DAUNTLESS Burned"));
+    assert!(html.contains("Pay in $DAUNTLESS"));
+    assert!(html.contains("/v1/credits/burns"));
+}
+
+struct MockBurnCall {
+    source_ata: Address,
+    mint: Address,
+    amount_raw: u64,
+}
+
+struct MockDauntlessBurner {
+    fail_remaining: std::sync::atomic::AtomicUsize,
+    burn_sig: String,
+    calls: std::sync::Mutex<Vec<MockBurnCall>>,
+}
+
+impl MockDauntlessBurner {
+    fn new(fail_count: usize, burn_sig: String) -> Self {
+        Self {
+            fail_remaining: std::sync::atomic::AtomicUsize::new(fail_count),
+            burn_sig,
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl DauntlessBurnExecutor for MockDauntlessBurner {
+    fn burn_dauntless<'a>(
+        &'a self,
+        _http: &'a Client,
+        _rpc_url: &'a str,
+        source_ata: Address,
+        mint: Address,
+        amount_raw: u64,
+    ) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(MockBurnCall {
+                source_ata,
+                mint,
+                amount_raw,
+            });
+            let prev = self
+                .fail_remaining
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |cur| cur.checked_sub(1),
+                );
+            if prev.is_ok() {
+                anyhow::bail!("simulated RPC burn broadcast timeout");
+            }
+            Ok(self.burn_sig.clone())
+        })
+    }
+}
+
+#[tokio::test]
+async fn dauntless_spl_claim_30pct_burn_20pct_discount_rollback_replay_and_public_burns() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Spawn mock DexScreener server returning 600 lamports / $DAUNTLESS on highest-liquidity Solana pair
+    let dex_hits = Arc::new(AtomicUsize::new(0));
+    let dex_hits_srv = Arc::clone(&dex_hits);
+    let dex_app = AxumRouter::new().route(
+        "/tokens",
+        axum_get(move || {
+            let hits = Arc::clone(&dex_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                AxumJson(json!({
+                    "pairs": [
+                        {
+                            "chainId": "solana",
+                            "baseToken": { "address": DAUNTLESS_MINT },
+                            "priceNative": "0.0000009000",
+                            "liquidity": { "usd": 120.0 }
+                        },
+                        {
+                            "chainId": "solana",
+                            "baseToken": { "address": DAUNTLESS_MINT },
+                            "priceNative": "0.0000006000",
+                            "liquidity": { "usd": 18500.0 }
+                        }
+                    ]
+                }))
+            }
+        }),
+    );
+    let dex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dex_addr = dex_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(dex_listener, dex_app).await.unwrap();
+    });
+    let dex_url = format!("http://{dex_addr}/tokens");
+
+    // 2. Build node keypair + canonical ATA + mock Solana RPC txs
+    let node_kp = Keypair::new();
+    let payout_owner = node_kp.pubkey();
+    let payout_owner_str = payout_owner.to_string();
+    let mint_addr = dauntless_mint_address();
+    let (payout_ata, _) = derive_associated_token_address(&payout_owner, &mint_addr);
+    let payout_ata_str = payout_ata.to_string();
+    let sender = "Sender1111111111111111111111111111111111111";
+    let sender_ata = "SenderATA1111111111111111111111111111111111";
+
+    let sig_dauntless = mock_sig(0xA1);
+    let sig_dauntless_self_burn = mock_sig(0xA2);
+    let sig_dauntless_too_small = mock_sig(0xA3);
+    let sig_burn_proof = mock_sig(0xB1);
+
+    let mut txs = HashMap::new();
+    // 1,000.000000 $DAUNTLESS = 1_000_000_000 raw
+    // At 600 lamports / $DAUNTLESS -> 600_000 lamports SOL-equiv
+    // At 10 lamports / token with 20% discount (1.25x) -> 75,000 tokens
+    // 30% burned on-chain -> 300_000_000 raw (300.0 $DAUNTLESS)
+    txs.insert(
+        sig_dauntless.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [10_000_000u64, 2_039_280u64, 2_039_280u64],
+                "postBalances": [9_995_000u64, 2_039_280u64, 2_039_280u64],
+                "preTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": sender,
+                        "uiTokenAmount": { "amount": "5000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": &payout_owner_str,
+                        "uiTokenAmount": { "amount": "0", "decimals": 6 }
+                    }
+                ],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": sender,
+                        "uiTokenAmount": { "amount": "4000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": &payout_owner_str,
+                        "uiTokenAmount": { "amount": "1000000000", "decimals": 6 }
+                    }
+                ]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, sender_ata, &payout_ata_str]
+                }
+            }
+        }),
+    );
+
+    // Bonus path: user transfers 700.0 $DAUNTLESS to payout_ata AND burns 300.0 $DAUNTLESS in the same tx!
+    txs.insert(
+        sig_dauntless_self_burn.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [10_000_000u64, 2_039_280u64, 2_039_280u64],
+                "postBalances": [9_995_000u64, 2_039_280u64, 2_039_280u64],
+                "preTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": sender,
+                        "uiTokenAmount": { "amount": "4000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": &payout_owner_str,
+                        "uiTokenAmount": { "amount": "700000000", "decimals": 6 }
+                    }
+                ],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": sender,
+                        "uiTokenAmount": { "amount": "3000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": &payout_owner_str,
+                        "uiTokenAmount": { "amount": "1400000000", "decimals": 6 }
+                    }
+                ]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, sender_ata, &payout_ata_str]
+                }
+            }
+        }),
+    );
+
+    // Below minimum deposit: 100 $DAUNTLESS (60,000 lamports < min_deposit_lamports 300,000)
+    txs.insert(
+        sig_dauntless_too_small.clone(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [10_000_000u64, 2_039_280u64, 2_039_280u64],
+                "postBalances": [9_995_000u64, 2_039_280u64, 2_039_280u64],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": &payout_owner_str,
+                        "uiTokenAmount": { "amount": "100000000", "decimals": 6 }
+                    }
+                ]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [sender, sender_ata, &payout_ata_str]
+                }
+            }
+        }),
+    );
+
+    let mock_rpc = spawn_mock_solana_rpc(Arc::new(txs)).await;
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    // Configure mock burner to fail on the 1st attempt and succeed on the 2nd attempt!
+    let mock_burner = Arc::new(MockDauntlessBurner::new(1, sig_burn_proof.clone()));
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dauntless_spl_credits_http_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let credits_path = tmp_dir.join("credits.json");
+
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        node_kp: Some(node_kp),
+        llama_server: Some(mock_llama),
+        rpc_url: Some(mock_rpc),
+        lamports_per_token: 10,
+        min_deposit_lamports: 300_000, // 500 $DAUNTLESS minimum @ 600 lamports/$DAUNTLESS
+        dauntless_lamports_per_unit_override: None,
+        dauntless_dexscreener_url: Some(dex_url),
+        burn_executor: Some(mock_burner.clone()),
+        credits_file: Some(credits_path.clone()),
+        require_payment: true,
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let http = Client::new();
+
+    // 3. GET /v1/credits/quote checks both backward-compatible SOL fields AND `dauntless` object
+    let quote: Value = http
+        .get(format!("{base}/v1/credits/quote"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quote["payout_pubkey"], payout_owner_str);
+    assert_eq!(quote["burns_endpoint"], "/v1/credits/burns");
+    let dq = &quote["dauntless"];
+    assert_eq!(dq["mint"], DAUNTLESS_MINT);
+    assert_eq!(dq["decimals"], DAUNTLESS_DECIMALS);
+    assert_eq!(dq["token_program"], SPL_TOKEN_PROGRAM_ID);
+    assert_eq!(dq["payout_owner"], payout_owner_str);
+    assert_eq!(dq["payout_ata"], payout_ata_str);
+    assert_eq!(dq["burn_bps"], DAUNTLESS_BURN_BPS);
+    assert_eq!(dq["discount_bps"], DAUNTLESS_DISCOUNT_BPS);
+    assert_eq!(dq["lamports_per_dauntless"], 600);
+    assert_eq!(dq["price_source"], "dexscreener");
+    assert_eq!(dq["tokens_per_1000_dauntless"], 75_000);
+    assert_eq!(dq["min_deposit_dauntless_raw"], 500_000_000);
+    assert_eq!(dq["min_deposit_dauntless_ui"], 500.0);
+    assert!(!dq["instructions"].as_array().unwrap().is_empty());
+
+    // Second quote hits 60s cache (DexScreener only queried once)
+    let _quote2: Value = http
+        .get(format!("{base}/v1/credits/quote"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dex_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Below-minimum $DAUNTLESS deposit rejected with 400 (burn executor not invoked)
+    let small_resp = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_dauntless_too_small }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(small_resp.status(), 400);
+    assert_eq!(mock_burner.calls.lock().unwrap().len(), 0);
+
+    // 5. Failed on-chain burn returns HTTP 502 and does NOT mark tx claimed or mint credits
+    let fail_resp = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_dauntless }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fail_resp.status(), 502);
+
+    let burns_after_fail: Value = http
+        .get(format!("{base}/v1/credits/burns"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(burns_after_fail["total_dauntless_burned_raw"], 0);
+    assert_eq!(burns_after_fail["total_dauntless_purchases"], 0);
+
+    // 6. Retry same tx_signature now succeeds! Exact 30% burned + 20% discount tokens minted!
+    let ok_resp = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_dauntless }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    let claim: Value = ok_resp.json().await.unwrap();
+    let api_key = claim["api_key"].as_str().unwrap().to_string();
+    assert!(api_key.starts_with("dnt_"));
+    assert_eq!(claim["payment_asset"], "DAUNTLESS");
+    assert_eq!(claim["dauntless_received_raw"], 1_000_000_000);
+    assert_eq!(claim["dauntless_received_ui"], 1000.0);
+    assert_eq!(claim["dauntless_burned_raw"], 300_000_000);
+    assert_eq!(claim["dauntless_burned_ui"], 300.0);
+    assert_eq!(claim["burn_bps"], 3000);
+    assert_eq!(claim["discount_bps"], 2000);
+    assert_eq!(claim["burn_tx_signature"], sig_burn_proof);
+    assert_eq!(claim["tokens_added"], 75_000);
+    assert_eq!(claim["tokens_remaining"], 75_000);
+    assert_eq!(claim["tx_signature"], sig_dauntless);
+
+    // Verify exact burn executor arguments (2 calls total: 1 failed + 1 succeeded)
+    {
+        let calls = mock_burner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].source_ata, payout_ata);
+        assert_eq!(calls[1].mint, mint_addr);
+        assert_eq!(calls[1].amount_raw, 300_000_000);
+    }
+
+    // 7. Replay rejection on same $DAUNTLESS tx returns 409 Conflict (and does NOT call burner again)
+    let replay = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": sig_dauntless }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 409);
+    assert_eq!(mock_burner.calls.lock().unwrap().len(), 2);
+
+    // 8. Minted key works immediately on /v1/chat/completions
+    let chat = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Paid with $DAUNTLESS!"}],
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 200);
+
+    // 9. Bonus self-burn tx: user already burned 30% on-chain -> no extra burner call, credits full 75,000 tokens!
+    let self_burn_resp = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({
+            "tx_signature": sig_dauntless_self_burn,
+            "api_key": api_key
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_burn_resp.status(), 200);
+    let self_burn_claim: Value = self_burn_resp.json().await.unwrap();
+    assert_eq!(self_burn_claim["payment_asset"], "DAUNTLESS");
+    assert_eq!(self_burn_claim["dauntless_received_raw"], 1_000_000_000);
+    assert_eq!(self_burn_claim["dauntless_burned_raw"], 300_000_000);
+    assert_eq!(self_burn_claim["burn_tx_signature"], sig_dauntless_self_burn);
+    assert_eq!(self_burn_claim["tokens_added"], 75_000);
+    assert_eq!(mock_burner.calls.lock().unwrap().len(), 2);
+
+    // 10. GET /v1/credits/burns is public, accurate, and contains ZERO api_key or api_key_hash!
+    let burns_text = http
+        .get(format!("{base}/v1/credits/burns"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let api_key_hash = unbound_compute_node::credits::hash_api_key(&api_key);
+    assert!(!burns_text.contains(&api_key));
+    assert!(!burns_text.contains(&api_key_hash));
+    assert!(!burns_text.contains("api_key"));
+
+    let burns: Value = serde_json::from_str(&burns_text).unwrap();
+    assert_eq!(burns["mint"], DAUNTLESS_MINT);
+    assert_eq!(burns["burn_bps"], 3000);
+    assert_eq!(burns["discount_bps"], 2000);
+    assert_eq!(burns["total_dauntless_burned_raw"], 600_000_000);
+    assert_eq!(burns["total_dauntless_burned_ui"], 600.0);
+    assert_eq!(burns["total_dauntless_purchases"], 2);
+    let recent = burns["recent_burns"].as_array().unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["burn_tx_signature"], sig_dauntless_self_burn);
+    assert_eq!(recent[1]["burn_tx_signature"], sig_burn_proof);
+    assert_eq!(recent[1]["deposit_tx_signature"], sig_dauntless);
+
+    // 11. Atomic credits.json persistence check (no plaintext api_key on disk, burns survive reload)
+    let disk_raw = std::fs::read_to_string(&credits_path).unwrap();
+    assert!(!disk_raw.contains(&api_key));
+    let reopened = unbound_compute_node::credits::CreditStore::open_or_create(credits_path).unwrap();
+    let reopened_burns = reopened.burns_summary();
+    assert_eq!(reopened_burns.total_dauntless_burned_raw, 600_000_000);
+    assert_eq!(reopened_burns.total_dauntless_purchases, 2);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

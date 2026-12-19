@@ -36,6 +36,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Run the Genesis Node #1 Verifiable Inference & Bisection Defender HTTP server.
     Serve {
@@ -140,6 +141,11 @@ enum Commands {
             default_value_t = DEFAULT_MIN_DEPOSIT_LAMPORTS
         )]
         min_deposit_lamports: u64,
+
+        /// Optional static override for `$DAUNTLESS` price in lamports per 1.0 `$DAUNTLESS` token.
+        /// When unset, live DexScreener price (cached 60s, clamped 1..=10_000_000 lamports) is used.
+        #[arg(long, env = "COMPUTE_DAUNTLESS_LAMPORTS_PER_TOKEN_UNIT")]
+        dauntless_lamports_per_token_unit: Option<u64>,
     },
 
     /// Build and submit `0x00 RegisterNode` to bond a GPU node in ComputeCourt (min 0.10 SOL).
@@ -266,6 +272,7 @@ async fn main() -> Result<()> {
             cors_origins,
             credits_file,
             min_deposit_lamports,
+            dauntless_lamports_per_token_unit,
         } => {
             let program_addr =
                 Address::from_str(&program_id).context("invalid --program-id base58")?;
@@ -344,6 +351,7 @@ async fn main() -> Result<()> {
                     cors_origins: parsed_cors,
                     credits_file: resolved_credits_file.clone(),
                     min_deposit_lamports,
+                    dauntless_lamports_per_unit_override: dauntless_lamports_per_token_unit,
                 },
                 engine,
                 credits_store,
@@ -353,6 +361,7 @@ async fn main() -> Result<()> {
             info!(
                 node_name = %node_name,
                 node_pubkey = %state.node_address,
+                dauntless_payout_ata = %state.dauntless_payout_ata,
                 node_bond_pda = %state.node_bond_pda,
                 program_id = %program_addr,
                 backend = %gpu.backend,

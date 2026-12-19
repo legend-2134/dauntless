@@ -6,6 +6,7 @@
 //! (`/v1/network/proofs`), live telemetry (`/health`, `/v1/node-info`), and self-serve SOL credits.
 
 use crate::server::AppState;
+use crate::solana_ops::DAUNTLESS_MINT;
 
 fn html_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -26,6 +27,11 @@ pub fn render_landing_html(state: &AppState) -> String {
     let gpu = state.engine.gpu_status();
     let node_name = html_escape(&state.config.node_name);
     let node_pubkey = html_escape(&state.node_address.to_string());
+    let dauntless_mint = html_escape(DAUNTLESS_MINT);
+    let dauntless_ata = html_escape(&state.dauntless_payout_ata.to_string());
+    let burns_snap = state.credits.burns_summary();
+    let initial_burned_ui = format!("{:.2}", burns_snap.total_dauntless_burned_ui);
+    let initial_burn_purchases = burns_snap.total_dauntless_purchases;
     let program_id = html_escape(&state.config.program_id.to_string());
     let bond_pda = html_escape(&state.node_bond_pda.to_string());
     let gpu_name = html_escape(&gpu.device_name);
@@ -295,10 +301,11 @@ pub fn render_landing_html(state: &AppState) -> String {
       <a href="#playground">Free Demo</a>
       <a href="#network">GPU Network</a>
       <a href="#proofs">Mainnet Proofs</a>
-      <a href="#credits">Pay With SOL</a>
+      <a href="#credits">SOL / $DAUNTLESS Credits</a>
       <a href="#quickstart">API Quickstart</a>
       <a href="#operators">Run a GPU Node</a>
       <a href="/health">/health</a>
+      <a href="/v1/credits/burns">/v1/credits/burns</a>
       <a href="/v1/network/nodes">/v1/network/nodes</a>
       <a href="/v1/network/proofs">/v1/network/proofs</a>
       <a href="https://github.com/legend-2134/dauntless" target="_blank" rel="noopener">GitHub</a>
@@ -339,6 +346,11 @@ pub fn render_landing_html(state: &AppState) -> String {
       <div class="stat-label">On-Chain Bond</div>
       <div class="stat-val green" id="stat-bond">checking...</div>
       <div class="stat-sub" id="stat-bond-sub">ComputeCourt Mainnet PDA</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">$DAUNTLESS Burned</div>
+      <div class="stat-val amber" id="stat-dauntless-burned">{initial_burned_ui} $DAUNTLESS</div>
+      <div class="stat-sub" id="stat-dauntless-burned-sub">{initial_burn_purchases} purchases · 30% burned on-chain</div>
     </div>
     <div class="stat">
       <div class="stat-label">Uptime &amp; Traffic</div>
@@ -514,28 +526,48 @@ pub fn render_landing_html(state: &AppState) -> String {
 
   <section class="section" id="credits">
     <div class="section-head">
-      <h2>Self-Serve SOL Credits (Instant API Key)</h2>
+      <h2>Self-Serve Credits (SOL or $DAUNTLESS &middot; 20% Off &amp; 30% Burned)</h2>
       <span class="section-meta" id="quote-summary">Min {min_dep_sol:.2} SOL = {min_dep_tokens} tokens · Replay-protected</span>
     </div>
     <p class="small-muted">
-      No sign-up, no email, no DMs. Send native SOL on Solana Mainnet to the node payout address below,
+      No sign-up, no email, no DMs. Send native <strong>SOL</strong> to the node payout address <em>or</em>
+      <strong>Pay in $DAUNTLESS (20% Off &middot; 30% Burned On-Chain)</strong> to the node's SPL Associated Token Account below,
       then submit the confirmed transaction signature to <code class="mono">POST /v1/credits/claim</code>
-      to immediately mint a <code class="mono">dnt_...</code> Bearer API key (or top up an existing key).
+      to mint a <code class="mono">dnt_...</code> Bearer API key immediately (or top up an existing key).
     </p>
-    <div class="chain-card" style="margin-bottom: 14px;">
-      <div class="k">Send Native SOL (min {min_dep_sol:.2} SOL / {min_dep_lamports} lamports) to Payout Address</div>
-      <div class="v" style="font-size:14px; color: var(--phosphor);" id="payout-addr">{node_pubkey}</div>
-      <div class="actions">
-        <button class="copy-btn" data-copy="{node_pubkey}">Copy Payout Pubkey</button>
-        <a href="/v1/credits/quote" target="_blank" rel="noopener">GET /v1/credits/quote &rarr;</a>
+    <div class="two-col" style="margin-bottom: 14px;">
+      <div class="chain-card">
+        <div class="k">Option A // Send Native SOL (min {min_dep_sol:.2} SOL / {min_dep_lamports} lamports)</div>
+        <div class="v" style="font-size:13.5px; color: var(--phosphor);" id="payout-addr">{node_pubkey}</div>
+        <div class="small-muted" style="font-family:var(--mono);font-size:11.5px;margin-top:6px;">
+          Standard rate: {lpt} lamports / compute token &middot; Instant Ed25519 receipt verification.
+        </div>
+        <div class="actions">
+          <button class="copy-btn" data-copy="{node_pubkey}">Copy SOL Address</button>
+          <a href="/v1/credits/quote" target="_blank" rel="noopener">GET /v1/credits/quote &rarr;</a>
+        </div>
+      </div>
+
+      <div class="chain-card" style="border-color: rgba(255, 176, 0, 0.45); background: linear-gradient(135deg, rgba(255, 176, 0, 0.08), rgba(0, 255, 102, 0.04));">
+        <div class="k" style="color: var(--amber);">Option B // Pay in $DAUNTLESS (20% Off &middot; 30% Burned On-Chain)</div>
+        <div class="v" style="font-size:13.5px; color: var(--amber);" id="dauntless-ata-addr">{dauntless_ata}</div>
+        <div class="small-muted" id="dauntless-quote-meta" style="font-family:var(--mono);font-size:11.5px;margin-top:6px;">
+          Mint: {dauntless_mint} &middot; 1.25&times; compute tokens vs SOL &middot; 30% SPL Token Burn executed on-chain before credit mint.
+        </div>
+        <div class="actions">
+          <button class="copy-btn" data-copy="{dauntless_ata}">Copy $DAUNTLESS ATA</button>
+          <button class="copy-btn" data-copy="{dauntless_mint}">Copy Mint</button>
+          <a href="https://solscan.io/account/{dauntless_ata}" target="_blank" rel="noopener">Solscan ATA &rarr;</a>
+          <a href="/v1/credits/burns" target="_blank" rel="noopener">Burn Ledger &rarr;</a>
+        </div>
       </div>
     </div>
 
     <div class="two-col">
       <div>
-        <div class="stat-label">1. Claim Transaction Signature &rarr; Mint / Top-Up Key</div>
+        <div class="stat-label">1. Claim SOL or $DAUNTLESS Tx Signature &rarr; Mint / Top-Up Key</div>
         <div class="input-row">
-          <input id="claim-sig" type="text" placeholder="Paste Solana tx signature (base58)..." />
+          <input id="claim-sig" type="text" placeholder="Paste confirmed SOL or $DAUNTLESS tx signature (base58)..." />
         </div>
         <div class="input-row">
           <input id="claim-existing-key" type="text" placeholder="Optional: existing dnt_... key to top up" />
@@ -556,16 +588,18 @@ pub fn render_landing_html(state: &AppState) -> String {
 
     <div class="code-wrap" style="margin-top: 16px;">
       <button class="copy-btn" data-copy-target="code-credits">Copy</button>
-      <pre id="code-credits"># 1. Fetch live payout pubkey &amp; pricing
+      <pre id="code-credits"># 1. Fetch live SOL &amp; $DAUNTLESS (20% off, 30% burned) quote
 curl -sS https://compute.dauntless.rip/v1/credits/quote | jq .
 
-# 2. Send >= {min_dep_sol:.2} SOL on Solana Mainnet to {node_pubkey}
-# 3. Claim your confirmed tx signature to mint a dnt_... Bearer API key
+# 2a. Send &gt;= {min_dep_sol:.2} SOL to {node_pubkey}
+# 2b. OR send $DAUNTLESS (mint {dauntless_mint}) to ATA {dauntless_ata} (20% off &amp; 30% burned on-chain!)
+# 3. Claim your confirmed tx signature to mint a dnt_... Bearer API key (+ burn_tx_signature for $DAUNTLESS)
 curl -sS -X POST https://compute.dauntless.rip/v1/credits/claim \
   -H "Content-Type: application/json" \
   -d '{{"tx_signature":"&lt;SOLANA_TX_SIGNATURE&gt;"}}' | jq .
 
-# 4. Check remaining credits anytime
+# 4. Inspect public $DAUNTLESS burn ledger or check your key balance
+curl -sS https://compute.dauntless.rip/v1/credits/burns | jq .
 curl -sS https://compute.dauntless.rip/v1/credits/balance \
   -H "Authorization: Bearer dnt_YOUR_API_KEY" | jq .</pre>
     </div>
@@ -857,12 +891,28 @@ cargo build --release -p unbound-compute-node
         out.textContent = "Error (" + res.status + "): " + (data.error || JSON.stringify(data));
       }} else {{
         out.className = "out-box ok";
-        out.textContent =
-          "API Key: " + data.api_key + "\n" +
-          "Tokens Added: " + fmtNum(data.tokens_added) + "\n" +
-          "Tokens Remaining: " + fmtNum(data.tokens_remaining) + "\n" +
-          "Lamports Received: " + fmtNum(data.lamports_received) + "\n" +
-          "Save your API key — it is only shown once!";
+        out.textContent = "";
+        const lines = [];
+        lines.push("API Key: " + data.api_key);
+        lines.push("Payment Asset: " + (data.payment_asset || "SOL"));
+        lines.push("Tokens Added: " + fmtNum(data.tokens_added));
+        lines.push("Tokens Remaining: " + fmtNum(data.tokens_remaining));
+        if (data.payment_asset === "DAUNTLESS") {{
+          lines.push("$DAUNTLESS Received: " + Number(data.dauntless_received_ui || 0).toLocaleString("en-US", {{ maximumFractionDigits: 6 }}) + " $DAUNTLESS (20% off = 1.25x tokens)");
+          lines.push("$DAUNTLESS Burned On-Chain (30%): " + Number(data.dauntless_burned_ui || 0).toLocaleString("en-US", {{ maximumFractionDigits: 6 }}) + " $DAUNTLESS");
+        }} else {{
+          lines.push("Lamports Received: " + fmtNum(data.lamports_received));
+        }}
+        lines.push("Save your API key — it is only shown once!");
+        out.appendChild(document.createTextNode(lines.join("\n")));
+        if (data.burn_tx_signature) {{
+          out.appendChild(document.createTextNode("\nBurn Tx Proof: "));
+          out.appendChild(makeLink(
+            "https://solscan.io/tx/" + encodeURIComponent(data.burn_tx_signature),
+            data.burn_tx_signature + " (View on Solscan →)"
+          ));
+          refreshCreditsMeta();
+        }}
       }}
     }} catch (e) {{
       out.className = "out-box err";
@@ -1174,10 +1224,50 @@ cargo build --release -p unbound-compute-node
     demoBtn.addEventListener("click", function () {{ runDemoPlayground(); }});
   }}
 
+  async function refreshCreditsMeta() {{
+    try {{
+      const [bRes, qRes] = await Promise.all([
+        fetch("/v1/credits/burns", {{ cache: "no-store" }}),
+        fetch("/v1/credits/quote", {{ cache: "no-store" }})
+      ]);
+      if (bRes.ok) {{
+        const b = await bRes.json();
+        const burnedUi = Number(b.total_dauntless_burned_ui || 0);
+        const purchases = Number(b.total_dauntless_purchases || 0);
+        const burnedEl = document.getElementById("stat-dauntless-burned");
+        const burnedSub = document.getElementById("stat-dauntless-burned-sub");
+        if (burnedEl) {{
+          burnedEl.textContent = burnedUi.toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) + " $DAUNTLESS";
+        }}
+        if (burnedSub) {{
+          burnedSub.textContent = fmtNum(purchases) + " purchases · " + (Number(b.burn_bps || 3000) / 100).toFixed(0) + "% burned on-chain";
+        }}
+      }}
+      if (qRes.ok) {{
+        const q = await qRes.json();
+        const d = q.dauntless;
+        if (d) {{
+          const metaEl = document.getElementById("dauntless-quote-meta");
+          if (metaEl) {{
+            metaEl.textContent =
+              "Live quote: " + fmtNum(d.lamports_per_dauntless) + " lamports/$DAUNTLESS (" + (d.price_source || "live") +
+              ") · 1,000 $DAUNTLESS = " + fmtNum(d.tokens_per_1000_dauntless) + " tokens · min " +
+              Number(d.min_deposit_dauntless_ui || 0).toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) +
+              " $DAUNTLESS · 30% burned on-chain";
+          }}
+        }}
+      }}
+    }} catch (e) {{
+      // Keep previous rendered values on transient error
+    }}
+  }}
+
   refreshLive();
+  refreshCreditsMeta();
   refreshNetworkNodes();
   refreshNetworkProofs();
   setInterval(refreshLive, 10000);
+  setInterval(refreshCreditsMeta, 30000);
   setInterval(refreshNetworkNodes, 60000);
   setInterval(refreshNetworkProofs, 30000);
 }})();

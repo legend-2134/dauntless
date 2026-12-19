@@ -221,6 +221,16 @@ impl ComputeEngine {
         self.node_sk.verifying_key().to_bytes()
     }
 
+    /// Reconstructs a `solana_keypair::Keypair` from the node's Ed25519 signing key
+    /// for signing on-chain SPL Token `Burn` transactions (secret bytes are never logged).
+    pub(crate) fn node_solana_keypair(&self) -> solana_keypair::Keypair {
+        let mut full = [0u8; 64];
+        full[..32].copy_from_slice(&self.node_sk.to_bytes());
+        full[32..].copy_from_slice(&self.node_sk.verifying_key().to_bytes());
+        solana_keypair::Keypair::try_from(&full[..])
+            .expect("ed25519 signing key is a valid Solana keypair")
+    }
+
     pub fn gpu_status(&self) -> &GpuStatus {
         self.cuda.status()
     }

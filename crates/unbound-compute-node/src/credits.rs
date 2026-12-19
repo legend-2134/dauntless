@@ -1,23 +1,30 @@
-//! Self-serve pay-with-SOL credit vending ledger for `dauntless-compute-node`.
+//! Self-serve pay-with-SOL and pay-with-`$DAUNTLESS` credit vending ledger for `dauntless-compute-node`.
 //!
-//! Users send native SOL to the node's payout pubkey on Solana and submit the transaction
-//! signature to `POST /v1/credits/claim`. The node verifies the transaction via Solana JSON-RPC
-//! (`getTransaction`, `commitment: "confirmed"`, `maxSupportedTransactionVersion: 0`), computes
-//! exact net lamports received (`postBalances[idx] - preBalances[idx]`), enforces replay
-//! protection persisted atomically to disk, and mints or tops up a `dnt_<32-hex>` Bearer API key.
+//! Users send either:
+//! 1. Native SOL to the node's payout pubkey on Solana, OR
+//! 2. `$DAUNTLESS` SPL tokens (`EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa`, 6 decimals) to the
+//!    node's canonical Associated Token Account (20% discount = 1.25x tokens vs SOL; 30% permanently
+//!    burned on-chain via SPL Token `Burn` before credits are minted).
+//!
+//! Then submit the confirmed transaction signature to `POST /v1/credits/claim`.
 //!
 //! Security notes:
 //! - RPC URLs and API keys are NEVER logged.
 //! - API keys are stored on disk strictly as SHA-256 hex digests (never plaintext) with `0600`
 //!   permissions on Unix.
+//! - Public burn history (`GET /v1/credits/burns`) contains zero API keys or key hashes.
 
-use crate::solana_ops::rpc_call;
+use crate::solana_ops::{
+    dauntless_mint_address, rpc_call, DauntlessBurnExecutor, DAUNTLESS_BURN_BPS,
+    DAUNTLESS_DECIMALS, DAUNTLESS_DISCOUNT_BPS, DAUNTLESS_MINT, DAUNTLESS_RAW_PER_UNIT,
+};
 use anyhow::{anyhow, Context, Result};
 use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use solana_address::Address;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,16 +49,68 @@ pub struct CreditAccount {
     pub total_tokens_used: u64,
     pub total_requests: u64,
     pub total_lamports_paid: u64,
+    #[serde(default)]
+    pub total_dauntless_paid_raw: u64,
+    #[serde(default)]
+    pub total_dauntless_burned_raw: u64,
     pub created_unix: u64,
     pub updated_unix: u64,
+}
+
+fn default_payment_asset() -> String {
+    "SOL".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClaimedTxRecord {
     pub api_key_hash: String,
+    #[serde(default = "default_payment_asset")]
+    pub payment_asset: String,
     pub lamports_received: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dauntless_received_raw: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dauntless_burned_raw: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_tx_signature: Option<String>,
     pub tokens_credited: u64,
     pub claimed_unix: u64,
+}
+
+/// Public-safe record of a confirmed on-chain `$DAUNTLESS` burn triggered by a credit purchase.
+/// Strictly contains ZERO API keys or key hashes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BurnEventRecord {
+    pub burn_tx_signature: String,
+    pub deposit_tx_signature: String,
+    pub dauntless_received_raw: u64,
+    pub dauntless_burned_raw: u64,
+    pub burned_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BurnEventView {
+    pub burn_tx_signature: String,
+    pub deposit_tx_signature: String,
+    pub dauntless_received_raw: u64,
+    pub dauntless_received_ui: f64,
+    pub dauntless_burned_raw: u64,
+    pub dauntless_burned_ui: f64,
+    pub burned_at_unix: u64,
+    pub burn_solscan_url: String,
+    pub deposit_solscan_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BurnsSummaryResponse {
+    pub mint: &'static str,
+    pub decimals: u8,
+    pub burn_bps: u16,
+    pub discount_bps: u16,
+    pub total_dauntless_burned_raw: u64,
+    pub total_dauntless_burned_ui: f64,
+    pub total_dauntless_purchases: usize,
+    pub recent_burns: Vec<BurnEventView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +121,10 @@ pub struct CreditsLedgerData {
     pub accounts: HashMap<String, CreditAccount>,
     #[serde(default)]
     pub claimed_txs: HashMap<String, ClaimedTxRecord>,
+    #[serde(default)]
+    pub total_dauntless_burned_raw: u64,
+    #[serde(default)]
+    pub burn_events: Vec<BurnEventRecord>,
 }
 
 fn default_version() -> u32 {
@@ -74,6 +137,8 @@ impl Default for CreditsLedgerData {
             version: LEDGER_VERSION,
             accounts: HashMap::new(),
             claimed_txs: HashMap::new(),
+            total_dauntless_burned_raw: 0,
+            burn_events: Vec::new(),
         }
     }
 }
@@ -91,9 +156,26 @@ pub enum CreditClaimError {
 #[derive(Debug, Clone, Serialize)]
 pub struct CreditClaimOutcome {
     pub api_key: String,
+    pub payment_asset: String,
     pub tokens_added: u64,
     pub tokens_remaining: u64,
     pub lamports_received: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lamports_equivalent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dauntless_received_raw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dauntless_received_ui: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dauntless_burned_raw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dauntless_burned_ui: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discount_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_tx_signature: Option<String>,
     pub tx_signature: String,
     pub price_lamports_per_token: u64,
 }
@@ -105,6 +187,8 @@ pub struct CreditBalanceView {
     pub total_requests: u64,
     pub total_tokens_credited: u64,
     pub total_lamports_paid: u64,
+    pub total_dauntless_paid_raw: u64,
+    pub total_dauntless_burned_raw: u64,
 }
 
 struct LedgerInner {
@@ -175,7 +259,46 @@ impl CreditStore {
             total_requests: acc.total_requests,
             total_tokens_credited: acc.total_tokens_credited,
             total_lamports_paid: acc.total_lamports_paid,
+            total_dauntless_paid_raw: acc.total_dauntless_paid_raw,
+            total_dauntless_burned_raw: acc.total_dauntless_burned_raw,
         })
+    }
+
+    /// Returns public-safe aggregate `$DAUNTLESS` burn statistics & recent burn events (max 50,
+    /// newest first). Strictly omits any API keys or key hashes.
+    pub fn burns_summary(&self) -> BurnsSummaryResponse {
+        let guard = self.inner.lock().expect("credit store mutex poisoned");
+        let total_raw = guard.data.total_dauntless_burned_raw;
+        let total_purchases = guard.data.burn_events.len();
+        let recent_burns = guard
+            .data
+            .burn_events
+            .iter()
+            .rev()
+            .take(50)
+            .map(|ev| BurnEventView {
+                burn_solscan_url: format!("https://solscan.io/tx/{}", ev.burn_tx_signature),
+                deposit_solscan_url: format!("https://solscan.io/tx/{}", ev.deposit_tx_signature),
+                burn_tx_signature: ev.burn_tx_signature.clone(),
+                deposit_tx_signature: ev.deposit_tx_signature.clone(),
+                dauntless_received_raw: ev.dauntless_received_raw,
+                dauntless_received_ui: dauntless_raw_to_ui(ev.dauntless_received_raw),
+                dauntless_burned_raw: ev.dauntless_burned_raw,
+                dauntless_burned_ui: dauntless_raw_to_ui(ev.dauntless_burned_raw),
+                burned_at_unix: ev.burned_at_unix,
+            })
+            .collect();
+
+        BurnsSummaryResponse {
+            mint: DAUNTLESS_MINT,
+            decimals: DAUNTLESS_DECIMALS,
+            burn_bps: DAUNTLESS_BURN_BPS,
+            discount_bps: DAUNTLESS_DISCOUNT_BPS,
+            total_dauntless_burned_raw: total_raw,
+            total_dauntless_burned_ui: dauntless_raw_to_ui(total_raw),
+            total_dauntless_purchases: total_purchases,
+            recent_burns,
+        }
     }
 
     /// Deducts `tokens_used` from `key_hash` after request completion, persists atomically,
@@ -214,18 +337,27 @@ impl CreditStore {
         (guard.data.accounts.len(), guard.data.claimed_txs.len())
     }
 
-    /// Verifies a Solana transaction via JSON-RPC and credits tokens to a new `dnt_<32-hex>` key
-    /// or an existing key, with full concurrency-safe and persisted replay protection.
+    /// Verifies a confirmed Solana transaction for EITHER:
+    /// 1. `$DAUNTLESS` SPL Token deposit to `payout_ata` (executes 30% on-chain SPL `Burn` before
+    ///    minting credits with a 20% discount = 1.25x tokens vs SOL), OR
+    /// 2. Native SOL deposit to `payout_pubkey` (existing path, 100% preserved).
+    ///
+    /// Enforces concurrency-safe & persisted replay protection. If the on-chain SPL `Burn` fails,
+    /// returns `BadGateway` (HTTP 502) without marking the tx claimed or minting credits so the
+    /// caller can safely retry.
     #[allow(clippy::too_many_arguments)]
-    pub async fn claim_sol_deposit(
+    pub async fn claim_deposit(
         self: &Arc<Self>,
         http: &Client,
         rpc_url: Option<&str>,
         payout_pubkey: &str,
+        payout_ata: &Address,
         tx_signature_raw: &str,
         existing_api_key: Option<&str>,
         price_lamports_per_token: u64,
         min_deposit_lamports: u64,
+        lamports_per_dauntless: u64,
+        burn_executor: &dyn DauntlessBurnExecutor,
     ) -> std::result::Result<CreditClaimOutcome, CreditClaimError> {
         let rpc_url = rpc_url.ok_or_else(|| {
             CreditClaimError::ServiceUnavailable(
@@ -288,24 +420,125 @@ impl CreditStore {
         .await
         .map_err(|e| CreditClaimError::BadGateway(format!("Solana RPC lookup failed: {e}")))?;
 
-        let lamports_received = extract_net_lamports_received(&tx_val, payout_pubkey)?;
-
-        if lamports_received < min_deposit_lamports {
-            return Err(CreditClaimError::BadRequest(format!(
-                "deposit too small: received {lamports_received} lamports, minimum is {min_deposit_lamports} lamports ({:.4} SOL)",
-                min_deposit_lamports as f64 / 1e9
-            )));
-        }
-
         let effective_price = price_lamports_per_token.max(1);
-        let tokens_added = lamports_received / effective_price;
-        if tokens_added == 0 {
-            return Err(CreditClaimError::BadRequest(format!(
-                "deposit of {lamports_received} lamports is below 1 token at {effective_price} lamports/token"
-            )));
+        let payout_ata_str = payout_ata.to_string();
+
+        // Check for `$DAUNTLESS` SPL Token deposit to `payout_ata` first.
+        let dauntless_inspection = extract_dauntless_deposit_and_self_burn(
+            &tx_val,
+            payout_pubkey,
+            &payout_ata_str,
+            DAUNTLESS_MINT,
+        )?;
+
+        enum VerifiedPayment {
+            Sol {
+                lamports_received: u64,
+                tokens_added: u64,
+            },
+            Dauntless {
+                dauntless_received_raw: u64,
+                dauntless_burned_raw: u64,
+                burn_tx_signature: String,
+                lamports_equivalent: u64,
+                tokens_added: u64,
+            },
         }
 
-        // Phase 3: commit credit + replay record atomically under lock.
+        let payment = if let Some(insp) = dauntless_inspection {
+            let min_dauntless_raw =
+                compute_min_deposit_dauntless_raw(min_deposit_lamports, lamports_per_dauntless);
+
+            // Credit any user-executed on-chain burn in the same tx, capped proportionally so
+            // the node always receives at least its 70% compute share alongside the 30% burn.
+            let keep_bps = 10_000u128.saturating_sub(u128::from(DAUNTLESS_BURN_BPS)).max(1);
+            let max_creditable_self_burn = ((u128::from(insp.received_raw)
+                * u128::from(DAUNTLESS_BURN_BPS))
+                / keep_bps) as u64;
+            let creditable_self_burn = insp.tx_self_burn_raw.min(max_creditable_self_burn);
+            let total_dauntless_raw = insp.received_raw.saturating_add(creditable_self_burn);
+
+            if total_dauntless_raw < min_dauntless_raw {
+                return Err(CreditClaimError::BadRequest(format!(
+                    "$DAUNTLESS deposit too small: received {:.6} $DAUNTLESS ({total_dauntless_raw} raw), minimum is {:.6} $DAUNTLESS ({min_dauntless_raw} raw)",
+                    dauntless_raw_to_ui(total_dauntless_raw),
+                    dauntless_raw_to_ui(min_dauntless_raw),
+                )));
+            }
+
+            let required_burn_raw =
+                compute_dauntless_burn_raw(total_dauntless_raw, DAUNTLESS_BURN_BPS);
+            if required_burn_raw == 0 {
+                return Err(CreditClaimError::BadRequest(
+                    "$DAUNTLESS deposit is too small to execute a non-zero 30% on-chain burn"
+                        .to_string(),
+                ));
+            }
+
+            let (tokens_added, lamports_equivalent) = compute_dauntless_tokens(
+                total_dauntless_raw,
+                lamports_per_dauntless,
+                effective_price,
+                DAUNTLESS_DISCOUNT_BPS,
+            );
+            if tokens_added == 0 {
+                return Err(CreditClaimError::BadRequest(format!(
+                    "$DAUNTLESS deposit of {:.6} is below 1 compute token at {effective_price} lamports/token",
+                    dauntless_raw_to_ui(total_dauntless_raw)
+                )));
+            }
+
+            let node_burn_needed_raw = required_burn_raw.saturating_sub(creditable_self_burn);
+            let (burn_tx_signature, actual_burned_raw) = if node_burn_needed_raw > 0 {
+                let mint_addr = dauntless_mint_address();
+                let burn_sig = burn_executor
+                    .burn_dauntless(http, rpc_url, *payout_ata, mint_addr, node_burn_needed_raw)
+                    .await
+                    .map_err(|e| {
+                        CreditClaimError::BadGateway(format!(
+                            "on-chain 30% $DAUNTLESS SPL Burn failed: {e}; no credits minted and tx was not marked claimed — safe to retry"
+                        ))
+                    })?;
+                (
+                    burn_sig,
+                    creditable_self_burn.saturating_add(node_burn_needed_raw),
+                )
+            } else {
+                // User's own deposit tx already burned >= 30% of the mint supply on-chain.
+                (canonical_sig.clone(), creditable_self_burn)
+            };
+
+            VerifiedPayment::Dauntless {
+                dauntless_received_raw: total_dauntless_raw,
+                dauntless_burned_raw: actual_burned_raw,
+                burn_tx_signature,
+                lamports_equivalent,
+                tokens_added,
+            }
+        } else {
+            let lamports_received = extract_net_lamports_received(&tx_val, payout_pubkey)?;
+
+            if lamports_received < min_deposit_lamports {
+                return Err(CreditClaimError::BadRequest(format!(
+                    "deposit too small: received {lamports_received} lamports, minimum is {min_deposit_lamports} lamports ({:.4} SOL)",
+                    min_deposit_lamports as f64 / 1e9
+                )));
+            }
+
+            let tokens_added = lamports_received / effective_price;
+            if tokens_added == 0 {
+                return Err(CreditClaimError::BadRequest(format!(
+                    "deposit of {lamports_received} lamports is below 1 token at {effective_price} lamports/token"
+                )));
+            }
+
+            VerifiedPayment::Sol {
+                lamports_received,
+                tokens_added,
+            }
+        };
+
+        // Phase 3: commit credit + replay record (+ burn event for $DAUNTLESS) atomically under lock.
         let now = unix_now();
         let mut guard = self.inner.lock().expect("credit store mutex poisoned");
         if guard.data.claimed_txs.contains_key(&canonical_sig) {
@@ -340,35 +573,132 @@ impl CreditStore {
             created_unix: now,
             ..CreditAccount::default()
         });
-        next_account.tokens_remaining = next_account.tokens_remaining.saturating_add(tokens_added);
-        next_account.total_tokens_credited = next_account
-            .total_tokens_credited
-            .saturating_add(tokens_added);
-        next_account.total_lamports_paid = next_account
-            .total_lamports_paid
-            .saturating_add(lamports_received);
-        next_account.updated_unix = now;
 
-        let tokens_remaining = next_account.tokens_remaining;
+        let prev_total_burned = guard.data.total_dauntless_burned_raw;
+        let prev_burn_events_len = guard.data.burn_events.len();
 
-        guard
-            .data
-            .accounts
-            .insert(key_hash.clone(), next_account);
-        guard.data.claimed_txs.insert(
-            canonical_sig.clone(),
-            ClaimedTxRecord {
-                api_key_hash: key_hash.clone(),
+        let outcome = match payment {
+            VerifiedPayment::Sol {
                 lamports_received,
-                tokens_credited: tokens_added,
-                claimed_unix: now,
-            },
-        );
+                tokens_added,
+            } => {
+                next_account.tokens_remaining =
+                    next_account.tokens_remaining.saturating_add(tokens_added);
+                next_account.total_tokens_credited = next_account
+                    .total_tokens_credited
+                    .saturating_add(tokens_added);
+                next_account.total_lamports_paid = next_account
+                    .total_lamports_paid
+                    .saturating_add(lamports_received);
+                next_account.updated_unix = now;
+                let tokens_remaining = next_account.tokens_remaining;
+
+                guard.data.accounts.insert(key_hash.clone(), next_account);
+                guard.data.claimed_txs.insert(
+                    canonical_sig.clone(),
+                    ClaimedTxRecord {
+                        api_key_hash: key_hash.clone(),
+                        payment_asset: "SOL".to_string(),
+                        lamports_received,
+                        dauntless_received_raw: None,
+                        dauntless_burned_raw: None,
+                        burn_tx_signature: None,
+                        tokens_credited: tokens_added,
+                        claimed_unix: now,
+                    },
+                );
+
+                CreditClaimOutcome {
+                    api_key: api_key_out,
+                    payment_asset: "SOL".to_string(),
+                    tokens_added,
+                    tokens_remaining,
+                    lamports_received,
+                    lamports_equivalent: None,
+                    dauntless_received_raw: None,
+                    dauntless_received_ui: None,
+                    dauntless_burned_raw: None,
+                    dauntless_burned_ui: None,
+                    burn_bps: None,
+                    discount_bps: None,
+                    burn_tx_signature: None,
+                    tx_signature: canonical_sig.clone(),
+                    price_lamports_per_token: effective_price,
+                }
+            }
+            VerifiedPayment::Dauntless {
+                dauntless_received_raw,
+                dauntless_burned_raw,
+                burn_tx_signature,
+                lamports_equivalent,
+                tokens_added,
+            } => {
+                next_account.tokens_remaining =
+                    next_account.tokens_remaining.saturating_add(tokens_added);
+                next_account.total_tokens_credited = next_account
+                    .total_tokens_credited
+                    .saturating_add(tokens_added);
+                next_account.total_dauntless_paid_raw = next_account
+                    .total_dauntless_paid_raw
+                    .saturating_add(dauntless_received_raw);
+                next_account.total_dauntless_burned_raw = next_account
+                    .total_dauntless_burned_raw
+                    .saturating_add(dauntless_burned_raw);
+                next_account.updated_unix = now;
+                let tokens_remaining = next_account.tokens_remaining;
+
+                guard.data.accounts.insert(key_hash.clone(), next_account);
+                guard.data.claimed_txs.insert(
+                    canonical_sig.clone(),
+                    ClaimedTxRecord {
+                        api_key_hash: key_hash.clone(),
+                        payment_asset: "DAUNTLESS".to_string(),
+                        lamports_received: 0,
+                        dauntless_received_raw: Some(dauntless_received_raw),
+                        dauntless_burned_raw: Some(dauntless_burned_raw),
+                        burn_tx_signature: Some(burn_tx_signature.clone()),
+                        tokens_credited: tokens_added,
+                        claimed_unix: now,
+                    },
+                );
+                guard.data.total_dauntless_burned_raw = guard
+                    .data
+                    .total_dauntless_burned_raw
+                    .saturating_add(dauntless_burned_raw);
+                guard.data.burn_events.push(BurnEventRecord {
+                    burn_tx_signature: burn_tx_signature.clone(),
+                    deposit_tx_signature: canonical_sig.clone(),
+                    dauntless_received_raw,
+                    dauntless_burned_raw,
+                    burned_at_unix: now,
+                });
+
+                CreditClaimOutcome {
+                    api_key: api_key_out,
+                    payment_asset: "DAUNTLESS".to_string(),
+                    tokens_added,
+                    tokens_remaining,
+                    lamports_received: 0,
+                    lamports_equivalent: Some(lamports_equivalent),
+                    dauntless_received_raw: Some(dauntless_received_raw),
+                    dauntless_received_ui: Some(dauntless_raw_to_ui(dauntless_received_raw)),
+                    dauntless_burned_raw: Some(dauntless_burned_raw),
+                    dauntless_burned_ui: Some(dauntless_raw_to_ui(dauntless_burned_raw)),
+                    burn_bps: Some(DAUNTLESS_BURN_BPS),
+                    discount_bps: Some(DAUNTLESS_DISCOUNT_BPS),
+                    burn_tx_signature: Some(burn_tx_signature),
+                    tx_signature: canonical_sig.clone(),
+                    price_lamports_per_token: effective_price,
+                }
+            }
+        };
 
         if let Some(ref path) = self.path {
             if let Err(e) = persist_ledger_atomic(path, &guard.data) {
-                // Roll back in-memory mutations on persistence error.
+                // Roll back all in-memory mutations on persistence error.
                 guard.data.claimed_txs.remove(&canonical_sig);
+                guard.data.total_dauntless_burned_raw = prev_total_burned;
+                guard.data.burn_events.truncate(prev_burn_events_len);
                 match prev_account {
                     Some(prev) => {
                         guard.data.accounts.insert(key_hash, prev);
@@ -383,14 +713,7 @@ impl CreditStore {
             }
         }
 
-        Ok(CreditClaimOutcome {
-            api_key: api_key_out,
-            tokens_added,
-            tokens_remaining,
-            lamports_received,
-            tx_signature: canonical_sig,
-            price_lamports_per_token: effective_price,
-        })
+        Ok(outcome)
     }
 }
 
@@ -440,38 +763,73 @@ pub fn canonicalize_tx_signature(raw: &str) -> std::result::Result<String, Credi
     Ok(bs58::encode(decoded).into_string())
 }
 
-/// Parses a Solana `getTransaction` JSON-RPC `result` and returns exact net lamports received
-/// (`postBalances[idx] - preBalances[idx]`) by `payout_pubkey`.
-/// Supports both legacy and v0 transactions (`meta.loadedAddresses.writable/readonly`), and both
-/// `"json"` string accountKeys and `"jsonParsed"` object accountKeys.
-pub fn extract_net_lamports_received(
-    tx_result: &Value,
-    payout_pubkey: &str,
-) -> std::result::Result<u64, CreditClaimError> {
-    if tx_result.is_null() {
-        return Err(CreditClaimError::NotFound(
-            "transaction not found or not yet confirmed on Solana; wait a few seconds and retry"
-                .to_string(),
-        ));
-    }
+/// Converts raw 6-decimal `$DAUNTLESS` units to UI float.
+pub fn dauntless_raw_to_ui(raw: u64) -> f64 {
+    raw as f64 / DAUNTLESS_RAW_PER_UNIT as f64
+}
 
-    let meta = tx_result.get("meta").ok_or_else(|| {
-        CreditClaimError::BadGateway("Solana RPC getTransaction missing meta field".to_string())
-    })?;
-    if meta.is_null() {
-        return Err(CreditClaimError::BadGateway(
-            "Solana RPC getTransaction returned null meta".to_string(),
-        ));
-    }
+/// Computes exact on-chain burn amount (`received_raw * burn_bps / 10_000`) in raw 6-decimal units.
+pub fn compute_dauntless_burn_raw(received_raw: u64, burn_bps: u16) -> u64 {
+    ((u128::from(received_raw) * u128::from(burn_bps)) / 10_000u128) as u64
+}
 
-    if let Some(err_val) = meta.get("err") {
-        if !err_val.is_null() {
-            return Err(CreditClaimError::BadRequest(
-                "transaction failed on-chain (meta.err is non-null)".to_string(),
-            ));
-        }
-    }
+/// Computes `(compute_tokens_added, sol_equivalent_lamports)` for a `$DAUNTLESS` deposit
+/// applying `discount_bps` (2000 bps = 20% off vs SOL, i.e. 1.25x compute tokens).
+pub fn compute_dauntless_tokens(
+    received_raw: u64,
+    lamports_per_dauntless: u64,
+    price_lamports_per_token: u64,
+    discount_bps: u16,
+) -> (u64, u64) {
+    let effective_price = u128::from(price_lamports_per_token.max(1));
+    let denom_bps = 10_000u128.saturating_sub(u128::from(discount_bps)).max(1);
+    let raw_x_lamports = u128::from(received_raw) * u128::from(lamports_per_dauntless);
+    let unit = u128::from(DAUNTLESS_RAW_PER_UNIT);
+    let sol_equiv_lamports = (raw_x_lamports / unit).min(u128::from(u64::MAX)) as u64;
+    let tokens = ((raw_x_lamports * 10_000u128) / (unit * effective_price * denom_bps))
+        .min(u128::from(u64::MAX)) as u64;
+    (tokens, sol_equiv_lamports)
+}
 
+/// Computes the minimum `$DAUNTLESS` raw deposit equivalent to `min_deposit_lamports` at the
+/// current live `lamports_per_dauntless` oracle quote.
+pub fn compute_min_deposit_dauntless_raw(
+    min_deposit_lamports: u64,
+    lamports_per_dauntless: u64,
+) -> u64 {
+    let denom = u128::from(lamports_per_dauntless.max(1));
+    let numer = u128::from(min_deposit_lamports) * u128::from(DAUNTLESS_RAW_PER_UNIT);
+    numer.div_ceil(denom).clamp(1, u128::from(u64::MAX)) as u64
+}
+
+/// Computes how many compute tokens 1,000 `$DAUNTLESS` buys at the current oracle price and discount.
+pub fn compute_tokens_per_1000_dauntless(
+    lamports_per_dauntless: u64,
+    price_lamports_per_token: u64,
+    discount_bps: u16,
+) -> u64 {
+    compute_dauntless_tokens(
+        1_000u64.saturating_mul(DAUNTLESS_RAW_PER_UNIT),
+        lamports_per_dauntless,
+        price_lamports_per_token,
+        discount_bps,
+    )
+    .0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DauntlessDepositInspection {
+    /// Net raw `$DAUNTLESS` increase on `payout_ata` owned by `payout_owner`.
+    pub received_raw: u64,
+    /// Net `$DAUNTLESS` supply decrease across all token balances in this tx (when user burned
+    /// `$DAUNTLESS` directly in the same tx).
+    pub tx_self_burn_raw: u64,
+}
+
+fn collect_all_tx_account_keys<'a>(
+    tx_result: &'a Value,
+    meta: &'a Value,
+) -> std::result::Result<Vec<&'a str>, CreditClaimError> {
     let msg_keys = tx_result
         .pointer("/transaction/message/accountKeys")
         .and_then(Value::as_array)
@@ -481,7 +839,7 @@ pub fn extract_net_lamports_received(
             )
         })?;
 
-    let mut all_keys: Vec<&str> = Vec::with_capacity(msg_keys.len() + 8);
+    let mut all_keys: Vec<&'a str> = Vec::with_capacity(msg_keys.len() + 8);
     for entry in msg_keys {
         if let Some(s) = entry.as_str() {
             all_keys.push(s);
@@ -516,9 +874,143 @@ pub fn extract_net_lamports_received(
         }
     }
 
+    Ok(all_keys)
+}
+
+fn validate_tx_meta(tx_result: &Value) -> std::result::Result<&Value, CreditClaimError> {
+    if tx_result.is_null() {
+        return Err(CreditClaimError::NotFound(
+            "transaction not found or not yet confirmed on Solana; wait a few seconds and retry"
+                .to_string(),
+        ));
+    }
+
+    let meta = tx_result.get("meta").ok_or_else(|| {
+        CreditClaimError::BadGateway("Solana RPC getTransaction missing meta field".to_string())
+    })?;
+    if meta.is_null() {
+        return Err(CreditClaimError::BadGateway(
+            "Solana RPC getTransaction returned null meta".to_string(),
+        ));
+    }
+
+    if let Some(err_val) = meta.get("err") {
+        if !err_val.is_null() {
+            return Err(CreditClaimError::BadRequest(
+                "transaction failed on-chain (meta.err is non-null)".to_string(),
+            ));
+        }
+    }
+
+    Ok(meta)
+}
+
+fn parse_token_balance_amount(entry: &Value) -> Option<u64> {
+    entry
+        .pointer("/uiTokenAmount/amount")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// Inspects a Solana `getTransaction` JSON-RPC `result` for a `$DAUNTLESS` SPL Token deposit
+/// to `payout_ata` (owned by `payout_owner`, mint == `mint`), plus any net `$DAUNTLESS` supply
+/// burned inside that same transaction.
+///
+/// Returns `Ok(None)` if the transaction is valid/confirmed but did not increase `payout_ata`'s
+/// `$DAUNTLESS` balance (so caller can fall through to native SOL inspection).
+pub fn extract_dauntless_deposit_and_self_burn(
+    tx_result: &Value,
+    payout_owner: &str,
+    payout_ata: &str,
+    mint: &str,
+) -> std::result::Result<Option<DauntlessDepositInspection>, CreditClaimError> {
+    let meta = validate_tx_meta(tx_result)?;
+    let all_keys = collect_all_tx_account_keys(tx_result, meta)?;
+
+    let empty_vec: Vec<Value> = Vec::new();
+    let pre_tb = meta
+        .get("preTokenBalances")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_vec);
+    let post_tb = meta
+        .get("postTokenBalances")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_vec);
+
+    let mut ata_pre_raw: u64 = 0;
+    let mut ata_post_raw: u64 = 0;
+    let mut total_pre_mint: u128 = 0;
+    let mut total_post_mint: u128 = 0;
+
+    for entry in pre_tb {
+        if entry.get("mint").and_then(Value::as_str) != Some(mint) {
+            continue;
+        }
+        let Some(amount) = parse_token_balance_amount(entry) else {
+            continue;
+        };
+        total_pre_mint = total_pre_mint.saturating_add(u128::from(amount));
+
+        let owner_matches = entry.get("owner").and_then(Value::as_str) == Some(payout_owner);
+        let acct_matches = entry
+            .get("accountIndex")
+            .and_then(Value::as_u64)
+            .and_then(|i| all_keys.get(i as usize).copied())
+            == Some(payout_ata);
+        if owner_matches && acct_matches {
+            ata_pre_raw = ata_pre_raw.saturating_add(amount);
+        }
+    }
+
+    for entry in post_tb {
+        if entry.get("mint").and_then(Value::as_str) != Some(mint) {
+            continue;
+        }
+        let Some(amount) = parse_token_balance_amount(entry) else {
+            continue;
+        };
+        total_post_mint = total_post_mint.saturating_add(u128::from(amount));
+
+        let owner_matches = entry.get("owner").and_then(Value::as_str) == Some(payout_owner);
+        let acct_matches = entry
+            .get("accountIndex")
+            .and_then(Value::as_u64)
+            .and_then(|i| all_keys.get(i as usize).copied())
+            == Some(payout_ata);
+        if owner_matches && acct_matches {
+            ata_post_raw = ata_post_raw.saturating_add(amount);
+        }
+    }
+
+    if ata_post_raw <= ata_pre_raw {
+        return Ok(None);
+    }
+
+    let received_raw = ata_post_raw - ata_pre_raw;
+    let tx_self_burn_raw = total_pre_mint
+        .saturating_sub(total_post_mint)
+        .min(u128::from(u64::MAX)) as u64;
+
+    Ok(Some(DauntlessDepositInspection {
+        received_raw,
+        tx_self_burn_raw,
+    }))
+}
+
+/// Parses a Solana `getTransaction` JSON-RPC `result` and returns exact net lamports received
+/// (`postBalances[idx] - preBalances[idx]`) by `payout_pubkey`.
+/// Supports both legacy and v0 transactions (`meta.loadedAddresses.writable/readonly`), and both
+/// `"json"` string accountKeys and `"jsonParsed"` object accountKeys.
+pub fn extract_net_lamports_received(
+    tx_result: &Value,
+    payout_pubkey: &str,
+) -> std::result::Result<u64, CreditClaimError> {
+    let meta = validate_tx_meta(tx_result)?;
+    let all_keys = collect_all_tx_account_keys(tx_result, meta)?;
+
     let Some(idx) = all_keys.iter().position(|k| *k == payout_pubkey) else {
         return Err(CreditClaimError::BadRequest(format!(
-            "transaction does not include node payout pubkey {payout_pubkey}"
+            "transaction does not include node payout pubkey {payout_pubkey} or a $DAUNTLESS deposit to the node ATA"
         )));
     };
 
@@ -556,7 +1048,8 @@ pub fn extract_net_lamports_received(
 
     if post <= pre {
         return Err(CreditClaimError::BadRequest(
-            "no net SOL received by node payout pubkey in this transaction".to_string(),
+            "no net SOL or $DAUNTLESS received by node payout address in this transaction"
+                .to_string(),
         ));
     }
 
@@ -718,5 +1211,130 @@ mod tests {
         assert_eq!(bal.total_requests, 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dauntless_burn_and_discount_math_is_exact() {
+        // 1,000.000000 $DAUNTLESS = 1_000_000_000 raw
+        let received_raw = 1_000_000_000u64;
+        // 30% burned on-chain = 300_000_000 raw (300.000000 $DAUNTLESS)
+        assert_eq!(
+            compute_dauntless_burn_raw(received_raw, DAUNTLESS_BURN_BPS),
+            300_000_000
+        );
+
+        // At 600 lamports / 1.0 $DAUNTLESS -> 600_000 lamports SOL-equivalent.
+        // At 10 lamports / token:
+        // - Without discount = 60,000 tokens.
+        // - With 20% discount (2000 bps = 1.25x tokens) = 75,000 tokens.
+        let (tokens, sol_equiv) =
+            compute_dauntless_tokens(received_raw, 600, 10, DAUNTLESS_DISCOUNT_BPS);
+        assert_eq!(sol_equiv, 600_000);
+        assert_eq!(tokens, 75_000);
+        assert_eq!(
+            compute_tokens_per_1000_dauntless(600, 10, DAUNTLESS_DISCOUNT_BPS),
+            75_000
+        );
+
+        // Min deposit for 0.01 SOL (10_000_000 lamports) at 600 lamports / $DAUNTLESS
+        let min_raw = compute_min_deposit_dauntless_raw(10_000_000, 600);
+        assert_eq!(min_raw, 16_666_666_667);
+    }
+
+    #[test]
+    fn extract_dauntless_deposit_handles_new_ata_v0_and_self_burn() {
+        let owner = "3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3";
+        let ata = "6MZSv4G2tE7Xw8AWw1NK71WVuFhi3sSyJYRBB9VxycDw";
+        let sender_ata = "SenderATA1111111111111111111111111111111111";
+
+        // Newly created ATA (no preTokenBalances entry for payout ATA) + standard transfer
+        let tx_new_ata = json!({
+            "meta": {
+                "err": null,
+                "preBalances": [10_000_000u64, 2_039_280u64, 0u64],
+                "postBalances": [7_955_720u64, 2_039_280u64, 2_039_280u64],
+                "preTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": "Sender1111111111111111111111111111111111111",
+                        "uiTokenAmount": { "amount": "5000000000", "decimals": 6 }
+                    }
+                ],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": "Sender1111111111111111111111111111111111111",
+                        "uiTokenAmount": { "amount": "4000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": owner,
+                        "uiTokenAmount": { "amount": "1000000000", "decimals": 6 }
+                    }
+                ]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": ["Sender1111111111111111111111111111111111111", sender_ata, ata]
+                }
+            }
+        });
+        let insp = extract_dauntless_deposit_and_self_burn(&tx_new_ata, owner, ata, DAUNTLESS_MINT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(insp.received_raw, 1_000_000_000);
+        assert_eq!(insp.tx_self_burn_raw, 0);
+
+        // User-executed self-burn in same tx: sends 700M to payout ATA and burns 300M directly
+        let tx_self_burn = json!({
+            "meta": {
+                "err": null,
+                "preTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": "Sender1111111111111111111111111111111111111",
+                        "uiTokenAmount": { "amount": "5000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": owner,
+                        "uiTokenAmount": { "amount": "100000000", "decimals": 6 }
+                    }
+                ],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": "Sender1111111111111111111111111111111111111",
+                        "uiTokenAmount": { "amount": "4000000000", "decimals": 6 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": DAUNTLESS_MINT,
+                        "owner": owner,
+                        "uiTokenAmount": { "amount": "800000000", "decimals": 6 }
+                    }
+                ]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": ["Sender1111111111111111111111111111111111111", sender_ata]
+                }
+            }
+        });
+        // Add v0 loadedAddresses.writable for ata at index 2
+        let mut tx_self_burn_v0 = tx_self_burn;
+        tx_self_burn_v0["meta"]["loadedAddresses"] = json!({ "writable": [ata], "readonly": [] });
+        let insp2 =
+            extract_dauntless_deposit_and_self_burn(&tx_self_burn_v0, owner, ata, DAUNTLESS_MINT)
+                .unwrap()
+                .unwrap();
+        assert_eq!(insp2.received_raw, 700_000_000);
+        assert_eq!(insp2.tx_self_burn_raw, 300_000_000);
     }
 }
