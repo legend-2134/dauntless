@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Register Genesis Node #1 in ComputeCourt (`0x00 RegisterNode`, 1 SOL minimum bond).
+# Register Genesis Node #1 in ComputeCourt (`0x00 RegisterNode`, 0.10 SOL minimum bond).
 #
 # Usage:
 #   scripts/register-genesis-node.sh --cluster devnet --operator-keypair PATH [--node-keypair PATH]
-#       [--program-id PUBKEY] [--bond-lamports 1000000000] [--dry-run] [--confirm-mainnet]
+#       [--program-id PUBKEY] [--bond-lamports 100000000] [--dry-run] [--confirm-mainnet]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

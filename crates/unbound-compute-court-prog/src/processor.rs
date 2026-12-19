@@ -244,6 +244,20 @@ fn verify_preceding_ed25519_precompile(
     Ok(())
 }
 
+#[inline(always)]
+fn mul_bps(amount: u64, bps: u64) -> u64 {
+    // Exact floor(amount * bps / 10_000) for all amount: u64 and bps <= 10_000,
+    // without u128 division (avoids pulling in 5.2 KB compiler_builtins u128_div_rem).
+    (amount / 10_000) * bps + ((amount % 10_000) * bps) / 10_000
+}
+
+#[inline(never)]
+fn check_pda(acc: &AccountView, seeds: &[&[u8]], program_id: &Address) -> ProgramResult {
+    let expected =
+        Address::create_program_address(seeds, program_id).map_err(|_| ProgramError::InvalidSeeds)?;
+    check(acc.address() == &expected, ProgramError::InvalidSeeds)
+}
+
 fn verify_node_pda(
     program_id: &Address,
     node_acc: &AccountView,
@@ -256,9 +270,7 @@ fn verify_node_pda(
         check(&node.node_pubkey == k, ProgramError::InvalidAccountData)?;
     }
     let bump = [node.bump];
-    let expected = Address::create_program_address(&[NODE_SEED, &node.node_pubkey, &bump], program_id)
-        .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(node_acc.address() == &expected, ProgramError::InvalidSeeds)?;
+    check_pda(node_acc, &[NODE_SEED, &node.node_pubkey, &bump], program_id)?;
     Ok(node)
 }
 
@@ -270,10 +282,7 @@ fn verify_dispute_pda(
     let data = dispute_acc.try_borrow()?;
     let disp = DisputeAccount::from_bytes(&data)?;
     let bump = [disp.bump];
-    let expected =
-        Address::create_program_address(&[DISPUTE_SEED, &disp.session_id, &bump], program_id)
-            .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(dispute_acc.address() == &expected, ProgramError::InvalidSeeds)?;
+    check_pda(dispute_acc, &[DISPUTE_SEED, &disp.session_id, &bump], program_id)?;
     Ok(disp)
 }
 
@@ -285,10 +294,7 @@ fn verify_escrow_pda(
     let data = escrow_acc.try_borrow()?;
     let escr = SessionEscrowAccount::from_bytes(&data)?;
     let bump = [escr.bump];
-    let expected =
-        Address::create_program_address(&[ESCROW_SEED, &escr.session_id, &bump], program_id)
-            .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(escrow_acc.address() == &expected, ProgramError::InvalidSeeds)?;
+    check_pda(escrow_acc, &[ESCROW_SEED, &escr.session_id, &bump], program_id)?;
     Ok(escr)
 }
 
@@ -300,9 +306,7 @@ fn verify_lottery_pda(
     let data = lottery_acc.try_borrow()?;
     let pool = WatchtowerLotteryPool::from_bytes(&data)?;
     let bump = [pool.bump];
-    let expected = Address::create_program_address(&[LOTTERY_SEED, &bump], program_id)
-        .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(lottery_acc.address() == &expected, ProgramError::InvalidSeeds)?;
+    check_pda(lottery_acc, &[LOTTERY_SEED, &bump], program_id)?;
     Ok(pool)
 }
 
@@ -430,12 +434,11 @@ fn process_register_node(
     check(bond_lamports >= MIN_NODE_BOND_LAMPORTS, CourtError::BondBelowMinimum.into())?;
 
     let bump_seed = [bump];
-    let expected = Address::create_program_address(
+    check_pda(
+        node_acc,
         &[NODE_SEED, node_key.address().as_ref(), &bump_seed],
         program_id,
-    )
-    .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(node_acc.address() == &expected, ProgramError::InvalidSeeds)?;
+    )?;
 
     let seeds = [
         Seed::from(NODE_SEED),
@@ -657,12 +660,11 @@ fn process_open_dispute(
     )?;
 
     let bump_seed = [bump];
-    let expected_dispute = Address::create_program_address(
+    check_pda(
+        dispute_acc,
         &[DISPUTE_SEED, &receipt.session_id, &bump_seed],
         program_id,
-    )
-    .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(dispute_acc.address() == &expected_dispute, ProgramError::InvalidSeeds)?;
+    )?;
 
     // Create Dispute PDA funded with rent + challenger's symmetric counter-bond
     let seeds = [
@@ -1027,10 +1029,7 @@ fn process_open_session_escrow(
 
     // Lazily initialize singleton WatchtowerLotteryPool PDA if not yet created
     let lottery_bump_seed = [lottery_bump];
-    let expected_lottery =
-        Address::create_program_address(&[LOTTERY_SEED, &lottery_bump_seed], program_id)
-            .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(lottery_acc.address() == &expected_lottery, ProgramError::InvalidSeeds)?;
+    check_pda(lottery_acc, &[LOTTERY_SEED, &lottery_bump_seed], program_id)?;
     if lottery_acc.data_len() == 0 {
         let l_seeds = [Seed::from(LOTTERY_SEED), Seed::from(&lottery_bump_seed)];
         create_pda_with_extra(user, lottery_acc, LOTTERY_SIZE, 0, program_id, &l_seeds)?;
@@ -1050,12 +1049,11 @@ fn process_open_session_escrow(
     }
 
     let escrow_bump_seed = [escrow_bump];
-    let expected_escrow = Address::create_program_address(
+    check_pda(
+        escrow_acc,
         &[ESCROW_SEED, &session_id, &escrow_bump_seed],
         program_id,
-    )
-    .map_err(|_| ProgramError::InvalidSeeds)?;
-    check(escrow_acc.address() == &expected_escrow, ProgramError::InvalidSeeds)?;
+    )?;
 
     let e_seeds = [
         Seed::from(ESCROW_SEED),
@@ -1155,8 +1153,8 @@ fn process_settle_chunk_voucher(
     verify_preceding_ed25519_precompile(ix_sysvar, &escrow.user, voucher_bytes)?;
 
     let delta = voucher.cumulative_lamports - escrow.settled_lamports;
-    let protocol_fee = (delta as u128 * escrow.protocol_fee_bps as u128 / 10_000) as u64;
-    let lottery_fee = (delta as u128 * WATCHTOWER_LOTTERY_BPS as u128 / 10_000) as u64;
+    let protocol_fee = mul_bps(delta, escrow.protocol_fee_bps as u64);
+    let lottery_fee = mul_bps(delta, WATCHTOWER_LOTTERY_BPS as u64);
     let node_net = delta
         .checked_sub(protocol_fee)
         .and_then(|v| v.checked_sub(lottery_fee))
@@ -1306,7 +1304,7 @@ fn process_lottery_reveal(
     ]);
     check(expected == pool.active_commit_hash, CourtError::InvalidLotteryCommit.into())?;
 
-    let reward = (pool.available_lamports as u128 * WATCHTOWER_SPOT_REWARD_BPS as u128 / 10_000) as u64;
+    let reward = mul_bps(pool.available_lamports, WATCHTOWER_SPOT_REWARD_BPS);
     pool.available_lamports = pool
         .available_lamports
         .checked_sub(reward)

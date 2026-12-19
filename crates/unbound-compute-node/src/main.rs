@@ -91,7 +91,7 @@ enum Commands {
         max_cached_sessions: usize,
     },
 
-    /// Build and submit `0x00 RegisterNode` to bond a GPU node in ComputeCourt (min 1 SOL).
+    /// Build and submit `0x00 RegisterNode` to bond a GPU node in ComputeCourt (min 0.10 SOL).
     RegisterNode {
         /// Deployed ComputeCourt Solana program ID (base58).
         #[arg(long, env = "DAUNTLESS_COMPUTE_COURT_PROGRAM_ID")]
@@ -105,7 +105,7 @@ enum Commands {
         #[arg(long, env = "DAUNTLESS_NODE_KEYPAIR")]
         node_keypair: Option<PathBuf>,
 
-        /// Bond amount in lamports (must be >= 1_000_000_000 = 1 SOL).
+        /// Bond amount in lamports (must be >= 100_000_000 = 0.10 SOL).
         #[arg(long, default_value_t = MIN_NODE_BOND_LAMPORTS)]
         bond_lamports: u64,
 
@@ -166,9 +166,9 @@ fn resolve_rpc_url(
     }
     if let Some(path) = env_file {
         let keys: &[&str] = match cluster {
-            "mainnet" => &["MAINNET_RPC", "SOLANA_RPC"],
+            "mainnet" => &["MAINNET_RPC", "SOLANA_RPC", "CROSS_DEX_RPC_URL"],
             "devnet" => &["DEVNET_RPC", "SOLANA_RPC"],
-            _ => &["SOLANA_RPC", "DEVNET_RPC", "MAINNET_RPC"],
+            _ => &["SOLANA_RPC", "DEVNET_RPC", "MAINNET_RPC", "CROSS_DEX_RPC_URL"],
         };
         if let Some(found) = read_env_var_from_file(&path, keys)? {
             return Ok(found);
@@ -226,7 +226,10 @@ async fn main() -> Result<()> {
             let resolved_rpc = if let Some(u) = rpc_url.filter(|s| !s.trim().is_empty()) {
                 Some(u)
             } else if let Some(f) = rpc_env_file {
-                read_env_var_from_file(&f, &["SOLANA_RPC", "DEVNET_RPC", "MAINNET_RPC"])?
+                read_env_var_from_file(
+                    &f,
+                    &["SOLANA_RPC", "DEVNET_RPC", "MAINNET_RPC", "CROSS_DEX_RPC_URL"],
+                )?
             } else {
                 None
             };

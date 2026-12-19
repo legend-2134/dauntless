@@ -455,8 +455,8 @@ fn proof_2_cheating_node_1bit_corrupted_tile_isolated_and_slashed() {
         let node_kp = env.funded_keypair(10_000_000_000);
         let challenger = env.funded_keypair(10_000_000_000);
 
-        let initial_bond = 2_000_000_000u64;
-        let slash_stake = 1_500_000_000u64;
+        let initial_bond = 200_000_000u64;
+        let slash_stake = 150_000_000u64;
 
         let reg = ix_register_node(env.pid, operator.pubkey(), node_kp.pubkey(), initial_bond);
         env.send(&operator, &[&operator, &node_kp], &[reg], 100_000).unwrap();
@@ -582,7 +582,7 @@ fn proof_2_cheating_node_1bit_corrupted_tile_isolated_and_slashed() {
 
         // Verify exact slashing economics:
         // - 50% of slash_stake (750M) burned to CANONICAL_BURN_VAULT
-        // - 50% of slash_stake (750M) + 100% counter-bond (1.5B) = 2.25B paid to watchtower challenger
+        // - 50% of slash_stake (75M) + 100% counter-bond (150M) = 225M paid to watchtower challenger
         let expected_reward = slash_stake / 2;
         let expected_burn = slash_stake - expected_reward;
         assert_eq!(env.lamports(&env.burn_vault) - burn_before, expected_burn);
@@ -599,7 +599,7 @@ fn proof_2_cheating_node_1bit_corrupted_tile_isolated_and_slashed() {
         assert_eq!(final_node.locked_bond_lamports, 0);
         assert_eq!(final_node.active_disputes, 0);
         assert_eq!(final_node.slashed_count, 1);
-        assert_eq!(final_node.status, NODE_STATUS_SLASHED); // 500M < 1B MIN_NODE_BOND
+        assert_eq!(final_node.status, NODE_STATUS_SLASHED); // 50M < 100M MIN_NODE_BOND
 
         let final_disp = env.read_dispute(&session_id);
         assert_eq!(final_disp.status, DISPUTE_STATUS_NODE_SLASHED);

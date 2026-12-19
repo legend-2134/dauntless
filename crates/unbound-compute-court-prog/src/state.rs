@@ -54,8 +54,8 @@ pub const IX_LOTTERY_REVEAL: u8 = 0x0C;
 // Protocol Economics & Bisection Court Parameters
 // ============================================================================
 
-/// Minimum SOL bond required to register and serve as a bonded GPU compute node (1 SOL).
-pub const MIN_NODE_BOND_LAMPORTS: u64 = 1_000_000_000;
+/// Minimum SOL bond required to register and serve as a bonded GPU compute node (0.10 SOL).
+pub const MIN_NODE_BOND_LAMPORTS: u64 = 100_000_000;
 
 /// Cooldown window in slots before an unbonding node may withdraw its bond (~10 minutes).
 pub const UNBOND_COOLDOWN_SLOTS: u64 = 1_500;

@@ -217,7 +217,7 @@ pub struct RegisterNodeReport {
     pub already_registered: bool,
 }
 
-/// Builds and optionally sends `0x00 RegisterNode` (1 SOL minimum bond).
+/// Builds and optionally sends `0x00 RegisterNode` (0.10 SOL minimum bond).
 /// Enforces explicit `confirm_mainnet == true` before sending any transaction on Mainnet.
 #[allow(clippy::too_many_arguments)]
 pub async fn register_genesis_node(
@@ -231,7 +231,7 @@ pub async fn register_genesis_node(
 ) -> Result<RegisterNodeReport> {
     if bond_lamports < MIN_NODE_BOND_LAMPORTS {
         bail!(
-            "bond_lamports ({bond_lamports}) is below MIN_NODE_BOND_LAMPORTS ({MIN_NODE_BOND_LAMPORTS} = 1.0 SOL)"
+            "bond_lamports ({bond_lamports}) is below MIN_NODE_BOND_LAMPORTS ({MIN_NODE_BOND_LAMPORTS} = 0.10 SOL)"
         );
     }
 

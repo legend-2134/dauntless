@@ -8,9 +8,9 @@ Status: **Complete & Verified (Local Commit Only; Not Pushed)**
 ## Architecture Summary
 
 ### 1. Solana `ComputeCourt` Pinocchio sBPFv3 Program (`crates/unbound-compute-court-prog`)
-- **Zero-alloc `#![no_std]` sBPFv3 binary** (`target/deploy/unbound_compute_court_prog.so`, 90 KB, `ELF Flags: 0x3, CPU Version: 3`), zero floating-point instructions, bounded stack frames (< 4 KB), dust-safe PDA creation, and rent-preserving PDA transfers.
+- **Zero-alloc `#![no_std]` sBPFv3 binary** (`target/deploy/unbound_compute_court_prog.so`, 55,352 bytes / 54.1 KB via fat-LTO `cdylib`-only wrapper `crates/unbound-compute-court-prog/sbf/`, `ELF Flags: 0x3, CPU Version: 3`), zero floating-point instructions, bounded stack frames (< 4 KB), dust-safe PDA creation, and rent-preserving PDA transfers.
 - **Bonded GPU Node Registry (`src/state.rs`, `src/processor.rs`):**
-  - `NodeBondAccount` PDA (`[b"cc_node", node_pubkey]`, 120 bytes) with minimum bond (`MIN_NODE_BOND_LAMPORTS = 1 SOL`) and unbonding cooldown (`UNBOND_COOLDOWN_SLOTS = 1_500` slots).
+  - `NodeBondAccount` PDA (`[b"cc_node", node_pubkey]`, 120 bytes) with minimum bond (`MIN_NODE_BOND_LAMPORTS = 0.10 SOL` / `100_000_000` lamports) and unbonding cooldown (`UNBOND_COOLDOWN_SLOTS = 1_500` slots).
   - Instructions: `0x00 RegisterNode`, `0x01 TopUpBond`, `0x02 RequestUnbond`, `0x03 WithdrawBond`.
   - Red-team hardening: nodes cannot request unbond or withdraw while `active_disputes > 0` or `locked_bond_lamports > 0`, while watchtowers can still open disputes during the unbonding cooldown window.
 - **Off-Chain Signed Commitment Receipt & Payment Voucher (`src/receipt.rs`):**
@@ -43,8 +43,8 @@ Status: **Complete & Verified (Local Commit Only; Not Pushed)**
 All builds and tests were executed with `CUDA_VISIBLE_DEVICES="" RAYON_NUM_THREADS=6 nice -n 15`:
 
 1. **sBPFv3 Program Build & ELF Verification:**
-   - Command: `cargo build-sbf --manifest-path crates/unbound-compute-court-prog/Cargo.toml --sbf-out-dir target/deploy --arch v3`
-   - Result: PASS — `target/deploy/unbound_compute_court_prog.so` (90 KB), `readelf -h`: `Flags: 0x3, CPU Version: 3`.
+   - Command: `cargo build-sbf --manifest-path crates/unbound-compute-court-prog/sbf/Cargo.toml --sbf-out-dir target/deploy --arch v3 --lto`
+   - Result: PASS — `target/deploy/unbound_compute_court_prog.so` (55,352 bytes, down 39.8% from 91,968 bytes via `[profile.release]` `opt-level="z"`, `lto="fat"`, `codegen-units=1`, `strip=true`, `overflow-checks=true`, `mul_bps` eliminating 5.2 KB `u128_div_rem`, and deduplicated `check_pda`), `readelf -h`: `Flags: 0x3, CPU Version: 3`.
 2. **Unit & LiteSVM Integration Tests (`cargo test -p unbound-compute-court-prog`):**
    - **Library unit tests:** `2 passed; 0 failed`
      - `watchtower::tests::commitment_receipt_and_voucher_roundtrip_strict_ed25519`
@@ -73,7 +73,7 @@ All builds and tests were executed with `CUDA_VISIBLE_DEVICES="" RAYON_NUM_THREA
     - `GET /v1/node-info` — Genesis Node #1 metadata, supported deterministic Q4_K_M models + weight Merkle roots, pricing (`lamports_per_token`), and `ComputeCourt` protocol parameters.
     - `POST /v1/infer` — executes 64-tile integer `vminfer` Q4_K_M trace on RTX 3090 via `libvminfer_int_tile.so` FFI (with automatic bit-identical CPU fallback), verifies optional `DAUNTLESS_CC_V01` `ChunkVoucher` Ed25519 signatures, signs canonical `DAUNTLESS_CC_R01` `CommitmentReceipt`, and caches the execution trace for bisection defense.
     - `POST /v1/dispute/midpoint` & `POST /v1/dispute/tile-proof` — automatic bisection defender returning exact midpoint hashes and self-verified Q4_K Merkle proofs + raw `0x07 ResolveSingleTile` instruction payloads.
-    - CLI subcommands: `serve`, `register-node` (`0x00 RegisterNode`, 1 SOL minimum bond, Mainnet `--confirm-mainnet` safety gate), and `node-status`.
+    - CLI subcommands: `serve`, `register-node` (`0x00 RegisterNode`, 0.10 SOL minimum bond, Mainnet `--confirm-mainnet` safety gate), and `node-status`.
   - **Operations & Deploy Tooling:**
     - `scripts/deploy-compute-court.sh` (`--cluster devnet|mainnet`, explicit `--confirm-mainnet` safety gate, 1x `--max-len` minimum rent check, on-chain ELF verification, local manifest output).
     - `scripts/register-genesis-node.sh` (wrapper around `dauntless-compute-node register-node` with manifest auto-discovery).
@@ -84,12 +84,12 @@ All builds and tests were executed with `CUDA_VISIBLE_DEVICES="" RAYON_NUM_THREA
   - **Live RTX 3090 (`cuda-sm86`) vs CPU (`cpu-ref`) HTTP Smoke Test:**
     - Verified `GET /health` (`NVIDIA GeForce RTX 3090`, CC `8.6`, `libvminfer_int_tile.so` loaded), `GET /v1/node-info`, `POST /v1/infer`, `POST /v1/dispute/midpoint`, `POST /v1/dispute/tile-proof` on ephemeral ports with ephemeral keypairs.
     - Verified **100% bit-for-bit parity** between `cuda-sm86` and `cpu-ref` (`layer_merkle_root`, `logits_sha256`, `output_tokens`, `acc_out`, `y_q24`, and `IX_RESOLVE_SINGLE_TILE` payload) plus strict Ed25519 verification of `DAUNTLESS_CC_R01` receipts.
-  - **Solana Devnet / Mainnet Rent & Bond Readiness:**
-    - Devnet faucet was rate-limited (`0 SOL` on default devnet keypair), so live Devnet program broadcast was skipped; `RegisterNode` + `OpenDispute` + 6-round `BisectStep` + `ResolveSingleTile` were proven end-to-end in LiteSVM against the 91,968-byte sBPFv3 ELF.
-    - Exact Mainnet cost verified via `solana rent --url https://api.mainnet-beta.solana.com`:
-      - ProgramData rent (92,013 bytes, `--max-len 91968`): `0.237263075 SOL`
+  - **Solana Devnet / Mainnet Rent & Bond Readiness (Post-Optimization, ~80.3% Cost Reduction):**
+    - Verified end-to-end in LiteSVM against the 55,352-byte sBPFv3 ELF (`sha256: 3724d6dba68059526510ec2369fefdb3dc08866c51de611414a2f13b5c382d19`, `Flags: 0x3, CPU Version: 3`).
+    - Exact Mainnet cost verified via `scripts/deploy-compute-court.sh --cluster mainnet --dry-run` & `solana rent`:
+      - ProgramData rent (55,397 bytes, `--max-len 55352`): `0.142976875 SOL` (down from `0.237263075 SOL`)
       - Program account rent (36 bytes): `0.000422300 SOL`
-      - Deploy tx fees (~91 chunk writes, priority fee 0): `~0.000475000 SOL`
-      - Temporary deploy buffer (refunded immediately): `0.237242475 SOL` (peak balance needed during deploy: `~0.475402850 SOL`; permanent program deploy cost: `0.238160375 SOL`)
-      - Genesis Node #1 `0x00 RegisterNode` bond: `1.000000000 SOL` recoverable bond + `0.000638600 SOL` (`NodeBondAccount` 120-byte PDA rent) + `0.000005000 SOL` tx fee = `1.000643600 SOL`
-      - **Total Mainnet permanent outlay (deploy + Genesis Node #1 bond):** `~1.238803975 SOL` (pending operator sign-off before passing `--confirm-mainnet`).
+      - Deploy tx fees (~55 chunk writes, priority fee 0): `0.000295000 SOL`
+      - Temporary deploy buffer (refunded immediately): `0.142956275 SOL` (peak balance needed during deploy: `0.286650450 SOL`; permanent program deploy cost: `0.143694175 SOL`)
+      - Genesis Node #1 `0x00 RegisterNode` bond: `0.100000000 SOL` recoverable bond + `0.000638600 SOL` (`NodeBondAccount` 120-byte PDA rent) + `0.000010000 SOL` funding/register tx fees = `0.100648600 SOL`
+      - **Total Mainnet permanent outlay (deploy + Genesis Node #1 bond):** **`0.244342775 SOL`** (`< 0.25 SOL`, down **80.3%** from `1.238803975 SOL`; of which `0.100000000 SOL` is recoverable node bond and `0.144342775 SOL` is non-recoverable rent/fees).

@@ -84,7 +84,7 @@ chmod 700 "${TMP}"
 RPC=""
 if [[ -n "${RPC_ENV_FILE}" && -f "${RPC_ENV_FILE}" ]]; then
   if [[ "${CLUSTER}" == "mainnet" ]]; then
-    RPC="$(set -a; . "${RPC_ENV_FILE}"; printf '%s' "${MAINNET_RPC:-${SOLANA_RPC:-}}")"
+    RPC="$(set -a; . "${RPC_ENV_FILE}"; printf '%s' "${MAINNET_RPC:-${SOLANA_RPC:-${CROSS_DEX_RPC_URL:-}}}")"
   else
     RPC="$(set -a; . "${RPC_ENV_FILE}"; printf '%s' "${DEVNET_RPC:-${SOLANA_RPC:-}}")"
   fi
