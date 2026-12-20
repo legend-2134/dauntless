@@ -1,0 +1,64 @@
+<svg class="silicon" viewBox="0 0 650 480" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <defs>
+    <radialGradient id="field">
+      <stop stop-color="#0ff6ae" stop-opacity=".42"/><stop offset="1" stop-color="#0ff6ae" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="alloy" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#6f9d98"/><stop offset=".22" stop-color="#21403f"/><stop offset=".5" stop-color="#071317"/><stop offset=".76" stop-color="#254642"/><stop offset="1" stop-color="#7dc2b0"/>
+    </linearGradient>
+    <linearGradient id="die" x1="0" x2=".82" y1="0" y2="1">
+      <stop stop-color="#36504f"/><stop offset=".5" stop-color="#122325"/><stop offset="1" stop-color="#071314"/>
+    </linearGradient>
+    <linearGradient id="neon">
+      <stop stop-color="#09a780"/><stop offset=".3" stop-color="#a1ffda"/><stop offset=".5" stop-color="#32ffbc"/><stop offset=".82" stop-color="#03b686"/><stop offset="1" stop-color="#afffea"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M0 32V0H32" stroke="#428277" opacity=".45"/><circle r="2" fill="#91ffde" opacity=".52"/>
+    </pattern>
+    <pattern id="pins" width="9" height="26" patternUnits="userSpaceOnUse">
+      <rect width="5" height="26" fill="url(#alloy)"/><path d="M1 0V25" stroke="#9dfde2" opacity=".6"/>
+    </pattern>
+    <pattern id="vents" width="6" height="6" patternUnits="userSpaceOnUse">
+      <path d="M0 0V6" stroke="#a1dfd3" opacity=".1"/>
+    </pattern>
+    <filter id="bloom" x="-70%" y="-70%" width="240%" height="240%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <g id="bus" stroke-linecap="round">
+      <path stroke="#286454" d="M-128 -120h-104l-36 -36h-200M-128 -101h-85l-67 67h-196M-128 -92h-78l-68 68h-200M-128 -61h-62l-88 88h-162M-120 -20h-60l-76 76h-256M-128 20h-41l-70 70h-260M-128 68h-63l-106 106h-180M-128 76h-52l-107 107h-224M-128 116h-45l-120 120h-100"/>
+      <path id="signal" stroke="#3afbbe" stroke-width="1.6" d="M-120 -83h-80l-68 68h-134M-120 -12h-54l-77 77h-183M-120 88h-53l-104 104h-160"/>
+      <use href="#signal" stroke-dasharray="30 390" class="current" stroke-width="4"/>
+      <g fill="#bcffe0"><circle cx="-268" cy="-15" r="3"/><circle cx="-251" cy="65" r="3"/><circle cx="-173" cy="88" r="3"/></g>
+    </g>
+    <g id="edge">
+      <rect x="-119" y="-161" width="238" height="26" fill="url(#pins)"/>
+      <path d="M-118 -148h236" stroke="#5eeec4" opacity=".5"/>
+    </g>
+    <g id="board">
+      <rect x="-146" y="-146" width="292" height="292" rx="14" fill="#071916" stroke="#448b7a" stroke-width="2"/>
+      <use href="#edge"/><use href="#edge" transform="rotate(90)"/><use href="#edge" transform="rotate(180)"/><use href="#edge" transform="rotate(270)"/>
+      <rect x="-136" y="-136" width="272" height="272" rx="12" fill="url(#alloy)" stroke="#70bfb0"/>
+      <rect x="-128" y="-128" width="256" height="256" rx="8" fill="#081313" stroke="#729e96"/>
+    </g>
+  </defs>
+  <ellipse cx="329" cy="267" rx="315" ry="196" fill="url(#field)"/>
+  <g transform="matrix(.92 .48 -.92 .48 325 281)">
+    <rect x="-500" y="-500" width="1000" height="1000" fill="url(#grid)"/>
+    <use href="#bus"/><use href="#bus" transform="rotate(90)"/><use href="#bus" transform="rotate(180)"/><use href="#bus" transform="rotate(270)"/>
+    <use href="#board"/>
+    <g transform="translate(-12 -12)"><use href="#board"/></g>
+    <rect x="-150" y="-150" width="266" height="266" rx="16" fill="#00ffac" filter="url(#bloom)"/>
+    <rect x="-151" y="-151" width="264" height="264" rx="10" fill="url(#neon)" stroke="#a1ffda" stroke-width="3"/>
+    <g transform="translate(-32 -32)"><use href="#board"/></g>
+    <g transform="translate(-55 -55)">
+      <rect x="-125" y="-125" width="250" height="250" rx="13" fill="url(#alloy)" stroke="#97d9ca" stroke-width="2"/>
+      <rect x="-118" y="-118" width="236" height="236" rx="10" fill="url(#die)" stroke="#040d0b" stroke-width="3"/>
+      <rect x="-117" y="-117" width="234" height="234" rx="9" fill="url(#vents)"/>
+      <rect x="-106" y="-106" width="212" height="212" rx="5" stroke="#829e92" opacity=".45"/>
+      <g fill="#9affd8"><circle cx="-95" cy="-95" r="3"/><circle cx="95" cy="-95" r="3"/><circle cx="95" cy="95" r="3"/><circle cx="-95" cy="95" r="3"/></g>
+      <path id="emblem" d="M-59 -41h30L6 0l-35 41h-30L-24 0zm48 0h30L54 0 19 41h-30L24 0z" fill="#63ffbd"/>
+      <use href="#emblem" filter="url(#bloom)" opacity=".55"/>
+      <text x="0" y="79" fill="#b7e2d6" font-family="monospace" font-size="12" text-anchor="middle" letter-spacing="4">DAUNTLESS</text>
+    </g>
+  </g>
+</svg>

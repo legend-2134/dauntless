@@ -52,6 +52,8 @@ pub fn render_landing_html(state: &AppState) -> String {
     let uptime_secs = state.uptime_secs();
     let requests_served = state.requests_served();
 
+    let theme = include_str!("landing.css");
+    let silicon = include_str!("silicon.svg");
     format!(
         r##"<!DOCTYPE html>
 <html lang="en">
@@ -61,284 +63,65 @@ pub fn render_landing_html(state: &AppState) -> String {
 <title>DAUNTLESS COMPUTE // {node_name} — Verifiable Solana GPU Inference</title>
 <meta name="description" content="Permissionless, cryptographically verifiable OpenAI-compatible GPU inference backed by Solana ComputeCourt slashing bonds." />
 <style>
-  :root {{
-    --bg: #030309;
-    --surface: #0b0d10;
-    --surface-2: #11151b;
-    --border: #1e2630;
-    --border-hi: #2b3847;
-    --phosphor: #00ff66;
-    --phosphor-dim: rgba(0, 255, 102, 0.14);
-    --amber: #ffb000;
-    --amber-dim: rgba(255, 176, 0, 0.14);
-    --danger: #ff3b5c;
-    --text: #f2f5f9;
-    --muted: #7f8d9c;
-    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  }}
-  * {{ box-sizing: border-box; }}
-  html {{ scroll-behavior: smooth; }}
-  body {{
-    margin: 0;
-    background:
-      radial-gradient(900px 420px at 15% -10%, rgba(0, 255, 102, 0.08), transparent 60%),
-      radial-gradient(700px 360px at 85% 0%, rgba(255, 176, 0, 0.06), transparent 60%),
-      var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    line-height: 1.55;
-    min-height: 100vh;
-  }}
-  a {{ color: var(--phosphor); text-decoration: none; }}
-  a:hover {{ text-decoration: underline; }}
-  code, pre, .mono {{ font-family: var(--mono); }}
-  .wrap {{ max-width: 1120px; margin: 0 auto; padding: 24px 18px 64px; }}
-  .topbar {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 26px;
-  }}
-  .brand {{ display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-weight: 700; letter-spacing: 0.06em; font-size: 15px; }}
-  .pulse {{
-    width: 10px; height: 10px; border-radius: 50%; background: var(--phosphor);
-    box-shadow: 0 0 12px var(--phosphor);
-    animation: pulse 2s infinite;
-  }}
-  @keyframes pulse {{
-    0%, 100% {{ opacity: 1; transform: scale(1); }}
-    50% {{ opacity: 0.45; transform: scale(0.86); }}
-  }}
-  .nav-links {{ display: flex; flex-wrap: wrap; gap: 14px; font-family: var(--mono); font-size: 12px; }}
-  .nav-links a {{ color: var(--muted); }}
-  .nav-links a:hover {{ color: var(--phosphor); }}
-  .hero {{ margin-bottom: 26px; }}
-  .badge-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }}
-  .badge {{
-    display: inline-flex; align-items: center; gap: 6px;
-    font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase;
-    padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-hi);
-    background: var(--surface-2); color: var(--muted);
-  }}
-  .badge.ok {{ border-color: rgba(0, 255, 102, 0.45); background: var(--phosphor-dim); color: var(--phosphor); }}
-  .badge.amber {{ border-color: rgba(255, 176, 0, 0.45); background: var(--amber-dim); color: var(--amber); }}
-  h1 {{ margin: 0 0 10px; font-size: clamp(26px, 4vw, 38px); line-height: 1.15; letter-spacing: -0.02em; }}
-  .subtitle {{ margin: 0; color: var(--muted); max-width: 780px; font-size: 15px; }}
-  .grid-stats {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 12px; margin: 22px 0 28px;
-  }}
-  .stat {{
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-    padding: 14px 16px;
-  }}
-  .stat-label {{ font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }}
-  .stat-val {{ font-family: var(--mono); font-size: 17px; font-weight: 700; margin-top: 4px; color: var(--text); word-break: break-word; }}
-  .stat-val.green {{ color: var(--phosphor); }}
-  .stat-val.amber {{ color: var(--amber); }}
-  .stat-sub {{ font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; }}
-  .section {{
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    padding: 20px; margin-bottom: 20px;
-  }}
-  .section-head {{
-    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
-    gap: 8px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;
-  }}
-  .section h2 {{
-    margin: 0; font-family: var(--mono); font-size: 15px; letter-spacing: 0.04em;
-    text-transform: uppercase; color: var(--phosphor);
-  }}
-  .section-meta {{ font-family: var(--mono); font-size: 12px; color: var(--muted); }}
-  .chain-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }}
-  .chain-card {{
-    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px 14px;
-  }}
-  .chain-card .k {{ font-family: var(--mono); font-size: 11px; color: var(--muted); text-transform: uppercase; }}
-  .chain-card .v {{ font-family: var(--mono); font-size: 12.5px; margin-top: 4px; word-break: break-all; color: var(--text); }}
-  .chain-card .actions {{ margin-top: 8px; display: flex; gap: 10px; align-items: center; font-family: var(--mono); font-size: 11px; }}
-  .two-col {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }}
-  .code-wrap {{ position: relative; margin-top: 10px; }}
-  pre {{
-    margin: 0; background: #05070b; border: 1px solid var(--border); border-radius: 8px;
-    padding: 14px; overflow-x: auto; font-size: 12.5px; line-height: 1.5; color: #d8e6f2;
-  }}
-  .copy-btn {{
-    background: var(--surface-2); color: var(--text); border: 1px solid var(--border-hi);
-    border-radius: 6px; padding: 4px 9px; font-family: var(--mono); font-size: 11px;
-    cursor: pointer; transition: border-color 0.15s, color 0.15s;
-  }}
-  .copy-btn:hover {{ border-color: var(--phosphor); color: var(--phosphor); }}
-  .code-wrap .copy-btn {{ position: absolute; top: 8px; right: 8px; }}
-  .input-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }}
-  input[type="text"] {{
-    flex: 1 1 260px; background: #05070b; color: var(--text); border: 1px solid var(--border-hi);
-    border-radius: 7px; padding: 9px 11px; font-family: var(--mono); font-size: 12.5px;
-  }}
-  input[type="text"]:focus {{ outline: none; border-color: var(--phosphor); }}
-  .btn {{
-    background: var(--phosphor); color: #031107; border: none; border-radius: 7px;
-    padding: 9px 14px; font-family: var(--mono); font-size: 12.5px; font-weight: 700;
-    cursor: pointer; letter-spacing: 0.03em;
-  }}
-  .btn:hover {{ filter: brightness(1.08); }}
-  .btn.secondary {{ background: var(--surface-2); color: var(--text); border: 1px solid var(--border-hi); }}
-  .btn.secondary:hover {{ border-color: var(--amber); color: var(--amber); }}
-  .out-box {{
-    margin-top: 10px; padding: 11px 13px; border-radius: 8px; font-family: var(--mono);
-    font-size: 12px; display: none; word-break: break-all; white-space: pre-wrap;
-  }}
-  .out-box.ok {{ display: block; background: rgba(0, 255, 102, 0.08); border: 1px solid rgba(0, 255, 102, 0.4); color: var(--phosphor); }}
-  .out-box.err {{ display: block; background: rgba(255, 59, 92, 0.1); border: 1px solid rgba(255, 59, 92, 0.45); color: #ff8095; }}
-  .steps {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }}
-  .step {{
-    background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 14px;
-  }}
-  .step-num {{ font-family: var(--mono); font-size: 11px; color: var(--amber); text-transform: uppercase; letter-spacing: 0.08em; }}
-  .step h3 {{ margin: 4px 0 6px; font-size: 15px; }}
-  .step p {{ margin: 0; font-size: 13px; color: var(--muted); }}
-  .bounty {{
-    margin-top: 16px; padding: 14px 16px; border-radius: 9px;
-    background: linear-gradient(120deg, rgba(255, 176, 0, 0.1), rgba(0, 255, 102, 0.06));
-    border: 1px solid rgba(255, 176, 0, 0.35);
-    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
-  }}
-  .bounty strong {{ color: var(--amber); font-family: var(--mono); }}
-  .footer {{
-    margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border);
-    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
-    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
-  }}
-  .small-muted {{ font-size: 13px; color: var(--muted); margin: 4px 0 8px; }}
-  .section.featured {{
-    border-color: rgba(0, 255, 102, 0.35);
-    box-shadow: 0 0 0 1px rgba(0, 255, 102, 0.08), 0 16px 40px rgba(0, 0, 0, 0.38);
-  }}
-  .chip-row {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }}
-  .chip {{
-    background: var(--surface-2); color: var(--text); border: 1px solid var(--border-hi);
-    border-radius: 999px; padding: 6px 12px; font-family: var(--mono); font-size: 11.5px;
-    cursor: pointer; transition: border-color 0.15s, color 0.15s, background 0.15s;
-    text-align: left;
-  }}
-  .chip:hover {{ border-color: var(--phosphor); color: var(--phosphor); background: var(--phosphor-dim); }}
-  textarea.demo-input {{
-    width: 100%; min-height: 76px; resize: vertical;
-    background: #05070b; color: var(--text); border: 1px solid var(--border-hi);
-    border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 13px; line-height: 1.45;
-  }}
-  textarea.demo-input:focus {{ outline: none; border-color: var(--phosphor); }}
-  .demo-controls {{
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; margin-top: 10px;
-  }}
-  .demo-meta {{ font-family: var(--mono); font-size: 11.5px; color: var(--muted); }}
-  .demo-result {{
-    margin-top: 14px; display: none; border-top: 1px solid var(--border); padding-top: 14px;
-  }}
-  .demo-result.visible {{ display: block; }}
-  .demo-reply {{
-    background: #05070b; border: 1px solid rgba(0, 255, 102, 0.35); border-radius: 8px;
-    padding: 14px 16px; font-size: 14px; line-height: 1.6; white-space: pre-wrap; color: var(--text);
-  }}
-  .demo-kpis {{
-    display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0;
-  }}
-  .kpi-pill {{
-    font-family: var(--mono); font-size: 11.5px; padding: 4px 9px; border-radius: 6px;
-    background: var(--surface-2); border: 1px solid var(--border-hi); color: var(--text);
-  }}
-  .kpi-pill.green {{ border-color: rgba(0, 255, 102, 0.4); color: var(--phosphor); }}
-  .kpi-pill.amber {{ border-color: rgba(255, 176, 0, 0.4); color: var(--amber); }}
-  .proof-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }}
-  .kv-list {{ margin: 6px 0 0; font-family: var(--mono); font-size: 11.5px; }}
-  .kv-row {{ display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-bottom: 1px dashed rgba(43, 56, 71, 0.45); }}
-  .kv-row:last-child {{ border-bottom: none; }}
-  .kv-k {{ color: var(--muted); flex: 0 0 auto; }}
-  .kv-v {{ color: var(--text); text-align: right; word-break: break-all; }}
-  .table-wrap {{ overflow-x: auto; margin-top: 10px; }}
-  table.data-table {{
-    width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px;
-  }}
-  table.data-table th {{
-    text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border-hi);
-    color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
-    white-space: nowrap;
-  }}
-  table.data-table td {{
-    padding: 9px 10px; border-bottom: 1px solid rgba(30, 38, 48, 0.7);
-    vertical-align: middle; white-space: nowrap;
-  }}
-  table.data-table tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
-  .status-pill {{
-    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10.5px;
-    font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
-  }}
-  .status-pill.active {{ background: var(--phosphor-dim); color: var(--phosphor); border: 1px solid rgba(0, 255, 102, 0.4); }}
-  .status-pill.unbonding {{ background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(255, 176, 0, 0.4); }}
-  .status-pill.slashed {{ background: rgba(255, 59, 92, 0.14); color: #ff8095; border: 1px solid rgba(255, 59, 92, 0.45); }}
-  .status-pill.inactive {{ background: var(--surface-2); color: var(--muted); border: 1px solid var(--border-hi); }}
-  .feed-tag {{
-    display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 10.5px;
-    background: var(--surface-2); border: 1px solid var(--border-hi); color: var(--amber);
-  }}
-  .pinned-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; margin-bottom: 14px; }}
-  .pinned-card {{
-    background: linear-gradient(135deg, rgba(0, 255, 102, 0.06), rgba(255, 176, 0, 0.04));
-    border: 1px solid rgba(0, 255, 102, 0.28); border-radius: 8px; padding: 12px 14px;
-  }}
-  .btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+{theme}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="topbar">
     <div class="brand">
-      <span class="pulse" id="status-dot"></span>
-      <span>DAUNTLESS // COMPUTE</span>
+      <svg viewBox="0 0 54 40" fill="currentColor" aria-hidden="true"><path d="M0 2h13l15 18-15 18H0l15-18zm23 0h13l15 18-15 18H23l15-18z"/></svg>
+      Dauntless <em>Compute</em>
     </div>
-    <nav class="nav-links">
-      <a href="#playground">Free Demo</a>
-      <a href="#network">GPU Network</a>
-      <a href="#proofs">Mainnet Proofs</a>
-      <a href="#credits">SOL / $DAUNTLESS Credits</a>
-      <a href="#quickstart">API Quickstart</a>
-      <a href="#operators">Run a GPU Node</a>
-      <a href="/health">/health</a>
-      <a href="/v1/credits/burns">/v1/credits/burns</a>
-      <a href="/v1/network/nodes">/v1/network/nodes</a>
-      <a href="/v1/network/proofs">/v1/network/proofs</a>
-      <a href="https://github.com/legend-2134/dauntless" target="_blank" rel="noopener">GitHub</a>
+    <button type="button" class="menu-toggle" aria-controls="navigation" aria-expanded="false">Menu ☰</button>
+    <nav class="nav-links" id="navigation" aria-label="Main">
+      <a href="#playground">Playground</a>
+      <a href="#network">Network</a>
+      <a href="#proofs">Proofs</a>
+      <a href="#quickstart">API docs</a>
+      <details class="resources">
+        <summary>Resources</summary>
+        <div>
+          <a href="#operators">Run a GPU node</a>
+          <a href="#verify">Verify a receipt</a>
+          <a href="#onchain">Mainnet contracts</a>
+          <a href="/health">Node health</a>
+          <a href="/v1/credits/burns">Credit burns ↗</a>
+          <a href="/v1/network/nodes">Network nodes ↗</a>
+          <a href="/v1/network/proofs">Network proofs ↗</a>
+          <a href="https://github.com/legend-2134/dauntless" target="_blank" rel="noopener">GitHub ↗</a>
+        </div>
+      </details>
+      <a class="credits" href="#credits">Get credits →</a>
     </nav>
   </header>
 
   <section class="hero">
-    <div class="badge-row">
-      <span class="badge ok" id="live-pill">LIVE // SOLANA MAINNET</span>
-      <span class="badge" id="backend-pill">{backend}</span>
-      <span class="badge amber" id="bond-pill">BONDED ON-CHAIN</span>
+    <div>
+      <div class="eyebrow"><span id="status-dot"></span><span id="live-pill">Solana mainnet</span><i></i><b>{node_name}</b></div>
+      <h1>Verifiable GPU<br><span>inference.</span></h1>
+      <p class="subtitle">Run AI models through an OpenAI-compatible API. Every response comes with a signed receipt backed by a bond on Solana.</p>
+      <div class="actions">
+        <a class="cta" href="#playground"><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M4 2v16l13-8z"/></svg>Try for free</a>
+        <a class="cta alt" href="#quickstart"><svg viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.7" aria-hidden="true"><path d="m6 5-5 5 5 5m8-10 5 5-5 5M12 2 8 18"/></svg>API quickstart</a>
+      </div>
     </div>
-    <h1>{node_name}: Verifiable OpenAI GPU Inference</h1>
-    <p class="subtitle">
-      Every completion returns an Ed25519-signed <code class="mono">DAUNTLESS_CC_R01</code> commitment receipt
-      backed by deterministic Q4_K_M integer tile commitments and a live Solana Mainnet
-      <code class="mono">ComputeCourt</code> slashing bond. Pay native SOL to mint an API key in seconds.
-    </p>
+    <div class="art">{silicon}</div>
   </section>
 
   <section class="grid-stats" aria-label="Live Node Telemetry">
     <div class="stat">
-      <div class="stat-label">Hardware / Backend</div>
+      <div class="stat-label">GPU hardware</div>
       <div class="stat-val" id="stat-gpu">{gpu_name}</div>
       <div class="stat-sub" id="stat-backend">{backend} · {vram_gib}</div>
     </div>
     <div class="stat">
       <div class="stat-label">Active Model</div>
       <div class="stat-val green" id="stat-model">{active_model}</div>
-      <div class="stat-sub">ARK #0001 · Q4_K_M · 64-Tile Court</div>
+      <div class="stat-sub">Q4_K_M · 64-tile proof</div>
     </div>
     <div class="stat">
-      <div class="stat-label">Live Token Price</div>
+      <div class="stat-label">Token price</div>
       <div class="stat-val amber" id="stat-price">{lpt} lamports / tok</div>
       <div class="stat-sub" id="stat-price-sub">{sol_per_1m:.4} SOL / 1M (~${approx_usd_per_1m:.2}/1M @ $150 SOL)</div>
     </div>
@@ -347,43 +130,29 @@ pub fn render_landing_html(state: &AppState) -> String {
       <div class="stat-val green" id="stat-bond">checking...</div>
       <div class="stat-sub" id="stat-bond-sub">ComputeCourt Mainnet PDA</div>
     </div>
-    <div class="stat">
-      <div class="stat-label">$DAUNTLESS Burned</div>
-      <div class="stat-val amber" id="stat-dauntless-burned">{initial_burned_ui} $DAUNTLESS</div>
-      <div class="stat-sub" id="stat-dauntless-burned-sub">{initial_burn_purchases} purchases · 30% burned on-chain</div>
-    </div>
-    <div class="stat">
-      <div class="stat-label">Uptime &amp; Traffic</div>
-      <div class="stat-val" id="stat-uptime">{uptime_secs}s</div>
-      <div class="stat-sub" id="stat-reqs">{requests_served} requests served · auto-refresh 10s</div>
-    </div>
   </section>
 
   <section class="section featured" id="playground">
     <div class="section-head">
-      <h2>Test Live on RTX 3090 (Free Demo)</h2>
-      <span class="section-meta">No API key · 3 free calls / rolling hour · Live {active_model} + 64-tile ComputeCourt proof</span>
+      <h2 title="Test Live on RTX 3090 (Free Demo)">Inference playground</h2>
+      <span class="section-meta">No API key needed · 3 free requests per hour</span>
     </div>
-    <p class="small-muted">
-      Don't take anyone's word for it — fire a live prompt directly at Genesis Node #1 right now. Every demo call runs
-      <code class="mono">{active_model}</code> on the RTX 3090, executes the fused <code class="mono">cuda-sm86</code> CUDA Graph
-      <code class="mono">DAUNTLESS_CC_R01</code> commitment, signs it with the bonded node's Ed25519 key, and returns a real
-      Tile-0 <code class="mono">ComputeCourt</code> Merkle proof.
-    </p>
+    <p class="small-muted">Try <code>{active_model}</code> and inspect the signed receipt and tile proof returned with your reply.</p>
+    <p class="prompt-hint">Run a sample now or write your own prompt below.</p>
     <div class="chip-row" aria-label="Preset Demo Prompts">
       <button class="chip" type="button" data-demo-chip="Explain Solana ComputeCourt optimistic slashing in 2 crisp sentences.">Explain ComputeCourt slashing</button>
       <button class="chip" type="button" data-demo-chip="Why is deterministic integer Q4_K inference required for on-chain dispute proofs?">Why deterministic integer Q4_K?</button>
       <button class="chip" type="button" data-demo-chip="Write a 3-line cyberpunk haiku about an RTX 3090 proving math on Solana.">RTX 3090 Solana haiku</button>
     </div>
-    <textarea id="demo-prompt" class="demo-input" maxlength="500" placeholder="Type any prompt (max 500 chars) and run live verifiable inference on RTX 3090..."></textarea>
+    <textarea id="demo-prompt" class="demo-input" maxlength="500" aria-label="Demo prompt" placeholder="Write your prompt here…"></textarea>
     <div class="demo-controls">
       <span class="demo-meta"><span id="demo-char-count">0</span> / 500 chars · max 64 output tokens · <span id="demo-remaining">3 free calls / hr per IP</span></span>
-      <button class="btn" id="btn-demo-run" type="button">Run Live on RTX 3090</button>
+      <button class="btn" id="btn-demo-run" type="button">Run inference →</button>
     </div>
-    <div id="demo-err" class="out-box"></div>
+    <div role="status" id="demo-err" class="out-box"></div>
     <div id="demo-result" class="demo-result">
       <div class="stat-label" style="margin-bottom: 6px;">Live {active_model} Reply</div>
-      <div id="demo-reply" class="demo-reply"></div>
+      <div aria-live="polite" id="demo-reply" class="demo-reply"></div>
       <div class="demo-kpis">
         <span class="kpi-pill green" id="demo-kpi-wall">wall: -- ms</span>
         <span class="kpi-pill" id="demo-kpi-backend">backend: --</span>
@@ -415,10 +184,17 @@ pub fn render_landing_html(state: &AppState) -> String {
 
   <section class="section" id="network">
     <div class="section-head">
-      <h2>Live Bonded GPU Network (On-Chain)</h2>
+      <h2 title="Live Bonded GPU Network (On-Chain)">GPU network</h2>
       <span class="section-meta" id="network-meta">Synced from Solana ComputeCourt · cached 60s</span>
     </div>
+    <div class="stat">
+      <div class="stat-label">Uptime &amp; Traffic</div>
+      <div class="stat-val" id="stat-uptime">{uptime_secs}s</div>
+      <div class="stat-sub" id="stat-reqs">{requests_served} requests served · auto-refresh 10s</div>
+    </div>
     <div class="demo-kpis" style="margin-top: 0;">
+      <span class="kpi-pill" id="backend-pill">{backend}</span>
+      <span class="kpi-pill" id="bond-pill">Checking bond…</span>
       <span class="kpi-pill green" id="net-kpi-active">Active Nodes: --</span>
       <span class="kpi-pill" id="net-kpi-total">Total Bonded: --</span>
       <span class="kpi-pill amber" id="net-kpi-sol">Total Stake: -- SOL</span>
@@ -446,7 +222,7 @@ pub fn render_landing_html(state: &AppState) -> String {
 
   <section class="section" id="proofs">
     <div class="section-head">
-      <h2>Live Solana Mainnet Proof Feed</h2>
+      <h2 title="Live Solana Mainnet Proof Feed">Mainnet proofs</h2>
       <span class="section-meta" id="proofs-meta">PropAMM · ComputeCourt · Neural Vault · cached 30s</span>
     </div>
     <div class="pinned-grid" id="pinned-proofs-grid">
@@ -526,8 +302,13 @@ pub fn render_landing_html(state: &AppState) -> String {
 
   <section class="section" id="credits">
     <div class="section-head">
-      <h2>Self-Serve Credits (SOL or $DAUNTLESS &middot; 20% Off &amp; 30% Burned)</h2>
+      <h2>Compute credits</h2>
       <span class="section-meta" id="quote-summary">Min {min_dep_sol:.2} SOL = {min_dep_tokens} tokens · Replay-protected</span>
+    </div>
+    <div class="stat">
+      <div class="stat-label">$DAUNTLESS Burned</div>
+      <div class="stat-val amber" id="stat-dauntless-burned">{initial_burned_ui} $DAUNTLESS</div>
+      <div class="stat-sub" id="stat-dauntless-burned-sub">{initial_burn_purchases} purchases · 30% burned on-chain</div>
     </div>
     <p class="small-muted">
       No sign-up, no email, no DMs. Send native <strong>SOL</strong> to the node payout address <em>or</em>
@@ -607,7 +388,7 @@ curl -sS https://compute.dauntless.rip/v1/credits/balance \
 
   <section class="section" id="quickstart">
     <div class="section-head">
-      <h2>API Quickstart (OpenAI-Compatible)</h2>
+      <h2>API quickstart</h2>
       <span class="section-meta">Base URL: https://compute.dauntless.rip/v1</span>
     </div>
     <div class="two-col">
@@ -666,7 +447,7 @@ print("Receipt:", resp.model_extra.get("dauntless_receipt"))</pre>
 
   <section class="section" id="verify">
     <div class="section-head">
-      <h2>Verify DAUNTLESS_CC_R01 Receipt &amp; Single-Tile Proof</h2>
+      <h2>Verify a receipt and tile proof</h2>
       <span class="section-meta">Ed25519 signature + Q4_K Merkle proof on any of 64 tiles</span>
     </div>
     <p class="small-muted">
@@ -699,7 +480,7 @@ curl -sS -X POST https://compute.dauntless.rip/v1/dispute/tile-proof \
 
   <section class="section" id="operators">
     <div class="section-head">
-      <h2>Permissionless GPU Operator Onboarding (3 Steps)</h2>
+      <h2>Run a GPU node</h2>
       <span class="section-meta">Any CUDA GPU · 0.10 SOL Bond · Direct SOL Payouts</span>
     </div>
     <div class="steps">
@@ -770,6 +551,26 @@ cargo build --release -p unbound-compute-node
 
 <script>
 (function () {{
+  const menu = document.querySelector(".menu-toggle");
+  const nav = document.getElementById("navigation");
+  const resources = nav.querySelector("details");
+  function closeMenu() {{
+    resources.open = false;
+    nav.classList.remove("open");
+    menu.setAttribute("aria-expanded", "false");
+  }}
+  menu.addEventListener("click", () => {{
+    menu.setAttribute("aria-expanded", String(nav.classList.toggle("open")));
+  }});
+  document.addEventListener("click", (event) => {{
+    if (!menu.contains(event.target) && (!nav.contains(event.target) || event.target.closest("a"))) closeMenu();
+  }});
+  document.addEventListener("keydown", (event) => {{
+    if (event.key === "Escape" && (resources.open || nav.classList.contains("open"))) {{
+      (nav.classList.contains("open") ? menu : resources.querySelector("summary")).focus();
+      closeMenu();
+    }}
+  }});
   function fmtUptime(secs) {{
     secs = Math.max(0, Math.floor(Number(secs) || 0));
     const d = Math.floor(secs / 86400);
@@ -820,6 +621,7 @@ cargo build --release -p unbound-compute-node
           bondPill.textContent = "BOND " + sol + " SOL (" + (bond.status || "active").toUpperCase() + ")";
         }} else {{
           bondEl.textContent = (bond.status || "unconfigured").toUpperCase();
+          bondPill.textContent = bondEl.textContent;
           bondSub.textContent = "Source: " + (bond.source || "unknown");
         }}
       }}
@@ -980,6 +782,7 @@ cargo build --release -p unbound-compute-node
   async function runDemoPlayground(customPrompt) {{
     const input = document.getElementById("demo-prompt");
     const btn = document.getElementById("btn-demo-run");
+    if (btn.disabled) return;
     const errBox = document.getElementById("demo-err");
     const resultBox = document.getElementById("demo-result");
     const prompt = (typeof customPrompt === "string" ? customPrompt : input.value).trim();
@@ -996,7 +799,8 @@ cargo build --release -p unbound-compute-node
     errBox.className = "out-box ok";
     errBox.textContent = "Running live on RTX 3090 + generating 64-tile CUDA Graph DAUNTLESS_CC_R01 receipt & Tile-0 Merkle proof...";
     btn.disabled = true;
-    btn.textContent = "Running on RTX 3090...";
+    document.querySelectorAll("[data-demo-chip]").forEach(el => el.disabled = true);
+    btn.textContent = "Running…";
     try {{
       const res = await fetch("/v1/demo/chat", {{
         method: "POST",
@@ -1049,7 +853,8 @@ cargo build --release -p unbound-compute-node
       errBox.textContent = "Network error while calling /v1/demo/chat.";
     }} finally {{
       btn.disabled = false;
-      btn.textContent = "Run Live on RTX 3090";
+      document.querySelectorAll("[data-demo-chip]").forEach(el => el.disabled = false);
+      btn.textContent = "Run inference →";
     }}
   }}
 
