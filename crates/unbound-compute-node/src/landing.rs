@@ -206,6 +206,7 @@ pub fn render_landing_html(state: &AppState) -> String {
           <tr>
             <th>Node Bond PDA</th>
             <th>Node Identity</th>
+            <th>Endpoint</th>
             <th>Status</th>
             <th>Bond (SOL)</th>
             <th>Locked</th>
@@ -214,7 +215,7 @@ pub fn render_landing_html(state: &AppState) -> String {
           </tr>
         </thead>
         <tbody id="network-tbody">
-          <tr><td colspan="7" style="color: var(--muted);">Loading live on-chain NodeBondAccounts from Solana...</td></tr>
+          <tr><td colspan="8" style="color: var(--muted);">Loading live on-chain NodeBondAccounts from Solana...</td></tr>
         </tbody>
       </table>
     </div>
@@ -523,26 +524,32 @@ curl -sS https://compute.dauntless.rip/v1/credits/balance \
   <section class="section" id="quickstart">
     <div class="section-head">
       <h2>API quickstart</h2>
-      <span class="section-meta">Base URL: https://compute.dauntless.rip/v1</span>
+      <span class="section-meta">Drop-in OpenAI SSE Streaming (<code class="mono">stream: true</code>) · Works out of the box with Cursor, Cline, OpenWebUI &amp; Python <code class="mono">openai</code> SDK</span>
     </div>
+    <p class="small-muted" style="margin-top: 0;">
+      Point <strong>Cursor</strong>, <strong>Cline</strong>, <strong>OpenWebUI</strong>, or the official <strong>Python <code class="mono">openai</code> SDK</strong>
+      at base URL <code class="mono">https://compute.dauntless.rip/v1</code> with model <code class="mono">{active_model}</code>.
+      Full real-time SSE streaming (<code class="mono">"stream": true</code>) emits live token chunks followed by a final signed
+      <code class="mono">DAUNTLESS_CC_R01</code> GPU receipt right before <code class="mono">data: [DONE]</code>.
+    </p>
     <div class="two-col">
       <div>
-        <div class="stat-label">cURL</div>
+        <div class="stat-label">cURL (Real-Time SSE Streaming)</div>
         <div class="code-wrap">
           <button class="copy-btn" data-copy-target="code-curl">Copy</button>
-          <pre id="code-curl">curl -sS -D - https://compute.dauntless.rip/v1/chat/completions \
+          <pre id="code-curl">curl -N -sS https://compute.dauntless.rip/v1/chat/completions \
   -H "Authorization: Bearer dnt_YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{{
     "model": "{active_model}",
     "messages": [{{"role": "user", "content": "Explain Solana ComputeCourt in 2 sentences."}}],
     "max_tokens": 128,
-    "stream": false
+    "stream": true
   }}'</pre>
         </div>
       </div>
       <div>
-        <div class="stat-label">Python (openai SDK)</div>
+        <div class="stat-label">Python (openai SDK · stream=True)</div>
         <div class="code-wrap">
           <button class="copy-btn" data-copy-target="code-py">Copy</button>
           <pre id="code-py">from openai import OpenAI
@@ -552,13 +559,17 @@ client = OpenAI(
     api_key="dnt_YOUR_API_KEY",
 )
 
-resp = client.chat.completions.create(
+stream = client.chat.completions.create(
     model="{active_model}",
     messages=[{{"role": "user", "content": "Hello verifiable GPU!"}}],
     max_tokens=128,
+    stream=True,
 )
-print(resp.choices[0].message.content)
-print("Receipt:", resp.model_extra.get("dauntless_receipt"))</pre>
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
+    if chunk.model_extra and chunk.model_extra.get("dauntless_receipt"):
+        print("\nReceipt:", chunk.model_extra["dauntless_receipt"]["receipt_sig_hex"])</pre>
         </div>
       </div>
     </div>
@@ -629,9 +640,9 @@ curl -sS -X POST https://compute.dauntless.rip/v1/dispute/tile-proof \
         <p>Call <code class="mono">RegisterNode</code> on Solana Mainnet <code class="mono">ComputeCourt</code> to register your node identity PDA with &ge;0.10 SOL collateral.</p>
       </div>
       <div class="step">
-        <div class="step-num">Step 03 // Serve</div>
-        <h3>Run <code class="mono">dauntless-compute-node</code></h3>
-        <p>Serve OpenAI-compatible traffic with automatic Ed25519 receipts, self-serve SOL credit vending, and live bisection defense.</p>
+        <div class="step-num">Step 03 // Serve &amp; Register</div>
+        <h3>Run &amp; Register Endpoint</h3>
+        <p>Serve OpenAI-compatible streaming traffic with Ed25519 receipts, then sign <code class="mono">POST /v1/network/register-endpoint</code> to publish your HTTPS endpoint in <code class="mono">/v1/network/nodes</code>.</p>
       </div>
     </div>
 
@@ -1010,7 +1021,7 @@ cargo build --release -p unbound-compute-node
       if (!nodes.length) {{
         const tr = document.createElement("tr");
         const td = document.createElement("td");
-        td.colSpan = 7;
+        td.colSpan = 8;
         td.style.color = "var(--muted)";
         td.textContent = "No bonded NodeBondAccounts found yet for this program.";
         tr.appendChild(td);
@@ -1029,6 +1040,17 @@ cargo build --release -p unbound-compute-node
         tdNode.appendChild(makeLink("https://solscan.io/account/" + encodeURIComponent(n.node_pubkey), shortKey(n.node_pubkey, 8, 6)));
         tdNode.title = n.node_pubkey;
         tr.appendChild(tdNode);
+
+        const tdEp = document.createElement("td");
+        if (n.endpoint_url && String(n.endpoint_url).startsWith("https://")) {{
+          const label = n.node_name ? (n.node_name + " · " + n.endpoint_url.replace(/^https:\/\//, "")) : n.endpoint_url.replace(/^https:\/\//, "");
+          tdEp.appendChild(makeLink(n.endpoint_url, label));
+          tdEp.title = [n.endpoint_url, n.gpu_model].filter(Boolean).join(" — ");
+        }} else {{
+          tdEp.style.color = "var(--muted)";
+          tdEp.textContent = "--";
+        }}
+        tr.appendChild(tdEp);
 
         const tdSt = document.createElement("td");
         const st = String(n.status || "unknown").toLowerCase();
@@ -1061,7 +1083,7 @@ cargo build --release -p unbound-compute-node
       tbody.textContent = "";
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 7;
+      td.colSpan = 8;
       td.style.color = "var(--muted)";
       td.textContent = "Unable to load on-chain bonded GPU directory right now; retrying automatically.";
       tr.appendChild(td);

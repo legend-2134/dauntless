@@ -5,5 +5,6 @@ pub mod credits;
 pub mod cuda_ffi;
 pub mod engine;
 pub mod landing;
+pub mod peers;
 pub mod server;
 pub mod solana_ops;

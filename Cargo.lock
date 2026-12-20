@@ -5935,8 +5935,10 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bs58",
+ "bytes",
  "clap",
  "ed25519-dalek 2.2.0",
+ "futures-core",
  "hex",
  "libc",
  "litesvm",
@@ -5961,6 +5963,7 @@ dependencies = [
  "tracing-subscriber",
  "unbound-common",
  "unbound-compute-court-prog",
+ "url",
  "wincode",
 ]
 

@@ -50,6 +50,8 @@ struct TestServerOpts {
     sol_usd_override: Option<f64>,
     burn_executor: Option<Arc<dyn DauntlessBurnExecutor>>,
     credits_file: Option<PathBuf>,
+    peers_file: Option<PathBuf>,
+    public_endpoint_url: Option<String>,
     max_concurrent_chat: usize,
     chat_queue_timeout: Option<std::time::Duration>,
     max_chat_tokens: usize,
@@ -71,6 +73,8 @@ impl Default for TestServerOpts {
             sol_usd_override: Some(60.0),
             burn_executor: None,
             credits_file: None,
+            peers_file: None,
+            public_endpoint_url: None,
             max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
             chat_queue_timeout: None,
             max_chat_tokens: DEFAULT_MAX_CHAT_TOKENS,
@@ -106,6 +110,8 @@ async fn spawn_test_server_with_opts(
             require_payment: opts.require_payment,
             cors_origins: parse_cors_origins(DEFAULT_CORS_ORIGINS),
             credits_file: opts.credits_file,
+            peers_file: opts.peers_file,
+            public_endpoint_url: opts.public_endpoint_url,
             min_deposit_lamports: opts.min_deposit_lamports,
             dauntless_lamports_per_unit_override: opts.dauntless_lamports_per_unit_override,
         },
@@ -969,25 +975,7 @@ async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof(
     .await;
     let http = Client::new();
 
-    // 1. stream: true returns HTTP 400 with unambiguous message
-    let stream_resp = http
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&json!({
-            "model": "unbound-35b-q4_k_m",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "stream": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stream_resp.status(), 400);
-    let stream_err: Value = stream_resp.json().await.unwrap();
-    assert_eq!(
-        stream_err["error"],
-        "streaming not yet supported; set stream=false"
-    );
-
-    // 2. Non-streaming chat completion returns OpenAI JSON + dauntless_receipt + headers
+    // 1. Non-streaming chat completion returns OpenAI JSON + dauntless_receipt + headers
     let messages = json!([{"role": "user", "content": "Say hello in 5 words."}]);
     let resp = http
         .post(format!("{base}/v1/chat/completions"))
@@ -3405,6 +3393,643 @@ async fn credits_holder_challenge_and_claim_ed25519_balance_cooldown_and_chat_au
     assert!(html.contains("/v1/credits/holder-claim"));
     assert!(html.contains("<details class=\"manual-drawer\""));
     assert!(!html.contains("<script src="));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+async fn spawn_mock_sse_llama_upstream() -> String {
+    use axum::body::Body;
+    use axum::http::{header as axum_header, HeaderValue as AxumHeaderValue};
+    use axum::response::Response as AxumResponse;
+    use bytes::Bytes;
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct VecBytesStream(std::collections::VecDeque<Bytes>);
+    impl futures_core::Stream for VecBytesStream {
+        type Item = Result<Bytes, Infallible>;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front().map(Ok))
+        }
+    }
+
+    let app = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(|AxumJson(body): AxumJson<Value>| async move {
+            assert_eq!(body["stream"], Value::Bool(true));
+            assert_eq!(
+                body["stream_options"]["include_usage"],
+                Value::Bool(true),
+                "proxy must request include_usage from llama-server"
+            );
+
+            let prompt_text = body["messages"][0]["content"].as_str().unwrap_or("");
+            let chunks: Vec<Bytes> = if prompt_text.contains("reasoning_only") {
+                vec![
+                    Bytes::from(
+                        "data: {\"id\":\"chatcmpl-sse-reason\",\"object\":\"chat.completion.chunk\",\"created\":1750000100,\"model\":\"/internal/hidden.gguf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Step 1: \"},\"finish_reason\":null}]}\n\n",
+                    ),
+                    Bytes::from(
+                        "data: {\"id\":\"chatcmpl-sse-reason\",\"object\":\"chat.completion.chunk\",\"created\":1750000100,\"model\":\"/internal/hidden.gguf\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"verified!\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    ),
+                    Bytes::from(
+                        "data: {\"id\":\"chatcmpl-sse-reason\",\"object\":\"chat.completion.chunk\",\"created\":1750000100,\"model\":\"/internal/hidden.gguf\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\n",
+                    ),
+                    Bytes::from("data: [DONE]\n\n"),
+                ]
+            } else {
+                // Intentionally split one SSE JSON line across two TCP chunks to test incremental framing
+                let chunk1 = "data: {\"id\":\"chatcmpl-sse-001\",\"object\":\"chat.completion.chunk\",\"created\":1750000001,\"model\":\"/mnt/internal/hidden.gguf\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n";
+                let split_line = "data: {\"id\":\"chatcmpl-sse-001\",\"object\":\"chat.completion.chunk\",\"created\":1750000001,\"model\":\"/mnt/internal/hidden.gguf\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"verifiable \"},\"finish_reason\":null}]}\n\n";
+                let (part_a, part_b) = split_line.split_at(split_line.len() / 2);
+                let chunk3 = "data: {\"id\":\"chatcmpl-sse-001\",\"object\":\"chat.completion.chunk\",\"created\":1750000001,\"model\":\"/mnt/internal/hidden.gguf\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SSE!\"},\"finish_reason\":\"stop\"}]}\n\n";
+                let chunk4 = "data: {\"id\":\"chatcmpl-sse-001\",\"object\":\"chat.completion.chunk\",\"created\":1750000001,\"model\":\"/mnt/internal/hidden.gguf\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":6,\"total_tokens\":17}}\n\n";
+                vec![
+                    Bytes::from(chunk1),
+                    Bytes::from(part_a.to_string()),
+                    Bytes::from(part_b.to_string()),
+                    Bytes::from(chunk3),
+                    Bytes::from(chunk4),
+                    Bytes::from("data: [DONE]\n\n"),
+                ]
+            };
+
+            let mut resp = AxumResponse::new(Body::from_stream(VecBytesStream(chunks.into())));
+            resp.headers_mut().insert(
+                axum_header::CONTENT_TYPE,
+                AxumHeaderValue::from_static("text/event-stream"),
+            );
+            resp
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn chat_completions_sse_streaming_receipt_tile_proof_and_credit_deduction() {
+    let mock_sse = spawn_mock_sse_llama_upstream().await;
+    let node_kp = Keypair::new();
+    let payout_pubkey = node_kp.pubkey().to_string();
+
+    // Prepare mock Solana RPC for minting a real `dnt_...` credit key with 10_000 tokens
+    let tx_sig = "5xSSECreditTestSig1111111111111111111111111111111111111111111111111111111111111111111111";
+    let mut tx_map = std::collections::HashMap::new();
+    tx_map.insert(
+        tx_sig.to_string(),
+        json!({
+            "meta": {
+                "err": null,
+                "preBalances": [100_000_000u64, 0u64],
+                "postBalances": [89_995_000u64, 10_000_000u64]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": ["Sender1111111111111111111111111111111111111", payout_pubkey]
+                }
+            }
+        }),
+    );
+    let mock_rpc = spawn_mock_solana_rpc(Arc::new(tx_map)).await;
+
+    let (base, node_kp, program_id, state) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_sse),
+        rpc_url: Some(mock_rpc),
+        lamports_per_token: 1_000,
+        min_deposit_lamports: 10_000_000,
+        require_payment: true,
+        max_concurrent_chat: 4,
+        node_kp: Some(node_kp),
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. Unauthenticated stream: true must still hit HTTP 402 Payment Required
+    let unauth = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 402);
+
+    // 2. Claim a `dnt_...` credit key (10_000_000 / 1_000 = 10_000 tokens)
+    let claim: Value = http
+        .post(format!("{base}/v1/credits/claim"))
+        .json(&json!({ "tx_signature": tx_sig }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dnt_key = claim["api_key"].as_str().unwrap().to_string();
+    assert!(dnt_key.starts_with("dnt_"));
+    assert_eq!(claim["tokens_remaining"], 10_000);
+
+    // 3. Call POST /v1/chat/completions with stream: true and verify full SSE stream + receipt
+    let messages = json!([{"role": "user", "content": "Stream verifiable tokens"}]);
+    let resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {dnt_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": messages,
+            "max_tokens": 64,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream; charset=utf-8")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+
+    let sse_text = resp.text().await.unwrap();
+    let data_lines: Vec<&str> = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(
+        data_lines.len() >= 5,
+        "expected >= 5 SSE data events, got {}: {sse_text}",
+        data_lines.len()
+    );
+    assert_eq!(*data_lines.last().unwrap(), "[DONE]");
+
+    // Concatenate streamed content deltas and confirm model rewrite on every JSON chunk
+    let mut streamed_text = String::new();
+    let mut parsed_chunks: Vec<Value> = Vec::new();
+    for raw in &data_lines[..data_lines.len() - 1] {
+        let v: Value = serde_json::from_str(raw).expect("valid SSE JSON chunk");
+        assert_eq!(v["model"], "unbound-35b-q4_k_m");
+        if let Some(delta_txt) = v
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+        {
+            streamed_text.push_str(delta_txt);
+        }
+        parsed_chunks.push(v);
+    }
+    assert_eq!(streamed_text, "Hello verifiable SSE!");
+
+    // Final JSON chunk right before [DONE] must carry dauntless_receipt, usage, tokens_remaining
+    let final_chunk = parsed_chunks.last().unwrap();
+    assert_eq!(final_chunk["id"], "chatcmpl-sse-001");
+    assert_eq!(final_chunk["object"], "chat.completion.chunk");
+    assert_eq!(final_chunk["model"], "unbound-35b-q4_k_m");
+    assert_eq!(final_chunk["choices"].as_array().unwrap().len(), 0);
+    assert_eq!(final_chunk["usage"]["prompt_tokens"], 11);
+    assert_eq!(final_chunk["usage"]["completion_tokens"], 6);
+    assert_eq!(final_chunk["usage"]["total_tokens"], 17);
+    assert_eq!(final_chunk["tokens_remaining"], 10_000 - 17);
+
+    let rcpt = &final_chunk["dauntless_receipt"];
+    assert_eq!(rcpt["program_id"], program_id.to_string());
+    assert_eq!(rcpt["node_pubkey"], node_kp.pubkey().to_string());
+    assert_eq!(rcpt["verified_tiles"], 64);
+
+    // Strictly verify Ed25519 DAUNTLESS_CC_R01 signature and prompt/completion hashes
+    let expected_prompt_hash = CourtSha::hashv(&[&serde_json::to_vec(&messages).unwrap()]);
+    let expected_completion_sha256 = CourtSha::hashv(&[streamed_text.as_bytes()]);
+    let expected_seed = CourtSha::hashv(&[&expected_prompt_hash, &expected_completion_sha256]);
+    assert_eq!(
+        rcpt["prompt_hash"].as_str().unwrap(),
+        hex::encode(expected_prompt_hash)
+    );
+    assert_eq!(
+        rcpt["completion_sha256"].as_str().unwrap(),
+        hex::encode(expected_completion_sha256)
+    );
+    assert_eq!(
+        rcpt["commitment_seed"].as_str().unwrap(),
+        hex::encode(expected_seed)
+    );
+
+    let preimage = hex::decode(rcpt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
+    let sig_bytes: [u8; 64] = hex::decode(rcpt["receipt_sig_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let parsed_rcpt = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
+    assert_eq!(parsed_rcpt.prompt_hash, expected_seed);
+    assert_eq!(parsed_rcpt.node_pubkey, *node_kp.pubkey().as_array());
+    let vk = VerifyingKey::from_bytes(&parsed_rcpt.node_pubkey).unwrap();
+    vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
+        .expect("SSE dauntless_receipt Ed25519 signature must verify strictly");
+
+    // 4. Verify chat_semaphore permit was released immediately
+    assert_eq!(state.chat_semaphore.available_permits(), 4);
+
+    // 5. Verify /v1/dispute/tile-proof succeeds for the streamed session_id
+    let sid = rcpt["session_id"].as_str().unwrap();
+    let tile_resp = http
+        .post(format!("{base}/v1/dispute/tile-proof"))
+        .json(&json!({ "session_id": sid, "global_tile_idx": 17 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tile_resp.status(), 200);
+    let tile_json: Value = tile_resp.json().await.unwrap();
+    assert_eq!(tile_json["session_id"], sid);
+    assert_eq!(tile_json["global_tile_idx"], 17);
+    assert_eq!(tile_json["proof_depth"], 6);
+
+    // 6. Verify exact dnt_... token deduction via GET /v1/credits/balance
+    let bal: Value = http
+        .get(format!("{base}/v1/credits/balance"))
+        .header("Authorization", format!("Bearer {dnt_key}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bal["tokens_remaining"], 10_000 - 17);
+    assert_eq!(bal["total_tokens_used"], 17);
+    assert_eq!(bal["total_requests"], 1);
+
+    // 7. Verify delta.reasoning_content fallback when delta.content is empty
+    let r_messages = json!([{"role": "user", "content": "reasoning_only test"}]);
+    let r_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {dnt_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": r_messages,
+            "max_tokens": 32,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_resp.status(), 200);
+    let r_text = r_resp.text().await.unwrap();
+    let r_lines: Vec<&str> = r_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(*r_lines.last().unwrap(), "[DONE]");
+    let r_final: Value = serde_json::from_str(r_lines[r_lines.len() - 2]).unwrap();
+    let expected_reason_sha = CourtSha::hashv(&[b"Step 1: verified!"]);
+    assert_eq!(
+        r_final["dauntless_receipt"]["completion_sha256"]
+            .as_str()
+            .unwrap(),
+        hex::encode(expected_reason_sha)
+    );
+    assert_eq!(r_final["tokens_remaining"], 10_000 - 17 - 13);
+}
+
+#[tokio::test]
+async fn network_register_endpoint_verifies_sig_bond_ssrf_and_merges_into_nodes() {
+    use ed25519_dalek::Signer as _;
+    use std::str::FromStr;
+    use unbound_compute_court_prog::{
+        state::{
+            NodeBondAccount, NODE_BOND_SIZE, NODE_STATUS_ACTIVE, NODE_STATUS_SLASHED,
+        },
+        watchtower::find_node_pda,
+    };
+    use unbound_compute_node::peers::{
+        register_endpoint_signing_message, DEFAULT_GENESIS_ENDPOINT_URL,
+        DEFAULT_GENESIS_NODE_PUBKEY,
+    };
+    use unbound_compute_node::solana_ops::now_unix_secs;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dauntless_peers_http_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let peers_path = tmp_dir.join("peers.json");
+
+    let program_id = Address::new_unique();
+    let genesis_pk = Address::from_str(DEFAULT_GENESIS_NODE_PUBKEY).unwrap();
+    let node2_kp = Keypair::new();
+    let node3_slashed_kp = Keypair::new();
+    let node4_lowbond_kp = Keypair::new();
+    let node5_unbonded_kp = Keypair::new();
+
+    let encode_bond = |node_pk: &Address, status: u8, bond_lamports: u64| -> String {
+        let mut raw = vec![0u8; NODE_BOND_SIZE];
+        let acc = NodeBondAccount {
+            node_pubkey: *node_pk.as_array(),
+            operator: *node_pk.as_array(),
+            bond_lamports,
+            locked_bond_lamports: 0,
+            unbond_requested_slot: 0,
+            unbond_ready_slot: 0,
+            active_disputes: 0,
+            slashed_count: 0,
+            status,
+            bump: 255,
+        };
+        acc.write_to(&mut raw).unwrap();
+        general_purpose::STANDARD.encode(raw)
+    };
+
+    let (genesis_pda, _) = find_node_pda(&program_id, genesis_pk.as_array());
+    let (node2_pda, _) = find_node_pda(&program_id, node2_kp.pubkey().as_array());
+    let (node3_pda, _) = find_node_pda(&program_id, node3_slashed_kp.pubkey().as_array());
+    let (node4_pda, _) = find_node_pda(&program_id, node4_lowbond_kp.pubkey().as_array());
+
+    let mut accounts_by_pda: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    accounts_by_pda.insert(
+        genesis_pda.to_string(),
+        encode_bond(&genesis_pk, NODE_STATUS_ACTIVE, 100_000_000),
+    );
+    accounts_by_pda.insert(
+        node2_pda.to_string(),
+        encode_bond(&node2_kp.pubkey(), NODE_STATUS_ACTIVE, 250_000_000),
+    );
+    accounts_by_pda.insert(
+        node3_pda.to_string(),
+        encode_bond(&node3_slashed_kp.pubkey(), NODE_STATUS_SLASHED, 100_000_000),
+    );
+    accounts_by_pda.insert(
+        node4_pda.to_string(),
+        encode_bond(&node4_lowbond_kp.pubkey(), NODE_STATUS_ACTIVE, 50_000_000),
+    );
+
+    let accounts_arc = Arc::new(accounts_by_pda);
+    let rpc_app = AxumRouter::new().route(
+        "/",
+        axum_post(move |AxumJson(req): AxumJson<Value>| {
+            let map = accounts_arc.clone();
+            async move {
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "getAccountInfo" {
+                    let pda = req["params"][0].as_str().unwrap_or("");
+                    let value = match map.get(pda) {
+                        Some(b64) => json!({ "data": [b64, "base64"] }),
+                        None => Value::Null,
+                    };
+                    return AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "value": value }
+                    }));
+                }
+                if method == "getProgramAccounts" {
+                    let items: Vec<Value> = map
+                        .iter()
+                        .map(|(pda, b64)| {
+                            json!({
+                                "pubkey": pda,
+                                "account": { "data": [b64, "base64"] }
+                            })
+                        })
+                        .collect();
+                    return AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": items
+                    }));
+                }
+                AxumJson(json!({ "jsonrpc": "2.0", "id": 1, "result": null }))
+            }
+        }),
+    );
+
+    let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(rpc_listener, rpc_app).await.unwrap();
+    });
+
+    // Spawn server with our exact `program_id`
+    let node_kp = Keypair::new();
+    let node_sk = keypair_to_signing_key(&node_kp);
+    let cuda_lib = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/cuda/libvminfer_int_tile.so");
+    let cuda = CudaTileBackend::try_init(&cuda_lib, 0, true);
+    let engine = ComputeEngine::new(node_sk, cuda, 16);
+    let state = Arc::new(AppState::new(
+        NodeConfig {
+            node_name: "Genesis Node #1 (Test)".to_string(),
+            program_id,
+            lamports_per_token: 1_000,
+            rpc_url: Some(format!("http://{rpc_addr}")),
+            llama_server: None,
+            llama_model_name: DEFAULT_LLAMA_MODEL.to_string(),
+            max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
+            max_chat_tokens: DEFAULT_MAX_CHAT_TOKENS,
+            api_keys: Vec::new(),
+            require_payment: false,
+            cors_origins: parse_cors_origins(DEFAULT_CORS_ORIGINS),
+            credits_file: None,
+            peers_file: Some(peers_path.clone()),
+            public_endpoint_url: None,
+            min_deposit_lamports: DEFAULT_MIN_DEPOSIT_LAMPORTS,
+            dauntless_lamports_per_unit_override: Some(600),
+        },
+        engine,
+    ));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    let sign_reg = |kp: &Keypair, url: &str, ts: u64| -> String {
+        let sk = keypair_to_signing_key(kp);
+        let msg = register_endpoint_signing_message(&kp.pubkey().to_string(), url, ts);
+        let sig = sk.sign(msg.as_bytes());
+        general_purpose::STANDARD.encode(sig.to_bytes())
+    };
+    let now = now_unix_secs();
+
+    // 1. SSRF / non-HTTPS URLs -> 400 Bad Request
+    for bad_url in [
+        "http://127.0.0.1:8080",
+        "https://127.0.0.1",
+        "https://localhost",
+        "https://169.254.169.254",
+        "https://10.0.0.5",
+        "https://[::1]",
+        "http://gpu2.example.org",
+    ] {
+        let r = http
+            .post(format!("{base}/v1/network/register-endpoint"))
+            .json(&json!({
+                "node_pubkey": node2_kp.pubkey().to_string(),
+                "endpoint_url": bad_url,
+                "node_name": "Bad Node",
+                "gpu_model": "RTX 4090",
+                "timestamp_unix": now,
+                "signature_base64": sign_reg(&node2_kp, bad_url, now),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "expected 400 for SSRF/non-HTTPS URL {bad_url}");
+    }
+
+    // 2. Stale timestamp (>300s) -> 400 Bad Request
+    let stale_ts = now.saturating_sub(600);
+    let r_stale = http
+        .post(format!("{base}/v1/network/register-endpoint"))
+        .json(&json!({
+            "node_pubkey": node2_kp.pubkey().to_string(),
+            "endpoint_url": "https://gpu2.example.org",
+            "timestamp_unix": stale_ts,
+            "signature_base64": sign_reg(&node2_kp, "https://gpu2.example.org", stale_ts),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stale.status(), 400);
+
+    // 3. Invalid Ed25519 signature -> 401 Unauthorized
+    let r_bad_sig = http
+        .post(format!("{base}/v1/network/register-endpoint"))
+        .json(&json!({
+            "node_pubkey": node2_kp.pubkey().to_string(),
+            "endpoint_url": "https://gpu2.example.org",
+            "timestamp_unix": now,
+            "signature_base64": general_purpose::STANDARD.encode([0x11u8; 64]),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_sig.status(), 401);
+
+    // 4. Unbonded node with valid sig -> 403 Forbidden
+    let r_unbonded = http
+        .post(format!("{base}/v1/network/register-endpoint"))
+        .json(&json!({
+            "node_pubkey": node5_unbonded_kp.pubkey().to_string(),
+            "endpoint_url": "https://unbonded.example.org",
+            "timestamp_unix": now,
+            "signature_base64": sign_reg(&node5_unbonded_kp, "https://unbonded.example.org", now),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unbonded.status(), 403);
+
+    // 5. Slashed node and under-bonded (<0.10 SOL) node -> 403 Forbidden
+    for (kp, url) in [
+        (&node3_slashed_kp, "https://slashed.example.org"),
+        (&node4_lowbond_kp, "https://lowbond.example.org"),
+    ] {
+        let r = http
+            .post(format!("{base}/v1/network/register-endpoint"))
+            .json(&json!({
+                "node_pubkey": kp.pubkey().to_string(),
+                "endpoint_url": url,
+                "timestamp_unix": now,
+                "signature_base64": sign_reg(kp, url, now),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "expected 403 for ineligible node {url}");
+    }
+
+    // 6. Valid Active bonded node (>= 0.10 SOL) + valid Ed25519 sig -> 200 OK
+    let r_ok = http
+        .post(format!("{base}/v1/network/register-endpoint"))
+        .json(&json!({
+            "node_pubkey": node2_kp.pubkey().to_string(),
+            "endpoint_url": "https://gpu2.example.org",
+            "node_name": "Community RTX 4090",
+            "gpu_model": "NVIDIA GeForce RTX 4090",
+            "timestamp_unix": now,
+            "signature_base64": sign_reg(&node2_kp, "https://gpu2.example.org", now),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let ok_json: Value = r_ok.json().await.unwrap();
+    assert_eq!(ok_json["registered"], true);
+    assert_eq!(ok_json["node_pubkey"], node2_kp.pubkey().to_string());
+    assert_eq!(ok_json["endpoint_url"], "https://gpu2.example.org");
+    assert_eq!(ok_json["node_name"], "Community RTX 4090");
+    assert_eq!(ok_json["gpu_model"], "NVIDIA GeForce RTX 4090");
+    assert_eq!(ok_json["bond_status"], "active");
+    assert_eq!(ok_json["bond_lamports"], 250_000_000);
+
+    // Persisted atomically to peers.json
+    let disk_raw = std::fs::read_to_string(&peers_path).unwrap();
+    assert!(disk_raw.contains("https://gpu2.example.org"));
+
+    // 7. GET /v1/network/nodes merges both registered peer AND Genesis Node #1 auto-population!
+    let nodes_resp: Value = http
+        .get(format!("{base}/v1/network/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nodes = nodes_resp["nodes"].as_array().unwrap();
+    let node2_entry = nodes
+        .iter()
+        .find(|n| n["node_pubkey"] == node2_kp.pubkey().to_string())
+        .expect("community node2 present in /v1/network/nodes");
+    assert_eq!(node2_entry["endpoint_url"], "https://gpu2.example.org");
+    assert_eq!(node2_entry["node_name"], "Community RTX 4090");
+    assert_eq!(node2_entry["gpu_model"], "NVIDIA GeForce RTX 4090");
+
+    let genesis_entry = nodes
+        .iter()
+        .find(|n| n["node_pubkey"] == DEFAULT_GENESIS_NODE_PUBKEY)
+        .expect("genesis node present in /v1/network/nodes");
+    assert_eq!(genesis_entry["endpoint_url"], DEFAULT_GENESIS_ENDPOINT_URL);
+
+    // 8. Landing page advertises SSE streaming (Cursor/Cline/OpenWebUI) & register-endpoint
+    let html = http
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("\"stream\": true"));
+    assert!(html.contains("Cursor"));
+    assert!(html.contains("Cline"));
+    assert!(html.contains("OpenWebUI"));
+    assert!(html.contains("/v1/network/register-endpoint"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -14,6 +14,7 @@ use unbound_compute_node::{
     credits::{CreditStore, DEFAULT_MIN_DEPOSIT_LAMPORTS},
     cuda_ffi::CudaTileBackend,
     engine::ComputeEngine,
+    peers::PeerRegistry,
     server::{
         build_router, load_api_keys_file, parse_cors_origins, AppState, NodeConfig,
         DEFAULT_CORS_ORIGINS, DEFAULT_LLAMA_MODEL, DEFAULT_MAX_CHAT_TOKENS,
@@ -133,6 +134,15 @@ enum Commands {
         /// Defaults to `~/.config/solana/dauntless-compute/credits.json` unless `--ephemeral-keypair` is used.
         #[arg(long, env = "COMPUTE_CREDITS_FILE")]
         credits_file: Option<PathBuf>,
+
+        /// Path to atomic JSON registry of verified bonded peer GPU endpoints.
+        /// Defaults to `~/.config/solana/dauntless-compute/peers.json` unless `--ephemeral-keypair` is used.
+        #[arg(long, env = "COMPUTE_PEERS_FILE")]
+        peers_file: Option<PathBuf>,
+
+        /// Optional public HTTPS endpoint URL advertised for this node in `/v1/network/nodes`.
+        #[arg(long, env = "COMPUTE_PUBLIC_ENDPOINT_URL")]
+        public_endpoint_url: Option<String>,
 
         /// Minimum native SOL deposit in lamports accepted on `POST /v1/credits/claim` (default 0.01 SOL).
         #[arg(
@@ -271,6 +281,8 @@ async fn main() -> Result<()> {
             require_payment,
             cors_origins,
             credits_file,
+            peers_file,
+            public_endpoint_url,
             min_deposit_lamports,
             dauntless_lamports_per_token_unit,
         } => {
@@ -318,11 +330,29 @@ async fn main() -> Result<()> {
                 None => None,
             };
 
+            let resolved_peers_file = match peers_file {
+                Some(p) => Some(p),
+                None if !ephemeral_keypair => std::env::var_os("HOME").map(|home| {
+                    PathBuf::from(home).join(".config/solana/dauntless-compute/peers.json")
+                }),
+                None => None,
+            };
+
+            let resolved_public_endpoint_url = public_endpoint_url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+
             let credits_store = match resolved_credits_file.clone() {
                 Some(path) => Arc::new(CreditStore::open_or_create(path)?),
                 None => Arc::new(CreditStore::in_memory()),
             };
             let (credit_accounts, claimed_txs) = credits_store.counts();
+
+            let peers_registry = match resolved_peers_file.clone() {
+                Some(path) => Arc::new(PeerRegistry::open_or_create(path)?),
+                None => Arc::new(PeerRegistry::in_memory()),
+            };
+            let registered_peers = peers_registry.len();
 
             let api_keys = match api_keys_file {
                 Some(ref path) => load_api_keys_file(path)?,
@@ -336,7 +366,7 @@ async fn main() -> Result<()> {
             let engine = ComputeEngine::new(node_sk, cuda, max_cached_sessions);
 
             let llama_upstream_configured = resolved_llama.is_some();
-            let state = Arc::new(AppState::new_with_credits(
+            let state = Arc::new(AppState::new_with_stores(
                 NodeConfig {
                     node_name: node_name.clone(),
                     program_id: program_addr,
@@ -350,11 +380,14 @@ async fn main() -> Result<()> {
                     require_payment,
                     cors_origins: parsed_cors,
                     credits_file: resolved_credits_file.clone(),
+                    peers_file: resolved_peers_file.clone(),
+                    public_endpoint_url: resolved_public_endpoint_url,
                     min_deposit_lamports,
                     dauntless_lamports_per_unit_override: dauntless_lamports_per_token_unit,
                 },
                 engine,
                 credits_store,
+                peers_registry,
             ));
 
             let gpu = state.engine.gpu_status();
@@ -376,6 +409,8 @@ async fn main() -> Result<()> {
                 credits_persisted = resolved_credits_file.is_some(),
                 credit_accounts,
                 claimed_txs,
+                peers_persisted = resolved_peers_file.is_some(),
+                registered_peers,
                 min_deposit_lamports = state.config.min_deposit_lamports,
                 "starting Dauntless Compute Genesis Node"
             );

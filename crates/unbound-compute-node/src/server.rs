@@ -25,6 +25,11 @@ use crate::credits::{
 use crate::cuda_ffi::GpuStatus;
 use crate::engine::{ComputeEngine, ModelInfo};
 use crate::landing::render_landing_html;
+use crate::peers::{
+    register_endpoint_signing_message, validate_peer_endpoint_url, validate_peer_metadata_field,
+    PeerRegistry, DEFAULT_GENESIS_ENDPOINT_URL, DEFAULT_GENESIS_GPU_MODEL,
+    DEFAULT_GENESIS_NODE_NAME, DEFAULT_GENESIS_NODE_PUBKEY, REGISTER_ENDPOINT_MAX_SKEW_SECS,
+};
 use crate::solana_ops::{
     build_unsigned_legacy_tx, dauntless_mint_address, derive_associated_token_address,
     fetch_account_exists, fetch_latest_blockhash, fetch_network_nodes, fetch_network_proofs,
@@ -37,6 +42,7 @@ use crate::solana_ops::{
 };
 use anyhow::{Context, Result as AnyResult};
 use axum::{
+    body::Body,
     extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
@@ -44,21 +50,26 @@ use axum::{
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose, Engine as _};
+use bytes::Bytes;
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
+use futures_core::Stream;
 use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use solana_address::Address;
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::{RwLock, Semaphore};
@@ -125,6 +136,10 @@ pub struct NodeConfig {
     pub cors_origins: Vec<String>,
     /// Optional path to atomic JSON credit ledger (`COMPUTE_CREDITS_FILE`).
     pub credits_file: Option<PathBuf>,
+    /// Optional path to atomic JSON peer endpoint registry (`COMPUTE_PEERS_FILE`).
+    pub peers_file: Option<PathBuf>,
+    /// Optional public HTTPS endpoint URL advertised for this node in `/v1/network/nodes`.
+    pub public_endpoint_url: Option<String>,
     /// Minimum native SOL deposit (lamports) accepted on `POST /v1/credits/claim`.
     pub min_deposit_lamports: u64,
     /// Optional static override for lamports per 1.0 `$DAUNTLESS` (`COMPUTE_DAUNTLESS_LAMPORTS_PER_TOKEN_UNIT`).
@@ -146,6 +161,8 @@ impl fmt::Debug for NodeConfig {
             .field("require_payment", &self.require_payment)
             .field("cors_origins", &self.cors_origins)
             .field("credits_file_configured", &self.credits_file.is_some())
+            .field("peers_file_configured", &self.peers_file.is_some())
+            .field("public_endpoint_url", &self.public_endpoint_url)
             .field("min_deposit_lamports", &self.min_deposit_lamports)
             .field(
                 "dauntless_lamports_per_unit_override",
@@ -277,6 +294,7 @@ pub struct AppState {
     pub http: Client,
     pub rpc_http: Client,
     pub llama_http: Client,
+    pub llama_stream_http: Client,
     pub chat_semaphore: Arc<Semaphore>,
     pub demo_semaphore: Arc<Semaphore>,
     pub chat_queue_timeout: Duration,
@@ -285,6 +303,7 @@ pub struct AppState {
     network_proofs_cache: RwLock<Option<CachedEntry<NetworkProofsResponse>>>,
     holder_challenges: Mutex<HashMap<String, HolderChallengeEntry>>,
     pub credits: Arc<CreditStore>,
+    pub peers: Arc<PeerRegistry>,
     pub node_address: Address,
     pub dauntless_payout_ata: Address,
     pub dauntless_price_oracle: Arc<DauntlessPriceOracle>,
@@ -304,13 +323,32 @@ impl AppState {
                 .expect("failed to initialize credits ledger file"),
             None => CreditStore::in_memory(),
         };
-        Self::new_with_credits(config, engine, Arc::new(credits))
+        let peers = match config.peers_file.clone() {
+            Some(path) => PeerRegistry::open_or_create(path)
+                .expect("failed to initialize peers registry file"),
+            None => PeerRegistry::in_memory(),
+        };
+        Self::new_with_stores(config, engine, Arc::new(credits), Arc::new(peers))
     }
 
     pub fn new_with_credits(
+        config: NodeConfig,
+        engine: ComputeEngine,
+        credits: Arc<CreditStore>,
+    ) -> Self {
+        let peers = match config.peers_file.clone() {
+            Some(path) => PeerRegistry::open_or_create(path)
+                .expect("failed to initialize peers registry file"),
+            None => PeerRegistry::in_memory(),
+        };
+        Self::new_with_stores(config, engine, credits, Arc::new(peers))
+    }
+
+    pub fn new_with_stores(
         mut config: NodeConfig,
         engine: ComputeEngine,
         credits: Arc<CreditStore>,
+        peers: Arc<PeerRegistry>,
     ) -> Self {
         if config.min_deposit_lamports == 0 {
             config.min_deposit_lamports = DEFAULT_MIN_DEPOSIT_LAMPORTS;
@@ -341,6 +379,11 @@ impl AppState {
             .timeout(Duration::from_secs(90))
             .build()
             .expect("llama reqwest client");
+        let llama_stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(90))
+            .build()
+            .expect("llama stream reqwest client");
         let max_chat = config.max_concurrent_chat.max(1);
         let chat_semaphore = Arc::new(Semaphore::new(max_chat));
         // Reserve at least half of chat slots for paying users when max_concurrent_chat >= 2.
@@ -361,6 +404,7 @@ impl AppState {
             http,
             rpc_http,
             llama_http,
+            llama_stream_http,
             chat_semaphore,
             demo_semaphore,
             chat_queue_timeout,
@@ -369,6 +413,7 @@ impl AppState {
             network_proofs_cache: RwLock::new(None),
             holder_challenges: Mutex::new(HashMap::new()),
             credits,
+            peers,
             node_address,
             dauntless_payout_ata,
             dauntless_price_oracle,
@@ -474,6 +519,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(BATCH_CHAT_ENDPOINT, post(chat_completions_batch_handler))
         .route("/v1/demo/chat", post(demo_chat_handler))
         .route("/v1/network/nodes", get(network_nodes_handler))
+        .route(
+            "/v1/network/register-endpoint",
+            post(network_register_endpoint_handler),
+        )
         .route("/v1/network/proofs", get(network_proofs_handler))
         .route("/v1/infer", post(infer_handler))
         .route("/v1/dispute/midpoint", post(dispute_midpoint_handler))
@@ -1787,6 +1836,456 @@ fn clamp_chat_max_tokens(
     }
 }
 
+struct MpscBytesStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, Infallible>>,
+}
+
+impl MpscBytesStream {
+    fn new(rx: tokio::sync::mpsc::Receiver<Result<Bytes, Infallible>>) -> Self {
+        Self { rx }
+    }
+}
+
+impl Stream for MpscBytesStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn build_dauntless_receipt_json(
+    state: &AppState,
+    prompt_hash: &[u8; 32],
+    completion_sha256: &[u8; 32],
+    commitment_seed: &[u8; 32],
+    out: &crate::engine::InferOutput,
+) -> (String, String, Value) {
+    let session_id_hex = hex::encode(out.session_id);
+    let receipt_sig_hex = hex::encode(out.receipt.ed25519_sig);
+    let preimage = out.receipt.encode_preimage();
+    let total_tiles =
+        (out.layer_count as u32) * (out.phase_count as u32) * (out.tile_count as u32);
+
+    let receipt = json!({
+        "program_id": state.config.program_id.to_string(),
+        "node_pubkey": state.node_address.to_string(),
+        "node_bond_pda": state.node_bond_pda.to_string(),
+        "session_id": session_id_hex,
+        "prompt_hash": hex::encode(prompt_hash),
+        "completion_sha256": hex::encode(completion_sha256),
+        "commitment_seed": hex::encode(commitment_seed),
+        "layer_merkle_root": hex::encode(out.receipt.layer_merkle_root),
+        "logits_sha256": hex::encode(out.receipt.logits_sha256),
+        "receipt_sig_hex": receipt_sig_hex,
+        "receipt_preimage_hex": hex::encode(&preimage),
+        "model_id": out.model_id,
+        "model_weight_root": hex::encode(out.model_weight_root),
+        "output_tokens": out.receipt.output_tokens,
+        "backend": out.backend,
+        "verified_tiles": total_tiles,
+        "voucher_verified": out.voucher_verified,
+    });
+    (session_id_hex, receipt_sig_hex, receipt)
+}
+
+#[derive(Default)]
+struct SseStreamAccumulator {
+    captured_id: Option<String>,
+    captured_created: Option<u64>,
+    accumulated_content: String,
+    accumulated_reasoning: String,
+    content_chunks_seen: usize,
+    reasoning_chunks_seen: usize,
+    usage_prompt_tokens: Option<u64>,
+    usage_completion_tokens: Option<u64>,
+    usage_total_tokens: Option<u64>,
+}
+
+enum SseLineAction {
+    Continue,
+    Emit(Bytes),
+    Done,
+}
+
+fn process_upstream_sse_line(
+    line: &str,
+    public_model: &str,
+    acc: &mut SseStreamAccumulator,
+) -> SseLineAction {
+    let Some(rest) = line.strip_prefix("data:") else {
+        return SseLineAction::Continue;
+    };
+    let payload = rest.trim();
+    if payload.is_empty() {
+        return SseLineAction::Continue;
+    }
+    if payload == "[DONE]" {
+        return SseLineAction::Done;
+    }
+
+    match serde_json::from_str::<Value>(payload) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("model".to_string(), Value::String(public_model.to_string()));
+                if acc.captured_id.is_none() {
+                    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            acc.captured_id = Some(id.to_string());
+                        }
+                    }
+                }
+                if acc.captured_created.is_none() {
+                    if let Some(created) = obj.get("created").and_then(Value::as_u64) {
+                        acc.captured_created = Some(created);
+                    }
+                }
+
+                if let Some(delta) = obj
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|first| first.get("delta"))
+                {
+                    if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                        if !content.is_empty() {
+                            acc.accumulated_content.push_str(content);
+                            acc.content_chunks_seen = acc.content_chunks_seen.saturating_add(1);
+                        }
+                    }
+                    if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+                        if !reasoning.is_empty() {
+                            acc.accumulated_reasoning.push_str(reasoning);
+                            acc.reasoning_chunks_seen =
+                                acc.reasoning_chunks_seen.saturating_add(1);
+                        }
+                    }
+                }
+
+                if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
+                    if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                        acc.usage_prompt_tokens = Some(pt);
+                    }
+                    if let Some(ct) = usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                    {
+                        acc.usage_completion_tokens = Some(ct);
+                    }
+                    if let Some(tt) = usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                    {
+                        acc.usage_total_tokens = Some(tt);
+                    }
+                }
+            }
+
+            let serialized = match serde_json::to_string(&val) {
+                Ok(s) => s,
+                Err(_) => payload.to_string(),
+            };
+            SseLineAction::Emit(Bytes::from(format!("data: {serialized}\n\n")))
+        }
+        Err(_) => SseLineAction::Emit(Bytes::from(format!("data: {payload}\n\n"))),
+    }
+}
+
+async fn execute_streaming_chat_completion(
+    state: Arc<AppState>,
+    llama_server: String,
+    item: PreparedChatItem,
+    auth: AuthOutcome,
+) -> Result<Response, ApiError> {
+    let permit = tokio::time::timeout(
+        state.chat_queue_timeout,
+        state.chat_semaphore.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::too_many_requests("all chat inference slots remained busy; retry shortly")
+    })?
+    .map_err(|_| ApiError::service_unavailable("chat inference slot queue closed"))?;
+
+    let canonical_messages_val = serde_json::to_value(&item.messages)
+        .map_err(|e| ApiError::internal(format!("failed to build upstream messages: {e}")))?;
+    let canonical_messages_json = serde_json::to_vec(&canonical_messages_val)
+        .map_err(|e| ApiError::internal(format!("failed to serialize messages: {e}")))?;
+    let prompt_hash = CourtSha::hashv(&[&canonical_messages_json]);
+
+    let mut upstream_body = serde_json::Map::new();
+    upstream_body.insert("model".to_string(), Value::String(item.upstream_model));
+    upstream_body.insert("messages".to_string(), canonical_messages_val);
+    upstream_body.insert("max_tokens".to_string(), json!(item.clamped_max_tokens));
+    if let Some(t) = item.temperature {
+        upstream_body.insert("temperature".to_string(), json!(t));
+    }
+    if let Some(p) = item.top_p {
+        upstream_body.insert("top_p".to_string(), json!(p));
+    }
+    if let Some(kwargs) = item.chat_template_kwargs {
+        upstream_body.insert("chat_template_kwargs".to_string(), kwargs);
+    }
+    upstream_body.insert("stream".to_string(), Value::Bool(true));
+    upstream_body.insert(
+        "stream_options".to_string(),
+        json!({ "include_usage": true }),
+    );
+
+    let url = format!("{}/v1/chat/completions", llama_server.trim_end_matches('/'));
+    let mut upstream_resp = state
+        .llama_stream_http
+        .post(&url)
+        .json(&Value::Object(upstream_body))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                ApiError::gateway_timeout("upstream inference server timed out")
+            } else {
+                ApiError::bad_gateway("upstream inference server unavailable")
+            }
+        })?;
+
+    if !upstream_resp.status().is_success() {
+        let code = upstream_resp.status().as_u16();
+        return Err(ApiError::bad_gateway(format!(
+            "upstream inference server returned HTTP {code}"
+        )));
+    }
+
+    let session_id = item.session_id;
+    let session_id_hex_hdr = hex::encode(session_id);
+    let program_id_hdr = state.config.program_id.to_string();
+    let clamped_max_tokens = item.clamped_max_tokens;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(64);
+
+    let state_task = state.clone();
+    tokio::spawn(async move {
+        let public_model = state_task.config.llama_model_name.clone();
+        let mut acc = SseStreamAccumulator::default();
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut seen_done = false;
+        let mut client_disconnected = false;
+        let mut upstream_error = false;
+
+        loop {
+            match upstream_resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    buf.extend_from_slice(&chunk);
+                    while let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+                        let raw_line: Vec<u8> = buf.drain(..=nl_pos).collect();
+                        let line_str = String::from_utf8_lossy(&raw_line);
+                        let line = line_str.trim_end_matches(['\r', '\n']);
+                        match process_upstream_sse_line(line, &public_model, &mut acc) {
+                            SseLineAction::Continue => {}
+                            SseLineAction::Emit(bytes) => {
+                                if tx.send(Ok(bytes)).await.is_err() {
+                                    client_disconnected = true;
+                                    break;
+                                }
+                            }
+                            SseLineAction::Done => {
+                                seen_done = true;
+                                break;
+                            }
+                        }
+                    }
+                    if seen_done || client_disconnected {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    if !buf.is_empty() && !seen_done && !client_disconnected {
+                        let line_str = String::from_utf8_lossy(&buf);
+                        let line = line_str.trim_end_matches(['\r', '\n']);
+                        if let SseLineAction::Emit(bytes) =
+                            process_upstream_sse_line(line, &public_model, &mut acc)
+                        {
+                            if tx.send(Ok(bytes)).await.is_err() {
+                                client_disconnected = true;
+                            }
+                        }
+                        buf.clear();
+                    }
+                    break;
+                }
+                Err(e) => {
+                    warn!(error = %e, "upstream SSE stream read error");
+                    upstream_error = true;
+                    break;
+                }
+            }
+        }
+
+        // Release llama-server concurrency slot immediately once upstream finishes.
+        drop(permit);
+
+        if client_disconnected {
+            return;
+        }
+
+        if upstream_error
+            && acc.accumulated_content.is_empty()
+            && acc.accumulated_reasoning.is_empty()
+        {
+            let err_chunk = json!({
+                "error": {
+                    "message": "upstream SSE stream terminated unexpectedly",
+                    "type": "upstream_error"
+                }
+            });
+            let _ = tx
+                .send(Ok(Bytes::from(format!("data: {err_chunk}\n\n"))))
+                .await;
+            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+            return;
+        }
+
+        let assistant_text = if !acc.accumulated_content.trim().is_empty() {
+            acc.accumulated_content.as_str()
+        } else {
+            acc.accumulated_reasoning.as_str()
+        };
+
+        let completion_sha256 = CourtSha::hashv(&[assistant_text.as_bytes()]);
+        let commitment_seed = CourtSha::hashv(&[&prompt_hash, &completion_sha256]);
+
+        let fallback_chunks = acc
+            .content_chunks_seen
+            .max(acc.reasoning_chunks_seen)
+            .max(1)
+            .min(clamped_max_tokens);
+        let reported_completion_tokens = acc
+            .usage_completion_tokens
+            .map(|n| n as usize)
+            .filter(|&n| n > 0)
+            .unwrap_or(fallback_chunks);
+
+        let prompt_tokens = acc.usage_prompt_tokens.unwrap_or(0);
+        let completion_tokens = acc
+            .usage_completion_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or(reported_completion_tokens.max(1) as u64);
+        let total_tokens = acc
+            .usage_total_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                let sum = prompt_tokens.saturating_add(completion_tokens);
+                if sum > 0 {
+                    sum
+                } else {
+                    completion_tokens
+                }
+            })
+            .max(1);
+
+        let state_for_compute = state_task.clone();
+        let voucher_verified = auth.voucher_verified;
+        let compute_res = tokio::task::spawn_blocking(move || {
+            state_for_compute.engine.infer_with_prompt_hash(
+                session_id,
+                CHAT_COMMITMENT_MODEL_ID,
+                commitment_seed,
+                reported_completion_tokens,
+                voucher_verified,
+            )
+        })
+        .await;
+
+        match compute_res {
+            Ok(Ok(out)) => {
+                let (session_id_hex, _receipt_sig_hex, dauntless_receipt) =
+                    build_dauntless_receipt_json(
+                        &state_task,
+                        &prompt_hash,
+                        &completion_sha256,
+                        &commitment_seed,
+                        &out,
+                    );
+
+                let tokens_remaining = if let Some(ref kh) = auth.credit_key_hash {
+                    match state_task.credits.deduct_tokens(kh, total_tokens) {
+                        Ok(rem) => Some(rem),
+                        Err(e) => {
+                            warn!(error = %e, "failed to persist credit deduction after SSE chat completion");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                state_task.requests_served.fetch_add(1, Ordering::Relaxed);
+
+                let chunk_id = acc
+                    .captured_id
+                    .unwrap_or_else(|| format!("chatcmpl-{}", &session_id_hex[..16]));
+                let created = acc.captured_created.unwrap_or_else(now_unix_secs);
+
+                let mut final_obj = serde_json::Map::new();
+                final_obj.insert("id".to_string(), Value::String(chunk_id));
+                final_obj.insert(
+                    "object".to_string(),
+                    Value::String("chat.completion.chunk".to_string()),
+                );
+                final_obj.insert("created".to_string(), json!(created));
+                final_obj.insert("model".to_string(), Value::String(public_model));
+                final_obj.insert("choices".to_string(), json!([]));
+                final_obj.insert(
+                    "usage".to_string(),
+                    json!({
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                    }),
+                );
+                final_obj.insert("dauntless_receipt".to_string(), dauntless_receipt);
+                if let Some(rem) = tokens_remaining {
+                    final_obj.insert("tokens_remaining".to_string(), json!(rem));
+                }
+
+                let final_json = Value::Object(final_obj);
+                let _ = tx
+                    .send(Ok(Bytes::from(format!("data: {final_json}\n\n"))))
+                    .await;
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "verifiable commitment execution failed for SSE stream");
+            }
+            Err(e) => {
+                warn!(error = %e, "compute task join failure for SSE stream");
+            }
+        }
+
+        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+    });
+
+    let mut resp = Response::new(Body::from_stream(MpscBytesStream::new(rx)));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&session_id_hex_hdr) {
+        headers.insert(HeaderName::from_static(HEADER_SESSION_ID), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&program_id_hdr) {
+        headers.insert(HeaderName::from_static(HEADER_PROGRAM_ID), v);
+    }
+    Ok(resp)
+}
+
 async fn execute_chat_completion_item(
     state: Arc<AppState>,
     llama_server: String,
@@ -1895,31 +2394,13 @@ async fn execute_chat_completion_item(
     .map_err(|e| ApiError::internal(format!("compute task join failure: {e}")))?
     .map_err(|e| ApiError::internal(format!("verifiable commitment execution failed: {e}")))?;
 
-    let session_id_hex = hex::encode(out.session_id);
-    let receipt_sig_hex = hex::encode(out.receipt.ed25519_sig);
-    let preimage = out.receipt.encode_preimage();
-    let total_tiles =
-        (out.layer_count as u32) * (out.phase_count as u32) * (out.tile_count as u32);
-
-    let dauntless_receipt = json!({
-        "program_id": state.config.program_id.to_string(),
-        "node_pubkey": state.node_address.to_string(),
-        "node_bond_pda": state.node_bond_pda.to_string(),
-        "session_id": session_id_hex,
-        "prompt_hash": hex::encode(prompt_hash),
-        "completion_sha256": hex::encode(completion_sha256),
-        "commitment_seed": hex::encode(commitment_seed),
-        "layer_merkle_root": hex::encode(out.receipt.layer_merkle_root),
-        "logits_sha256": hex::encode(out.receipt.logits_sha256),
-        "receipt_sig_hex": receipt_sig_hex,
-        "receipt_preimage_hex": hex::encode(&preimage),
-        "model_id": out.model_id,
-        "model_weight_root": hex::encode(out.model_weight_root),
-        "output_tokens": out.receipt.output_tokens,
-        "backend": out.backend,
-        "verified_tiles": total_tiles,
-        "voucher_verified": out.voucher_verified,
-    });
+    let (session_id_hex, receipt_sig_hex, dauntless_receipt) = build_dauntless_receipt_json(
+        &state,
+        &prompt_hash,
+        &completion_sha256,
+        &commitment_seed,
+        &out,
+    );
 
     if let Some(obj) = completion_json.as_object_mut() {
         obj.insert(
@@ -2002,12 +2483,6 @@ async fn chat_completions_handler(
         clamped_max_tokens,
     )?;
 
-    if req.stream == Some(true) {
-        return Err(ApiError::bad_request(
-            "streaming not yet supported; set stream=false",
-        ));
-    }
-
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("messages must not be empty"));
     }
@@ -2034,18 +2509,24 @@ async fn chat_completions_handler(
         .or(auth.voucher_session_id)
         .unwrap_or_else(random_session_id);
 
+    let prepared = PreparedChatItem {
+        upstream_model,
+        messages: req.messages,
+        clamped_max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        chat_template_kwargs: None,
+        session_id,
+    };
+
+    if req.stream == Some(true) {
+        return execute_streaming_chat_completion(state, llama_server, prepared, auth).await;
+    }
+
     let completed = execute_chat_completion_item(
         state.clone(),
         llama_server,
-        PreparedChatItem {
-            upstream_model,
-            messages: req.messages,
-            clamped_max_tokens,
-            temperature: req.temperature,
-            top_p: req.top_p,
-            chat_template_kwargs: None,
-            session_id,
-        },
+        prepared,
         auth.voucher_verified,
     )
     .await?;
@@ -2474,8 +2955,203 @@ async fn demo_chat_handler(
 }
 
 // ============================================================================
-// GET /v1/network/nodes (Cached 60s On-Chain ComputeCourt Directory)
+// GET /v1/network/nodes & POST /v1/network/register-endpoint
 // ============================================================================
+
+fn enrich_network_nodes(state: &AppState, resp: &mut NetworkNodesResponse) {
+    let peers = state.peers.snapshot();
+    let self_pubkey = state.node_address.to_string();
+
+    for entry in &mut resp.nodes {
+        if let Some(peer) = peers.get(&entry.node_pubkey) {
+            entry.endpoint_url = Some(peer.endpoint_url.clone());
+            entry.node_name = peer.node_name.clone();
+            entry.gpu_model = peer.gpu_model.clone();
+        } else if entry.node_pubkey == self_pubkey {
+            if let Some(ref pub_url) = state.config.public_endpoint_url {
+                entry.endpoint_url = Some(pub_url.clone());
+                entry.node_name = Some(state.config.node_name.clone());
+                entry.gpu_model = Some(state.engine.gpu_status().device_name.clone());
+            } else if entry.node_pubkey == DEFAULT_GENESIS_NODE_PUBKEY {
+                entry.endpoint_url = Some(DEFAULT_GENESIS_ENDPOINT_URL.to_string());
+                entry.node_name = Some(state.config.node_name.clone());
+                entry.gpu_model = Some(state.engine.gpu_status().device_name.clone());
+            }
+        } else if entry.node_pubkey == DEFAULT_GENESIS_NODE_PUBKEY {
+            entry.endpoint_url = Some(DEFAULT_GENESIS_ENDPOINT_URL.to_string());
+            entry.node_name = Some(DEFAULT_GENESIS_NODE_NAME.to_string());
+            entry.gpu_model = Some(DEFAULT_GENESIS_GPU_MODEL.to_string());
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RegisterEndpointRequest {
+    node_pubkey: String,
+    endpoint_url: String,
+    #[serde(default)]
+    node_name: Option<String>,
+    #[serde(default)]
+    gpu_model: Option<String>,
+    timestamp_unix: u64,
+    signature_base64: String,
+}
+
+#[derive(Serialize)]
+struct RegisterEndpointResponse {
+    registered: bool,
+    node_pubkey: String,
+    node_bond_pda: String,
+    endpoint_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_model: Option<String>,
+    bond_status: String,
+    bond_lamports: u64,
+    registered_at_unix: u64,
+    updated_at_unix: u64,
+}
+
+fn verify_ed25519_base64_signature(
+    verifying_key: &VerifyingKey,
+    message: &[u8],
+    sig_b64: &str,
+) -> bool {
+    let trimmed = sig_b64.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for decoded in [
+        general_purpose::STANDARD.decode(trimmed),
+        general_purpose::STANDARD_NO_PAD.decode(trimmed),
+        general_purpose::URL_SAFE.decode(trimmed),
+        general_purpose::URL_SAFE_NO_PAD.decode(trimmed),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(arr) = <[u8; 64]>::try_from(decoded.as_slice()) {
+            let sig = DalekSignature::from_bytes(&arr);
+            if verifying_key.verify_strict(message, &sig).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn network_register_endpoint_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterEndpointRequest>,
+) -> Result<Json<RegisterEndpointResponse>, ApiError> {
+    let node_addr = Address::from_str(req.node_pubkey.trim())
+        .map_err(|_| ApiError::bad_request("invalid node_pubkey Solana base58 address"))?;
+    let canonical_pubkey = node_addr.to_string();
+
+    let verifying_key = VerifyingKey::from_bytes(node_addr.as_array())
+        .map_err(|_| ApiError::bad_request("node_pubkey is not a valid Ed25519 public key"))?;
+
+    let raw_endpoint_url = req.endpoint_url.trim();
+    let canonical_url =
+        validate_peer_endpoint_url(raw_endpoint_url).map_err(ApiError::bad_request)?;
+
+    let node_name = validate_peer_metadata_field("node_name", req.node_name.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let gpu_model = validate_peer_metadata_field("gpu_model", req.gpu_model.as_deref())
+        .map_err(ApiError::bad_request)?;
+
+    let now = now_unix_secs();
+    if now.abs_diff(req.timestamp_unix) > REGISTER_ENDPOINT_MAX_SKEW_SECS {
+        return Err(ApiError::bad_request(format!(
+            "timestamp_unix is outside the allowed ±{REGISTER_ENDPOINT_MAX_SKEW_SECS}s window"
+        )));
+    }
+
+    let signing_msg =
+        register_endpoint_signing_message(&canonical_pubkey, raw_endpoint_url, req.timestamp_unix);
+    if !verify_ed25519_base64_signature(
+        &verifying_key,
+        signing_msg.as_bytes(),
+        &req.signature_base64,
+    ) {
+        return Err(ApiError::unauthorized(
+            "invalid Ed25519 signature over DAUNTLESS_REGISTER_ENDPOINT message",
+        ));
+    }
+
+    let rpc_url = state.config.rpc_url.as_deref().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "Solana RPC is not configured on this node; on-chain bond verification unavailable",
+        )
+    })?;
+
+    let bond = fetch_node_bond_status(
+        &state.rpc_http,
+        rpc_url,
+        &state.config.program_id,
+        node_addr.as_array(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::bad_gateway("Solana RPC unavailable while verifying on-chain NodeBondAccount")
+    })?;
+
+    if !bond.registered || bond.status != "active" || bond.bond_lamports < MIN_NODE_BOND_LAMPORTS {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            body: json!({
+                "error": format!(
+                    "node is not eligible to register an endpoint: requires Active on-chain ComputeCourt NodeBondAccount with >= {} lamports (0.10 SOL)",
+                    MIN_NODE_BOND_LAMPORTS
+                ),
+                "node_pubkey": canonical_pubkey,
+                "registered_onchain": bond.registered,
+                "bond_status": bond.status,
+                "bond_lamports": bond.bond_lamports,
+                "min_node_bond_lamports": MIN_NODE_BOND_LAMPORTS,
+            }),
+        });
+    }
+
+    let (node_bond_pda, _) = find_node_pda(&state.config.program_id, node_addr.as_array());
+    let record = state
+        .peers
+        .upsert(
+            canonical_pubkey.clone(),
+            canonical_url.clone(),
+            node_name.clone(),
+            gpu_model.clone(),
+            now,
+        )
+        .map_err(|e| ApiError::internal(format!("failed to persist peer endpoint registry: {e}")))?;
+
+    // Invalidate network nodes cache so a newly bonded node is fetched immediately on next GET.
+    {
+        let mut guard = state.network_nodes_cache.write().await;
+        *guard = None;
+    }
+
+    info!(
+        node_pubkey = %canonical_pubkey,
+        endpoint_url = %canonical_url,
+        bond_lamports = bond.bond_lamports,
+        "registered verified bonded peer GPU endpoint"
+    );
+
+    Ok(Json(RegisterEndpointResponse {
+        registered: true,
+        node_pubkey: record.node_pubkey,
+        node_bond_pda: node_bond_pda.to_string(),
+        endpoint_url: record.endpoint_url,
+        node_name: record.node_name,
+        gpu_model: record.gpu_model,
+        bond_status: bond.status,
+        bond_lamports: bond.bond_lamports,
+        registered_at_unix: record.registered_at_unix,
+        updated_at_unix: record.updated_at_unix,
+    }))
+}
 
 async fn network_nodes_handler(
     State(state): State<Arc<AppState>>,
@@ -2485,7 +3161,9 @@ async fn network_nodes_handler(
         let guard = state.network_nodes_cache.read().await;
         if let Some(entry) = guard.as_ref() {
             if entry.fetched_at.elapsed() < ttl {
-                return Ok(Json(entry.value.clone()));
+                let mut enriched = entry.value.clone();
+                enrich_network_nodes(&state, &mut enriched);
+                return Ok(Json(enriched));
             }
             Some(entry.value.clone())
         } else {
@@ -2494,27 +3172,32 @@ async fn network_nodes_handler(
     };
 
     let Some(rpc_url) = state.config.rpc_url.as_deref() else {
-        let empty = NetworkNodesResponse::empty(&state.config.program_id);
+        let mut empty = NetworkNodesResponse::empty(&state.config.program_id);
         let mut guard = state.network_nodes_cache.write().await;
         *guard = Some(CachedEntry {
             fetched_at: Instant::now(),
             value: empty.clone(),
         });
+        drop(guard);
+        enrich_network_nodes(&state, &mut empty);
         return Ok(Json(empty));
     };
 
     match fetch_network_nodes(&state.rpc_http, rpc_url, &state.config.program_id).await {
-        Ok(fresh) => {
+        Ok(mut fresh) => {
             let mut guard = state.network_nodes_cache.write().await;
             *guard = Some(CachedEntry {
                 fetched_at: Instant::now(),
                 value: fresh.clone(),
             });
+            drop(guard);
+            enrich_network_nodes(&state, &mut fresh);
             Ok(Json(fresh))
         }
         Err(_) => {
             warn!("failed to refresh /v1/network/nodes from Solana RPC");
-            if let Some(stale) = stale_fallback {
+            if let Some(mut stale) = stale_fallback {
+                enrich_network_nodes(&state, &mut stale);
                 Ok(Json(stale))
             } else {
                 Err(ApiError::bad_gateway(

@@ -1185,6 +1185,12 @@ pub struct NetworkNodeEntry {
     pub locked_bond_lamports: u64,
     pub active_disputes: u32,
     pub slashed_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1280,6 +1286,9 @@ pub async fn fetch_network_nodes(
             locked_bond_lamports: acc.locked_bond_lamports,
             active_disputes: acc.active_disputes,
             slashed_count: acc.slashed_count,
+            endpoint_url: None,
+            node_name: None,
+            gpu_model: None,
         });
     }
 
