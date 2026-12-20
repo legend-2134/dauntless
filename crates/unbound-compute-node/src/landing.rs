@@ -303,77 +303,210 @@ pub fn render_landing_html(state: &AppState) -> String {
   <section class="section" id="credits">
     <div class="section-head">
       <h2>Compute credits</h2>
-      <span class="section-meta" id="quote-summary">Min {min_dep_sol:.2} SOL = {min_dep_tokens} tokens · Replay-protected</span>
+      <span class="section-meta" id="quote-summary">1-Click Phantom / Solflare / Backpack · Min {min_dep_sol:.2} SOL = {min_dep_tokens} tokens</span>
     </div>
-    <div class="stat">
-      <div class="stat-label">$DAUNTLESS Burned</div>
-      <div class="stat-val amber" id="stat-dauntless-burned">{initial_burned_ui} $DAUNTLESS</div>
-      <div class="stat-sub" id="stat-dauntless-burned-sub">{initial_burn_purchases} purchases · 30% burned on-chain</div>
-    </div>
-    <p class="small-muted">
-      No sign-up, no email, no DMs. Send native <strong>SOL</strong> to the node payout address <em>or</em>
-      <strong>Pay in $DAUNTLESS (20% Off &middot; 30% Burned On-Chain)</strong> to the node's SPL Associated Token Account below,
-      then submit the confirmed transaction signature to <code class="mono">POST /v1/credits/claim</code>
-      to mint a <code class="mono">dnt_...</code> Bearer API key immediately (or top up an existing key).
-    </p>
-    <div class="two-col" style="margin-bottom: 14px;">
-      <div class="chain-card">
-        <div class="k">Option A // Send Native SOL (min {min_dep_sol:.2} SOL / {min_dep_lamports} lamports)</div>
-        <div class="v" style="font-size:13.5px; color: var(--phosphor);" id="payout-addr">{node_pubkey}</div>
-        <div class="small-muted" style="font-family:var(--mono);font-size:11.5px;margin-top:6px;">
-          Standard rate: {lpt} lamports / compute token &middot; Instant Ed25519 receipt verification.
-        </div>
-        <div class="actions">
-          <button class="copy-btn" data-copy="{node_pubkey}">Copy SOL Address</button>
-          <a href="/v1/credits/quote" target="_blank" rel="noopener">GET /v1/credits/quote &rarr;</a>
-        </div>
-      </div>
 
-      <div class="chain-card" style="border-color: rgba(255, 176, 0, 0.45); background: linear-gradient(135deg, rgba(255, 176, 0, 0.08), rgba(0, 255, 102, 0.04));">
-        <div class="k" style="color: var(--amber);">Option B // Pay in $DAUNTLESS (20% Off &middot; 30% Burned On-Chain)</div>
-        <div class="v" style="font-size:13.5px; color: var(--amber);" id="dauntless-ata-addr">{dauntless_ata}</div>
-        <div class="small-muted" id="dauntless-quote-meta" style="font-family:var(--mono);font-size:11.5px;margin-top:6px;">
-          Mint: {dauntless_mint} &middot; 1.25&times; compute tokens vs SOL &middot; 30% SPL Token Burn executed on-chain before credit mint.
-        </div>
-        <div class="actions">
-          <button class="copy-btn" data-copy="{dauntless_ata}">Copy $DAUNTLESS ATA</button>
-          <button class="copy-btn" data-copy="{dauntless_mint}">Copy Mint</button>
-          <a href="https://solscan.io/account/{dauntless_ata}" target="_blank" rel="noopener">Solscan ATA &rarr;</a>
-          <a href="/v1/credits/burns" target="_blank" rel="noopener">Burn Ledger &rarr;</a>
-        </div>
+    <div class="credits-top-grid">
+      <div class="stat" style="padding-bottom: 0;">
+        <div class="stat-label">$DAUNTLESS Burned</div>
+        <div class="stat-val amber" id="stat-dauntless-burned">{initial_burned_ui} $DAUNTLESS</div>
+        <div class="stat-sub" id="stat-dauntless-burned-sub">{initial_burn_purchases} purchases · 30% burned on-chain</div>
+      </div>
+      <div class="demo-kpis" style="margin: 0;">
+        <span class="kpi-pill amber" id="dauntless-quote-meta">Pay in $DAUNTLESS · 20% Off · 30% Burned</span>
+        <a class="kpi-pill green" href="/v1/credits/burns" target="_blank" rel="noopener">Burn Ledger ↗</a>
       </div>
     </div>
 
-    <div class="two-col">
-      <div>
-        <div class="stat-label">1. Claim SOL or $DAUNTLESS Tx Signature &rarr; Mint / Top-Up Key</div>
-        <div class="input-row">
-          <input id="claim-sig" type="text" placeholder="Paste confirmed SOL or $DAUNTLESS tx signature (base58)..." />
+    <!-- Wallet Detection & Connect Bar -->
+    <div class="wallet-bar" id="wallet-bar">
+      <div class="wallet-bar-left">
+        <span class="wallet-dot" id="wallet-dot"></span>
+        <div>
+          <div class="wallet-label" id="wallet-status-label">Connect a Solana wallet for 1-click API keys</div>
+          <div class="wallet-sub" id="wallet-status-sub">Supports Phantom, Solflare &amp; Backpack via Wallet Standard</div>
         </div>
-        <div class="input-row">
-          <input id="claim-existing-key" type="text" placeholder="Optional: existing dnt_... key to top up" />
-          <button class="btn" id="btn-claim" type="button">Claim API Key</button>
-        </div>
-        <div id="claim-out" class="out-box"></div>
       </div>
-
-      <div>
-        <div class="stat-label">2. Check Credit Balance</div>
-        <div class="input-row">
-          <input id="bal-key" type="text" placeholder="Paste your dnt_... API key" />
-          <button class="btn secondary" id="btn-bal" type="button">Check Balance</button>
-        </div>
-        <div id="bal-out" class="out-box"></div>
+      <div class="wallet-actions" id="wallet-actions">
+        <span class="wallet-sub">Detecting wallets…</span>
       </div>
     </div>
 
-    <div class="code-wrap" style="margin-top: 16px;">
-      <button class="copy-btn" data-copy-target="code-credits">Copy</button>
-      <pre id="code-credits"># 1. Fetch live SOL &amp; $DAUNTLESS (20% off, 30% burned) quote
+    <!-- Mode Tabs -->
+    <div class="credits-tabs" role="tablist" aria-label="Credit Funding Modes">
+      <button type="button" class="credits-tab active" id="tab-buy" role="tab" aria-selected="true" aria-controls="panel-buy" data-credits-tab="buy">
+        <strong>1-Click Buy Credits</strong>
+        <span>Pay in $DAUNTLESS (20% Off · 30% Burned) or SOL</span>
+      </button>
+      <button type="button" class="credits-tab" id="tab-holder" role="tab" aria-selected="false" aria-controls="panel-holder" data-credits-tab="holder">
+        <strong>Free $DAUNTLESS Holder Key</strong>
+        <span>Hold &ge; 1,000,000 $DAUNTLESS · 100K Free Tokens / Day · 0 SOL Gas</span>
+      </button>
+    </div>
+
+    <!-- TAB 1: 1-Click Buy Credits -->
+    <div class="credits-panel active" id="panel-buy" role="tabpanel" aria-labelledby="tab-buy">
+      <div class="asset-toggle" role="group" aria-label="Payment Asset">
+        <button type="button" class="asset-btn active" id="asset-dauntless" data-asset="DAUNTLESS">
+          <span>$DAUNTLESS</span>
+          <span class="asset-tag">20% OFF · 30% BURNED</span>
+        </button>
+        <button type="button" class="asset-btn" id="asset-sol" data-asset="SOL">
+          <span>SOL</span>
+          <span class="wallet-sub">Standard Rate</span>
+        </button>
+      </div>
+
+      <div class="preset-row" role="group" aria-label="USD Amount Presets">
+        <button type="button" class="preset-btn" data-usd="2">$2</button>
+        <button type="button" class="preset-btn active" data-usd="5">$5</button>
+        <button type="button" class="preset-btn" data-usd="10">$10</button>
+        <button type="button" class="preset-btn" data-usd="25">$25</button>
+        <label class="custom-usd-wrap" for="buy-custom-usd">
+          <span>$</span>
+          <input id="buy-custom-usd" type="number" min="0.5" max="10000" step="0.5" value="5" aria-label="Custom USD amount" placeholder="Custom" />
+          <span>USD</span>
+        </label>
+      </div>
+
+      <div class="preview-card" aria-live="polite">
+        <div class="preview-cell">
+          <div class="k">You Pay</div>
+          <div class="v amber" id="preview-pay">--</div>
+          <div class="sub" id="preview-pay-sub">Live quote loading…</div>
+        </div>
+        <div class="preview-cell">
+          <div class="k">Compute Tokens</div>
+          <div class="v green" id="preview-tokens">--</div>
+          <div class="sub" id="preview-tokens-sub">1.25&times; tokens with $DAUNTLESS</div>
+        </div>
+        <div class="preview-cell">
+          <div class="k">Permanently Burned</div>
+          <div class="v amber" id="preview-burn">--</div>
+          <div class="sub" id="preview-burn-sub">30% SPL Token Burn on-chain</div>
+        </div>
+      </div>
+
+      <div class="pay-action-row">
+        <button class="btn pay-cta amber-cta" id="btn-pay-now" type="button">Pay &amp; Get API Key &rarr;</button>
+        <input id="buy-existing-key" type="text" placeholder="Optional: existing dnt_... key to top up" aria-label="Optional existing API key to top up" />
+      </div>
+
+      <div class="pay-steps" id="pay-steps" aria-live="polite">
+        <span class="pay-step" id="step-1">1. Approve in wallet</span>
+        <span class="pay-step" id="step-2">2. Confirming on Solana…</span>
+        <span class="pay-step" id="step-3">3. Burning 30% &amp; minting key…</span>
+        <span class="pay-step" id="step-4">4. Done!</span>
+      </div>
+      <div id="pay-out" class="out-box"></div>
+    </div>
+
+    <!-- TAB 2: 1-Click Free $DAUNTLESS Holder Key -->
+    <div class="credits-panel" id="panel-holder" role="tabpanel" aria-labelledby="tab-holder">
+      <div class="holder-hero">
+        <h3>Instant Free API Key for $DAUNTLESS Holders</h3>
+        <p>
+          Hold <strong>&ge; 1,000,000 $DAUNTLESS</strong> in your connected Solana wallet?
+          Sign one free off-chain message (<strong>0 SOL gas</strong>) to verify ownership and immediately mint
+          a working <code class="mono">dnt_...</code> key loaded with <strong>100,000 free compute tokens every 24 hours</strong>.
+        </p>
+        <div class="holder-badges">
+          <span class="kpi-pill green">0 SOL Gas</span>
+          <span class="kpi-pill amber">&ge; 1,000,000 $DAUNTLESS</span>
+          <span class="kpi-pill">100,000 Free Tokens / 24h</span>
+          <span class="kpi-pill">Ed25519 Verified</span>
+        </div>
+      </div>
+      <div class="pay-action-row">
+        <button class="btn pay-cta" id="btn-holder-claim" type="button">Sign Message &amp; Claim 100K Free Tokens/Day &rarr;</button>
+        <input id="holder-existing-key" type="text" placeholder="Optional: existing dnt_... key to refresh" aria-label="Optional existing API key to refresh" />
+      </div>
+      <div id="holder-out" class="out-box"></div>
+    </div>
+
+    <!-- Shared Issued API Key Card (shown after 1-click Pay or Holder Claim) -->
+    <div class="issued-key-card" id="issued-key-card" aria-live="polite">
+      <div class="issued-key-head">
+        <strong id="issued-title">API Key Ready — Save This Key Now!</strong>
+        <span class="wallet-sub" id="issued-subtitle">Shown once — copy it now</span>
+      </div>
+      <div class="issued-key-row">
+        <span class="issued-key-val" id="issued-key-val">dnt_...</span>
+        <button class="btn" id="btn-copy-issued-key" type="button">Copy API Key</button>
+      </div>
+      <div class="issued-meta" id="issued-meta"></div>
+      <div class="issued-links" id="issued-links"></div>
+      <div class="code-wrap">
+        <button class="copy-btn" data-copy-target="issued-curl">Copy</button>
+        <pre id="issued-curl"></pre>
+      </div>
+    </div>
+
+    <!-- Collapsed Advanced / CLI Drawer -->
+    <details class="manual-drawer" id="manual-drawer">
+      <summary>Advanced / CLI: Claim existing tx signature manually &amp; check balance</summary>
+
+      <div class="two-col" style="margin-bottom: 14px;">
+        <div class="chain-card">
+          <div class="k">Option A // Send Native SOL (min {min_dep_sol:.2} SOL / {min_dep_lamports} lamports)</div>
+          <div class="v" style="font-size:13.5px; color: var(--phosphor);" id="payout-addr">{node_pubkey}</div>
+          <div class="small-muted" style="font-family:var(--mono);font-size:11.5px;margin-top:6px;">
+            Standard rate: {lpt} lamports / compute token &middot; Instant Ed25519 receipt verification.
+          </div>
+          <div class="actions">
+            <button class="copy-btn" data-copy="{node_pubkey}">Copy SOL Address</button>
+            <a href="/v1/credits/quote" target="_blank" rel="noopener">GET /v1/credits/quote &rarr;</a>
+          </div>
+        </div>
+
+        <div class="chain-card" style="border-color: rgba(255, 176, 0, 0.45); background: linear-gradient(135deg, rgba(255, 176, 0, 0.08), rgba(0, 255, 102, 0.04));">
+          <div class="k" style="color: var(--amber);">Option B // Pay in $DAUNTLESS (20% Off &middot; 30% Burned On-Chain)</div>
+          <div class="v" style="font-size:13.5px; color: var(--amber);" id="dauntless-ata-addr">{dauntless_ata}</div>
+          <div class="small-muted" id="dauntless-drawer-meta" style="font-family:var(--mono);font-size:11.5px;margin-top:6px;">
+            Mint: {dauntless_mint} &middot; 1.25&times; compute tokens vs SOL &middot; 30% SPL Token Burn executed on-chain before credit mint.
+          </div>
+          <div class="actions">
+            <button class="copy-btn" data-copy="{dauntless_ata}">Copy $DAUNTLESS ATA</button>
+            <button class="copy-btn" data-copy="{dauntless_mint}">Copy Mint</button>
+            <a href="https://solscan.io/account/{dauntless_ata}" target="_blank" rel="noopener">Solscan ATA &rarr;</a>
+            <a href="/v1/credits/burns" target="_blank" rel="noopener">Burn Ledger &rarr;</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div>
+          <div class="stat-label">1. Claim Existing SOL or $DAUNTLESS Tx Signature</div>
+          <div class="input-row">
+            <input id="claim-sig" type="text" placeholder="Paste confirmed SOL or $DAUNTLESS tx signature (base58)..." />
+          </div>
+          <div class="input-row">
+            <input id="claim-existing-key" type="text" placeholder="Optional: existing dnt_... key to top up" />
+            <button class="btn" id="btn-claim" type="button">Claim API Key</button>
+          </div>
+          <div id="claim-out" class="out-box"></div>
+        </div>
+
+        <div>
+          <div class="stat-label">2. Check Credit Balance</div>
+          <div class="input-row">
+            <input id="bal-key" type="text" placeholder="Paste your dnt_... API key" />
+            <button class="btn secondary" id="btn-bal" type="button">Check Balance</button>
+          </div>
+          <div id="bal-out" class="out-box"></div>
+        </div>
+      </div>
+
+      <div class="code-wrap" style="margin-top: 16px;">
+        <button class="copy-btn" data-copy-target="code-credits">Copy</button>
+        <pre id="code-credits"># 1. Fetch live SOL &amp; $DAUNTLESS (20% off, 30% burned) quote
 curl -sS https://compute.dauntless.rip/v1/credits/quote | jq .
 
-# 2a. Send &gt;= {min_dep_sol:.2} SOL to {node_pubkey}
-# 2b. OR send $DAUNTLESS (mint {dauntless_mint}) to ATA {dauntless_ata} (20% off &amp; 30% burned on-chain!)
+# 2a. Build an unsigned 1-click tx (or send directly to {node_pubkey} / ATA {dauntless_ata})
+curl -sS -X POST https://compute.dauntless.rip/v1/credits/build-tx \
+  -H "Content-Type: application/json" \
+  -d '{{"payer":"&lt;YOUR_SOLANA_PUBKEY&gt;","asset":"DAUNTLESS","amount_usd":5}}' | jq .
+
 # 3. Claim your confirmed tx signature to mint a dnt_... Bearer API key (+ burn_tx_signature for $DAUNTLESS)
 curl -sS -X POST https://compute.dauntless.rip/v1/credits/claim \
   -H "Content-Type: application/json" \
@@ -383,7 +516,8 @@ curl -sS -X POST https://compute.dauntless.rip/v1/credits/claim \
 curl -sS https://compute.dauntless.rip/v1/credits/burns | jq .
 curl -sS https://compute.dauntless.rip/v1/credits/balance \
   -H "Authorization: Bearer dnt_YOUR_API_KEY" | jq .</pre>
-    </div>
+      </div>
+    </details>
   </section>
 
   <section class="section" id="quickstart">
@@ -1029,6 +1163,726 @@ cargo build --release -p unbound-compute-node
     demoBtn.addEventListener("click", function () {{ runDemoPlayground(); }});
   }}
 
+  const ACTIVE_MODEL = "{active_model}";
+  const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+  function base64ToBytes(b64) {{
+    const bin = atob(String(b64 || "").trim());
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }}
+
+  function bytesToBase64(bytes) {{
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }}
+
+  function bytesToBase58(bytes) {{
+    if (!bytes || !bytes.length) return "";
+    const digits = [0];
+    for (let i = 0; i < bytes.length; i++) {{
+      let carry = bytes[i];
+      for (let j = 0; j < digits.length; j++) {{
+        carry += digits[j] << 8;
+        digits[j] = carry % 58;
+        carry = (carry / 58) | 0;
+      }}
+      while (carry > 0) {{
+        digits.push(carry % 58);
+        carry = (carry / 58) | 0;
+      }}
+    }}
+    let out = "";
+    for (let k = 0; k < bytes.length && bytes[k] === 0; k++) out += "1";
+    for (let q = digits.length - 1; q >= 0; q--) out += B58_ALPHABET[digits[q]];
+    return out;
+  }}
+
+  // Live quote state (hydrated from /v1/credits/quote)
+  const quoteState = {{
+    solUsd: 60.0,
+    priceLamportsPerToken: {lpt},
+    minDepositLamports: {min_dep_lamports},
+    lamportsPerDauntless: 600,
+    burnBps: 3000,
+    discountBps: 2000,
+    minDepositDauntlessUi: 0
+  }};
+
+  let selectedAsset = "DAUNTLESS";
+  let selectedUsd = 5.0;
+
+  function updatePayPreview() {{
+    const payEl = document.getElementById("preview-pay");
+    const paySubEl = document.getElementById("preview-pay-sub");
+    const tokEl = document.getElementById("preview-tokens");
+    const tokSubEl = document.getElementById("preview-tokens-sub");
+    const burnEl = document.getElementById("preview-burn");
+    const burnSubEl = document.getElementById("preview-burn-sub");
+    const payBtn = document.getElementById("btn-pay-now");
+    if (!payEl) return;
+
+    const usd = Number(selectedUsd);
+    if (!isFinite(usd) || usd <= 0) {{
+      payEl.textContent = "--";
+      tokEl.textContent = "--";
+      burnEl.textContent = "--";
+      return;
+    }}
+
+    const solUsd = Math.max(1, Number(quoteState.solUsd || 60));
+    const lpt = Math.max(1, Number(quoteState.priceLamportsPerToken || 10));
+    const lpd = Math.max(1, Number(quoteState.lamportsPerDauntless || 600));
+    const minLamports = Number(quoteState.minDepositLamports || 10000000);
+    const usdLamports = Math.round((usd / solUsd) * 1e9);
+
+    if (selectedAsset === "DAUNTLESS") {{
+      const dntUi = usdLamports / lpd;
+      const burnUi = dntUi * (Number(quoteState.burnBps || 3000) / 10000);
+      const discMult = 10000 / Math.max(1, 10000 - Number(quoteState.discountBps || 2000));
+      const estTokens = Math.floor((usdLamports / lpt) * discMult);
+      const minDntUi = minLamports / lpd;
+
+      payEl.className = "v amber";
+      payEl.textContent = dntUi.toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) + " $DAUNTLESS";
+      paySubEl.textContent =
+        usdLamports < minLamports
+          ? "Below min (~" + minDntUi.toLocaleString("en-US", {{ maximumFractionDigits: 0 }}) + " $DAUNTLESS)"
+          : "~$" + usd.toFixed(2) + " @ $" + solUsd.toFixed(2) + "/SOL";
+      tokEl.textContent = fmtNum(estTokens) + " tokens";
+      tokSubEl.textContent = "Includes 20% $DAUNTLESS discount (1.25x tokens)";
+      burnEl.className = "v amber";
+      burnEl.textContent = burnUi.toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) + " $DAUNTLESS";
+      burnSubEl.textContent = "30% permanently burned on-chain";
+      if (payBtn) payBtn.className = "btn pay-cta amber-cta";
+    }} else {{
+      const solUi = usdLamports / 1e9;
+      const estTokens = Math.floor(usdLamports / lpt);
+      const minSolUi = minLamports / 1e9;
+
+      payEl.className = "v green";
+      payEl.textContent = solUi.toFixed(4) + " SOL";
+      paySubEl.textContent =
+        usdLamports < minLamports
+          ? "Below minimum deposit (" + minSolUi.toFixed(4) + " SOL)"
+          : "~$" + usd.toFixed(2) + " @ $" + solUsd.toFixed(2) + "/SOL";
+      tokEl.textContent = fmtNum(estTokens) + " tokens";
+      tokSubEl.textContent = fmtNum(lpt) + " lamports / token (standard SOL rate)";
+      burnEl.className = "v";
+      burnEl.textContent = "0 $DAUNTLESS";
+      burnSubEl.textContent = "Switch to $DAUNTLESS for 20% off + 30% burn";
+      if (payBtn) payBtn.className = "btn pay-cta";
+    }}
+  }}
+
+  // Mode tabs
+  document.querySelectorAll("[data-credits-tab]").forEach(function (tabBtn) {{
+    tabBtn.addEventListener("click", function () {{
+      const mode = tabBtn.getAttribute("data-credits-tab");
+      document.querySelectorAll("[data-credits-tab]").forEach(function (b) {{
+        const on = b.getAttribute("data-credits-tab") === mode;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", String(on));
+      }});
+      document.getElementById("panel-buy").classList.toggle("active", mode === "buy");
+      document.getElementById("panel-holder").classList.toggle("active", mode === "holder");
+    }});
+  }});
+
+  // Asset toggle
+  document.querySelectorAll("[data-asset]").forEach(function (assetBtn) {{
+    assetBtn.addEventListener("click", function () {{
+      selectedAsset = assetBtn.getAttribute("data-asset") || "DAUNTLESS";
+      document.querySelectorAll("[data-asset]").forEach(function (b) {{
+        b.classList.toggle("active", b.getAttribute("data-asset") === selectedAsset);
+      }});
+      const step3 = document.getElementById("step-3");
+      if (step3) {{
+        step3.textContent = selectedAsset === "DAUNTLESS"
+          ? "3. Burning 30% & minting key…"
+          : "3. Verifying & minting key…";
+      }}
+      updatePayPreview();
+    }});
+  }});
+
+  // USD presets & custom input
+  const customUsdInput = document.getElementById("buy-custom-usd");
+  document.querySelectorAll("[data-usd]").forEach(function (presetBtn) {{
+    presetBtn.addEventListener("click", function () {{
+      const val = Number(presetBtn.getAttribute("data-usd") || 5);
+      selectedUsd = val;
+      if (customUsdInput) customUsdInput.value = String(val);
+      document.querySelectorAll("[data-usd]").forEach(function (b) {{
+        b.classList.toggle("active", b === presetBtn);
+      }});
+      updatePayPreview();
+    }});
+  }});
+  if (customUsdInput) {{
+    customUsdInput.addEventListener("input", function () {{
+      const val = Number(customUsdInput.value);
+      selectedUsd = val;
+      document.querySelectorAll("[data-usd]").forEach(function (b) {{
+        b.classList.toggle("active", Number(b.getAttribute("data-usd")) === val);
+      }});
+      updatePayPreview();
+    }});
+  }}
+
+  // =========================================================================
+  // Solana Wallet Discovery (Wallet Standard + Legacy Phantom/Solflare/Backpack)
+  // =========================================================================
+  const stdWallets = [];
+  let activeWallet = null; // {{ kind: "standard"|"legacy", name, address, wallet?, account?, provider? }}
+
+  function registerStandardWallet(wallet) {{
+    if (!wallet || !wallet.features || !wallet.features["standard:connect"]) return;
+    const chains = Array.isArray(wallet.chains) ? wallet.chains : [];
+    const hasSolana =
+      chains.some(function (c) {{ return String(c).startsWith("solana:"); }}) ||
+      Boolean(wallet.features["solana:signAndSendTransaction"] || wallet.features["solana:signMessage"]);
+    if (!hasSolana) return;
+    const name = String(wallet.name || "Solana Wallet");
+    if (!stdWallets.some(function (w) {{ return w.name === name; }})) {{
+      stdWallets.push(wallet);
+      renderWalletBar();
+    }}
+  }}
+
+  function initWalletStandardDiscovery() {{
+    const api = {{ register: registerStandardWallet }};
+    window.addEventListener("wallet-standard:register-wallet", function (ev) {{
+      if (ev && typeof ev.detail === "function") {{
+        try {{ ev.detail(api); }} catch (_) {{}}
+      }}
+    }});
+    try {{
+      window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", {{ detail: api }}));
+    }} catch (_) {{}}
+    try {{
+      if (Array.isArray(navigator.wallets)) {{
+        navigator.wallets.forEach(function (cb) {{
+          if (typeof cb === "function") {{
+            try {{ cb(api); }} catch (_) {{}}
+          }}
+        }});
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function getAvailableWallets() {{
+    const list = [];
+    const seen = new Set();
+    stdWallets.forEach(function (w) {{
+      const key = String(w.name || "Wallet").toLowerCase();
+      if (!seen.has(key)) {{
+        seen.add(key);
+        list.push({{ kind: "standard", name: String(w.name || "Solana Wallet"), wallet: w }});
+      }}
+    }});
+    const legacyCandidates = [
+      {{ name: "Phantom", provider: window.phantom && window.phantom.solana }},
+      {{ name: "Solflare", provider: window.solflare }},
+      {{ name: "Backpack", provider: (window.backpack && window.backpack.solana) || window.backpack }},
+      {{ name: "Solana Wallet", provider: window.solana }}
+    ];
+    legacyCandidates.forEach(function (c) {{
+      const p = c.provider;
+      if (!p || typeof p.connect !== "function") return;
+      const inferredName = p.isPhantom ? "Phantom" : (p.isSolflare ? "Solflare" : (p.isBackpack ? "Backpack" : c.name));
+      const key = inferredName.toLowerCase();
+      if (!seen.has(key)) {{
+        seen.add(key);
+        list.push({{ kind: "legacy", name: inferredName, provider: p }});
+      }}
+    }});
+    return list;
+  }}
+
+  async function connectWalletEntry(entry) {{
+    if (entry.kind === "standard") {{
+      const res = await entry.wallet.features["standard:connect"].connect();
+      const account = (res && res.accounts && res.accounts[0]) || (entry.wallet.accounts && entry.wallet.accounts[0]);
+      if (!account || !account.address) {{
+        throw new Error("Wallet connected but returned no Solana account.");
+      }}
+      activeWallet = {{
+        kind: "standard",
+        name: entry.name,
+        address: String(account.address),
+        wallet: entry.wallet,
+        account: account
+      }};
+    }} else {{
+      const res = await entry.provider.connect();
+      const pk = (res && res.publicKey) || entry.provider.publicKey;
+      if (!pk) {{
+        throw new Error("Wallet connected but returned no publicKey.");
+      }}
+      activeWallet = {{
+        kind: "legacy",
+        name: entry.name,
+        address: typeof pk.toBase58 === "function" ? pk.toBase58() : String(pk),
+        provider: entry.provider
+      }};
+    }}
+    renderWalletBar();
+    return activeWallet;
+  }}
+
+  async function disconnectActiveWallet() {{
+    const cur = activeWallet;
+    activeWallet = null;
+    if (cur) {{
+      try {{
+        if (cur.kind === "standard" && cur.wallet && cur.wallet.features["standard:disconnect"]) {{
+          await cur.wallet.features["standard:disconnect"].disconnect();
+        }} else if (cur.kind === "legacy" && cur.provider && typeof cur.provider.disconnect === "function") {{
+          await cur.provider.disconnect();
+        }}
+      }} catch (_) {{}}
+    }}
+    renderWalletBar();
+  }}
+
+  function renderWalletBar() {{
+    const dot = document.getElementById("wallet-dot");
+    const label = document.getElementById("wallet-status-label");
+    const sub = document.getElementById("wallet-status-sub");
+    const actions = document.getElementById("wallet-actions");
+    if (!actions) return;
+    actions.textContent = "";
+
+    if (activeWallet) {{
+      dot.className = "wallet-dot connected";
+      label.textContent = shortKey(activeWallet.address, 4, 4) + " · " + activeWallet.name;
+      label.title = activeWallet.address;
+      sub.textContent = "Connected on Solana Mainnet · Ready for 1-click sign & pay";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "wallet-btn";
+      copyBtn.textContent = "Copy Pubkey";
+      copyBtn.addEventListener("click", function () {{
+        if (navigator.clipboard) {{
+          navigator.clipboard.writeText(activeWallet.address);
+          copyBtn.textContent = "Copied!";
+          setTimeout(function () {{ copyBtn.textContent = "Copy Pubkey"; }}, 1200);
+        }}
+      }});
+      const discBtn = document.createElement("button");
+      discBtn.type = "button";
+      discBtn.className = "wallet-btn";
+      discBtn.textContent = "Disconnect";
+      discBtn.addEventListener("click", function () {{ disconnectActiveWallet(); }});
+      actions.appendChild(copyBtn);
+      actions.appendChild(discBtn);
+      return;
+    }}
+
+    dot.className = "wallet-dot";
+    const wallets = getAvailableWallets();
+    if (wallets.length > 0) {{
+      label.textContent = "Connect Solana wallet for 1-click API keys";
+      sub.textContent = wallets.length + " Solana wallet" + (wallets.length === 1 ? "" : "s") + " detected in your browser";
+      wallets.forEach(function (entry, idx) {{
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "wallet-btn" + (idx === 0 ? " primary" : "");
+        btn.textContent = "Connect " + entry.name;
+        btn.addEventListener("click", async function () {{
+          btn.disabled = true;
+          try {{
+            await connectWalletEntry(entry);
+          }} catch (err) {{
+            sub.textContent = "Connect cancelled: " + (err && err.message ? err.message : String(err));
+          }} finally {{
+            btn.disabled = false;
+          }}
+        }});
+        actions.appendChild(btn);
+      }});
+    }} else {{
+      label.textContent = "No Solana wallet extension detected";
+      sub.textContent = "Install Phantom, Solflare, or Backpack — or use the CLI drawer below";
+      const links = document.createElement("div");
+      links.className = "wallet-install-links";
+      links.appendChild(makeLink("https://phantom.app/", "Install Phantom ↗"));
+      links.appendChild(makeLink("https://solflare.com/", "Install Solflare ↗"));
+      links.appendChild(makeLink("https://backpack.app/", "Install Backpack ↗"));
+      actions.appendChild(links);
+    }}
+  }}
+
+  async function ensureConnectedWallet() {{
+    if (activeWallet) return activeWallet;
+    const wallets = getAvailableWallets();
+    if (!wallets.length) {{
+      throw new Error("No Solana wallet extension detected. Install Phantom, Solflare, or Backpack (or use the Advanced / CLI drawer below).");
+    }}
+    return await connectWalletEntry(wallets[0]);
+  }}
+
+  async function signAndSendTxWithWallet(walletState, txBase64, messageBase64, blockhash) {{
+    const txBytes = base64ToBytes(txBase64);
+    const msgBytes = base64ToBytes(messageBase64);
+
+    if (walletState.kind === "standard") {{
+      const feat = walletState.wallet.features["solana:signAndSendTransaction"];
+      if (!feat || typeof feat.signAndSendTransaction !== "function") {{
+        throw new Error(walletState.name + " does not expose solana:signAndSendTransaction.");
+      }}
+      const res = await feat.signAndSendTransaction({{
+        transaction: txBytes,
+        account: walletState.account,
+        chain: "solana:mainnet"
+      }});
+      const first = Array.isArray(res) ? res[0] : res;
+      const sig = first && first.signature;
+      if (!sig) throw new Error("Wallet did not return a transaction signature.");
+      return typeof sig === "string" ? sig : bytesToBase58(new Uint8Array(sig));
+    }}
+
+    // Legacy provider fallback (Phantom provider.request or provider.signAndSendTransaction)
+    const provider = walletState.provider;
+    if (provider && typeof provider.request === "function") {{
+      try {{
+        const r = await provider.request({{
+          method: "signAndSendTransaction",
+          params: {{ message: bytesToBase58(msgBytes) }}
+        }});
+        const sig = r && (r.signature || r);
+        if (typeof sig === "string" && sig.length > 30) return sig;
+      }} catch (reqErr) {{
+        // If user explicitly rejected, surface immediately
+        if (reqErr && (reqErr.code === 4001 || /reject|cancel/i.test(String(reqErr.message || "")))) {{
+          throw reqErr;
+        }}
+      }}
+    }}
+
+    if (provider && typeof provider.signAndSendTransaction === "function") {{
+      const txShim = {{
+        serialize: function () {{ return txBytes; }},
+        serializeMessage: function () {{ return msgBytes; }},
+        recentBlockhash: blockhash,
+        signatures: []
+      }};
+      const r = await provider.signAndSendTransaction(txShim);
+      const sig = r && (r.signature || r);
+      if (typeof sig === "string") return sig;
+      if (sig instanceof Uint8Array) return bytesToBase58(sig);
+    }}
+
+    throw new Error("This wallet provider could not sign raw Solana transactions. Please update Phantom / Solflare / Backpack to enable Wallet Standard.");
+  }}
+
+  async function signMessageWithWallet(walletState, messageStr) {{
+    const msgBytes = new TextEncoder().encode(messageStr);
+    if (walletState.kind === "standard") {{
+      const feat = walletState.wallet.features["solana:signMessage"];
+      if (!feat || typeof feat.signMessage !== "function") {{
+        throw new Error(walletState.name + " does not support solana:signMessage.");
+      }}
+      const res = await feat.signMessage({{
+        message: msgBytes,
+        account: walletState.account
+      }});
+      const first = Array.isArray(res) ? res[0] : res;
+      const sig = first && first.signature;
+      if (!sig) throw new Error("Wallet did not return a message signature.");
+      return bytesToBase64(new Uint8Array(sig));
+    }}
+
+    const provider = walletState.provider;
+    if (!provider || typeof provider.signMessage !== "function") {{
+      throw new Error(walletState.name + " does not support off-chain message signing.");
+    }}
+    const res = await provider.signMessage(msgBytes, "utf8");
+    const sig = res instanceof Uint8Array ? res : (res && res.signature);
+    if (!sig) throw new Error("Wallet did not return a message signature.");
+    return bytesToBase64(new Uint8Array(sig));
+  }}
+
+  function setPayStepState(stepIndex, status) {{
+    const container = document.getElementById("pay-steps");
+    if (container) container.classList.add("visible");
+    for (let i = 1; i <= 4; i++) {{
+      const el = document.getElementById("step-" + i);
+      if (!el) continue;
+      if (i < stepIndex) {{
+        el.className = "pay-step done";
+      }} else if (i === stepIndex) {{
+        el.className = "pay-step " + status;
+      }} else {{
+        el.className = "pay-step";
+      }}
+    }}
+  }}
+
+  function showIssuedKeyCard(opts) {{
+    const card = document.getElementById("issued-key-card");
+    const titleEl = document.getElementById("issued-title");
+    const subEl = document.getElementById("issued-subtitle");
+    const keyEl = document.getElementById("issued-key-val");
+    const metaEl = document.getElementById("issued-meta");
+    const linksEl = document.getElementById("issued-links");
+    const curlEl = document.getElementById("issued-curl");
+    if (!card) return;
+
+    titleEl.textContent = opts.title || "API Key Ready — Save This Key Now!";
+    subEl.textContent = opts.subtitle || "Shown once — copy it now";
+    keyEl.textContent = opts.apiKey;
+    metaEl.textContent = "";
+    (opts.pills || []).forEach(function (p) {{
+      const span = document.createElement("span");
+      span.className = "kpi-pill" + (p.cls ? " " + p.cls : "");
+      span.textContent = p.text;
+      metaEl.appendChild(span);
+    }});
+
+    linksEl.textContent = "";
+    (opts.links || []).forEach(function (lk) {{
+      linksEl.appendChild(makeLink(lk.href, lk.label));
+    }});
+
+    curlEl.textContent =
+      'curl -sS https://compute.dauntless.rip/v1/chat/completions \\\n' +
+      '  -H "Authorization: Bearer ' + opts.apiKey + '" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -d \'{{"model":"' + ACTIVE_MODEL + '","messages":[{{"role":"user","content":"Hello verifiable GPU!"}}],"max_tokens":128}}\'';
+
+    card.classList.add("visible");
+    card.scrollIntoView({{ behavior: "smooth", block: "nearest" }});
+  }}
+
+  const copyIssuedBtn = document.getElementById("btn-copy-issued-key");
+  if (copyIssuedBtn) {{
+    copyIssuedBtn.addEventListener("click", function () {{
+      const val = document.getElementById("issued-key-val").textContent.trim();
+      if (navigator.clipboard && val) {{
+        navigator.clipboard.writeText(val).then(function () {{
+          copyIssuedBtn.textContent = "Copied!";
+          setTimeout(function () {{ copyIssuedBtn.textContent = "Copy API Key"; }}, 1500);
+        }});
+      }}
+    }});
+  }}
+
+  // 1-Click Pay & Get API Key flow
+  const payNowBtn = document.getElementById("btn-pay-now");
+  if (payNowBtn) {{
+    payNowBtn.addEventListener("click", async function () {{
+      const out = document.getElementById("pay-out");
+      const existingKey = (document.getElementById("buy-existing-key").value || "").trim();
+      out.className = "out-box";
+      out.textContent = "";
+
+      const usd = Number(selectedUsd);
+      if (!isFinite(usd) || usd <= 0) {{
+        out.className = "out-box err";
+        out.textContent = "Select a USD preset ($2 / $5 / $10 / $25) or enter a valid custom amount.";
+        return;
+      }}
+
+      payNowBtn.disabled = true;
+      const prevBtnText = payNowBtn.textContent;
+      let txSig = null;
+
+      try {{
+        setPayStepState(1, "active");
+        payNowBtn.textContent = "Building transaction…";
+        const walletState = await ensureConnectedWallet();
+
+        const buildRes = await fetch("/v1/credits/build-tx", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            payer: walletState.address,
+            asset: selectedAsset,
+            amount_usd: usd
+          }})
+        }});
+        const built = await buildRes.json();
+        if (!buildRes.ok) {{
+          throw new Error(built.error || ("Build failed (HTTP " + buildRes.status + ")"));
+        }}
+
+        payNowBtn.textContent = "Approve in " + walletState.name + "…";
+        txSig = await signAndSendTxWithWallet(
+          walletState,
+          built.tx_base64,
+          built.message_base64,
+          built.blockhash
+        );
+
+        // Step 2 & 3: Poll /v1/credits/claim every 1.5s up to 35s
+        setPayStepState(2, "active");
+        payNowBtn.textContent = "Confirming on Solana…";
+        const deadline = Date.now() + 35000;
+        let claimed = null;
+        let lastErr = "Transaction still confirming on Solana.";
+        let attempt = 0;
+
+        while (Date.now() < deadline) {{
+          attempt++;
+          if (attempt >= 2) {{
+            setPayStepState(3, "active");
+            payNowBtn.textContent = selectedAsset === "DAUNTLESS"
+              ? "Burning 30% & minting key…"
+              : "Minting API key…";
+          }}
+          const claimPayload = existingKey
+            ? {{ tx_signature: txSig, api_key: existingKey }}
+            : {{ tx_signature: txSig }};
+          const cRes = await fetch("/v1/credits/claim", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify(claimPayload)
+          }});
+          const cData = await cRes.json();
+          if (cRes.ok) {{
+            claimed = cData;
+            break;
+          }}
+          lastErr = cData.error || ("HTTP " + cRes.status);
+          // 404 = not yet confirmed on Solana; 502 = transient RPC/burn retryable
+          if (cRes.status !== 404 && cRes.status !== 502) {{
+            throw new Error(lastErr);
+          }}
+          await new Promise(function (r) {{ setTimeout(r, 1500); }});
+        }}
+
+        if (!claimed) {{
+          // Pre-fill manual drawer so user never loses their tx signature
+          const manualSig = document.getElementById("claim-sig");
+          const drawer = document.getElementById("manual-drawer");
+          if (manualSig) manualSig.value = txSig;
+          if (drawer) drawer.open = true;
+          throw new Error(
+            "Payment broadcast (" + txSig + ") is still confirming on Solana (" + lastErr +
+            "). Your tx signature has been pre-filled in the Advanced / CLI drawer below — click Claim API Key in a few seconds!"
+          );
+        }}
+
+        setPayStepState(4, "done");
+        const pills = [
+          {{ text: "+" + fmtNum(claimed.tokens_added) + " tokens added", cls: "green" }},
+          {{ text: "Balance: " + fmtNum(claimed.tokens_remaining) + " tokens", cls: "" }},
+          {{ text: "Asset: " + (claimed.payment_asset || selectedAsset), cls: "amber" }}
+        ];
+        if (claimed.payment_asset === "DAUNTLESS" && claimed.dauntless_burned_ui) {{
+          pills.push({{
+            text: "Burned: " + Number(claimed.dauntless_burned_ui).toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) + " $DAUNTLESS (30%)",
+            cls: "amber"
+          }});
+        }}
+        const links = [
+          {{ href: "https://solscan.io/tx/" + encodeURIComponent(claimed.tx_signature), label: "Payment Tx on Solscan ↗" }}
+        ];
+        if (claimed.burn_tx_signature) {{
+          links.push({{
+            href: "https://solscan.io/tx/" + encodeURIComponent(claimed.burn_tx_signature),
+            label: "30% On-Chain Burn Tx on Solscan ↗"
+          }});
+        }}
+
+        showIssuedKeyCard({{
+          title: claimed.payment_asset === "DAUNTLESS"
+            ? "$DAUNTLESS Payment Confirmed & 30% Burned!"
+            : "SOL Payment Confirmed — API Key Ready!",
+          subtitle: "Save your dnt_... key — shown once",
+          apiKey: claimed.api_key,
+          pills: pills,
+          links: links
+        }});
+        refreshCreditsMeta();
+      }} catch (err) {{
+        setPayStepState(txSig ? 3 : 1, "error");
+        out.className = "out-box err";
+        out.textContent = (err && err.message) ? err.message : String(err);
+      }} finally {{
+        payNowBtn.disabled = false;
+        payNowBtn.textContent = prevBtnText;
+      }}
+    }});
+  }}
+
+  // 1-Click Free $DAUNTLESS Holder Key flow
+  const holderClaimBtn = document.getElementById("btn-holder-claim");
+  if (holderClaimBtn) {{
+    holderClaimBtn.addEventListener("click", async function () {{
+      const out = document.getElementById("holder-out");
+      const existingKey = (document.getElementById("holder-existing-key").value || "").trim();
+      out.className = "out-box";
+      out.textContent = "";
+
+      holderClaimBtn.disabled = true;
+      const prevText = holderClaimBtn.textContent;
+      try {{
+        holderClaimBtn.textContent = "Connecting wallet…";
+        const walletState = await ensureConnectedWallet();
+
+        holderClaimBtn.textContent = "Fetching challenge…";
+        const chRes = await fetch("/v1/credits/holder-challenge", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ wallet: walletState.address }})
+        }});
+        const ch = await chRes.json();
+        if (!chRes.ok) {{
+          throw new Error(ch.error || ("Challenge failed (HTTP " + chRes.status + ")"));
+        }}
+
+        holderClaimBtn.textContent = "Sign free message in " + walletState.name + "…";
+        const sigB64 = await signMessageWithWallet(walletState, ch.message);
+
+        holderClaimBtn.textContent = "Verifying $DAUNTLESS balance…";
+        const claimBody = {{
+          wallet: walletState.address,
+          nonce: ch.nonce,
+          signature_base64: sigB64
+        }};
+        if (existingKey) claimBody.api_key = existingKey;
+
+        const clRes = await fetch("/v1/credits/holder-claim", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(claimBody)
+        }});
+        const cl = await clRes.json();
+        if (!clRes.ok) {{
+          if (clRes.status === 429 && cl.retry_after_secs) {{
+            throw new Error("Daily free allowance already claimed. Next refresh in " + fmtUptime(cl.retry_after_secs) + ".");
+          }}
+          throw new Error(cl.error || ("Holder claim failed (HTTP " + clRes.status + ")"));
+        }}
+
+        showIssuedKeyCard({{
+          title: "$DAUNTLESS Holder Verified — 100K Free Tokens Ready!",
+          subtitle: "Next 24h refresh: " + fmtUtc(cl.next_refresh_unix),
+          apiKey: cl.api_key,
+          pills: [
+            {{ text: "+" + fmtNum(cl.tokens_added) + " free tokens", cls: "green" }},
+            {{ text: "Balance: " + fmtNum(cl.tokens_remaining) + " tokens", cls: "" }},
+            {{ text: "Verified Holding: " + Number(cl.dauntless_balance_ui || 0).toLocaleString("en-US", {{ maximumFractionDigits: 0 }}) + " $DAUNTLESS", cls: "amber" }}
+          ],
+          links: [
+            {{ href: "https://solscan.io/account/" + encodeURIComponent(cl.wallet), label: "Verified Wallet on Solscan ↗" }}
+          ]
+        }});
+      }} catch (err) {{
+        out.className = "out-box err";
+        out.textContent = (err && err.message) ? err.message : String(err);
+      }} finally {{
+        holderClaimBtn.disabled = false;
+        holderClaimBtn.textContent = prevText;
+      }}
+    }});
+  }}
+
   async function refreshCreditsMeta() {{
     try {{
       const [bRes, qRes] = await Promise.all([
@@ -1050,22 +1904,49 @@ cargo build --release -p unbound-compute-node
       }}
       if (qRes.ok) {{
         const q = await qRes.json();
+        if (typeof q.sol_usd_price === "number" && q.sol_usd_price > 0) {{
+          quoteState.solUsd = q.sol_usd_price;
+        }}
+        if (typeof q.price_lamports_per_token === "number" && q.price_lamports_per_token > 0) {{
+          quoteState.priceLamportsPerToken = q.price_lamports_per_token;
+        }}
+        if (typeof q.min_deposit_lamports === "number" && q.min_deposit_lamports > 0) {{
+          quoteState.minDepositLamports = q.min_deposit_lamports;
+        }}
         const d = q.dauntless;
         if (d) {{
+          if (typeof d.lamports_per_dauntless === "number" && d.lamports_per_dauntless > 0) {{
+            quoteState.lamportsPerDauntless = d.lamports_per_dauntless;
+          }}
+          if (typeof d.burn_bps === "number") quoteState.burnBps = d.burn_bps;
+          if (typeof d.discount_bps === "number") quoteState.discountBps = d.discount_bps;
+          if (typeof d.min_deposit_dauntless_ui === "number") quoteState.minDepositDauntlessUi = d.min_deposit_dauntless_ui;
+
+          const metaText =
+            "Pay in $DAUNTLESS · " + fmtNum(d.lamports_per_dauntless) + " lamports/$DAUNTLESS · 1,000 = " +
+            fmtNum(d.tokens_per_1000_dauntless) + " tokens · 30% burned";
           const metaEl = document.getElementById("dauntless-quote-meta");
-          if (metaEl) {{
-            metaEl.textContent =
+          if (metaEl) metaEl.textContent = metaText;
+          const drawerMeta = document.getElementById("dauntless-drawer-meta");
+          if (drawerMeta) {{
+            drawerMeta.textContent =
               "Live quote: " + fmtNum(d.lamports_per_dauntless) + " lamports/$DAUNTLESS (" + (d.price_source || "live") +
-              ") · 1,000 $DAUNTLESS = " + fmtNum(d.tokens_per_1000_dauntless) + " tokens · min " +
-              Number(d.min_deposit_dauntless_ui || 0).toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) +
+              ") · min " + Number(d.min_deposit_dauntless_ui || 0).toLocaleString("en-US", {{ maximumFractionDigits: 2 }}) +
               " $DAUNTLESS · 30% burned on-chain";
           }}
         }}
+        updatePayPreview();
       }}
     }} catch (e) {{
       // Keep previous rendered values on transient error
     }}
   }}
+
+  initWalletStandardDiscovery();
+  renderWalletBar();
+  setTimeout(renderWalletBar, 350);
+  setTimeout(renderWalletBar, 1200);
+  updatePayPreview();
 
   refreshLive();
   refreshCreditsMeta();

@@ -16,19 +16,24 @@
 //! - `POST /v1/dispute/tile-proof`
 
 use crate::credits::{
-    compute_min_deposit_dauntless_raw, compute_tokens_per_1000_dauntless, dauntless_raw_to_ui,
-    BurnsSummaryResponse, CreditClaimError, CreditStore, DEFAULT_MIN_DEPOSIT_LAMPORTS,
-    HEADER_TOKENS_REMAINING,
+    compute_dauntless_burn_raw, compute_dauntless_tokens, compute_min_deposit_dauntless_raw,
+    compute_tokens_per_1000_dauntless, dauntless_raw_to_ui, BurnsSummaryResponse, CreditClaimError,
+    CreditStore, HolderClaimError, DEFAULT_MIN_DEPOSIT_LAMPORTS, HEADER_TOKENS_REMAINING,
+    HOLDER_CHALLENGE_TTL_SECS, HOLDER_DAILY_FREE_TOKENS, HOLDER_MIN_DAUNTLESS_RAW,
+    HOLDER_MIN_DAUNTLESS_UI,
 };
 use crate::cuda_ffi::GpuStatus;
 use crate::engine::{ComputeEngine, ModelInfo};
 use crate::landing::render_landing_html;
 use crate::solana_ops::{
-    dauntless_mint_address, derive_associated_token_address, fetch_network_nodes,
-    fetch_network_proofs, fetch_node_bond_status, BondStatusSummary, DauntlessBurnExecutor,
-    DauntlessPriceOracle, NetworkNodesResponse, NetworkProofsResponse, RpcDauntlessBurnExecutor,
+    build_unsigned_legacy_tx, dauntless_mint_address, derive_associated_token_address,
+    fetch_account_exists, fetch_latest_blockhash, fetch_network_nodes, fetch_network_proofs,
+    fetch_node_bond_status, ix_create_associated_token_account_idempotent,
+    ix_spl_token_transfer_checked, ix_system_transfer, now_unix_secs, BondStatusSummary,
+    DauntlessBalanceChecker, DauntlessBurnExecutor, DauntlessPriceOracle, NetworkNodesResponse,
+    NetworkProofsResponse, RpcDauntlessBalanceChecker, RpcDauntlessBurnExecutor, SolUsdPriceOracle,
     DAUNTLESS_BURN_BPS, DAUNTLESS_DECIMALS, DAUNTLESS_DISCOUNT_BPS, DAUNTLESS_MINT,
-    SPL_TOKEN_PROGRAM_ID,
+    DAUNTLESS_RAW_PER_UNIT, SPL_TOKEN_PROGRAM_ID,
 };
 use anyhow::{Context, Result as AnyResult};
 use axum::{
@@ -39,6 +44,7 @@ use axum::{
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose, Engine as _};
+use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -256,6 +262,15 @@ impl DemoRateLimiter {
     }
 }
 
+const HOLDER_CHALLENGE_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Clone, Debug)]
+struct HolderChallengeEntry {
+    wallet: String,
+    message: String,
+    expires_at_unix: u64,
+}
+
 pub struct AppState {
     pub config: NodeConfig,
     pub engine: ComputeEngine,
@@ -268,11 +283,14 @@ pub struct AppState {
     pub demo_rate_limiter: DemoRateLimiter,
     network_nodes_cache: RwLock<Option<CachedEntry<NetworkNodesResponse>>>,
     network_proofs_cache: RwLock<Option<CachedEntry<NetworkProofsResponse>>>,
+    holder_challenges: Mutex<HashMap<String, HolderChallengeEntry>>,
     pub credits: Arc<CreditStore>,
     pub node_address: Address,
     pub dauntless_payout_ata: Address,
     pub dauntless_price_oracle: Arc<DauntlessPriceOracle>,
+    pub sol_usd_price_oracle: Arc<SolUsdPriceOracle>,
     pub dauntless_burn_executor: Arc<dyn DauntlessBurnExecutor>,
+    pub dauntless_balance_checker: Arc<dyn DauntlessBalanceChecker>,
     pub node_bond_pda: Address,
     pub node_bond_bump: u8,
     pub started_unix: u64,
@@ -305,8 +323,11 @@ impl AppState {
             config.dauntless_lamports_per_unit_override,
             None,
         ));
+        let sol_usd_price_oracle = Arc::new(SolUsdPriceOracle::new(None, None, None));
         let dauntless_burn_executor: Arc<dyn DauntlessBurnExecutor> =
             Arc::new(RpcDauntlessBurnExecutor::new(engine.node_solana_keypair()));
+        let dauntless_balance_checker: Arc<dyn DauntlessBalanceChecker> =
+            Arc::new(RpcDauntlessBalanceChecker);
         let (node_bond_pda, node_bond_bump) = find_node_pda(&config.program_id, &node_bytes);
         let http = Client::builder()
             .timeout(Duration::from_secs(3))
@@ -346,11 +367,14 @@ impl AppState {
             demo_rate_limiter,
             network_nodes_cache: RwLock::new(None),
             network_proofs_cache: RwLock::new(None),
+            holder_challenges: Mutex::new(HashMap::new()),
             credits,
             node_address,
             dauntless_payout_ata,
             dauntless_price_oracle,
+            sol_usd_price_oracle,
             dauntless_burn_executor,
+            dauntless_balance_checker,
             node_bond_pda,
             node_bond_bump,
             started_unix,
@@ -373,6 +397,21 @@ impl AppState {
     /// Overrides the `$DAUNTLESS` price oracle (used by unit & HTTP integration tests).
     pub fn with_dauntless_price_oracle(mut self, oracle: Arc<DauntlessPriceOracle>) -> Self {
         self.dauntless_price_oracle = oracle;
+        self
+    }
+
+    /// Overrides the SOL/USD price oracle (used by unit & HTTP integration tests).
+    pub fn with_sol_usd_price_oracle(mut self, oracle: Arc<SolUsdPriceOracle>) -> Self {
+        self.sol_usd_price_oracle = oracle;
+        self
+    }
+
+    /// Overrides the `$DAUNTLESS` holder balance checker (used by unit & HTTP integration tests).
+    pub fn with_dauntless_balance_checker(
+        mut self,
+        checker: Arc<dyn DauntlessBalanceChecker>,
+    ) -> Self {
+        self.dauntless_balance_checker = checker;
         self
     }
 
@@ -425,7 +464,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/node-info", get(node_info_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/credits/quote", get(credits_quote_handler))
+        .route("/v1/credits/build-tx", post(credits_build_tx_handler))
         .route("/v1/credits/claim", post(credits_claim_handler))
+        .route("/v1/credits/holder-challenge", post(credits_holder_challenge_handler))
+        .route("/v1/credits/holder-claim", post(credits_holder_claim_handler))
         .route("/v1/credits/balance", get(credits_balance_handler))
         .route("/v1/credits/burns", get(credits_burns_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -811,7 +853,14 @@ struct CreditsQuoteResponse {
     min_deposit_sol: f64,
     min_deposit_tokens: u64,
     tokens_per_sol: u64,
+    sol_usd_price: f64,
+    sol_usd_price_source: String,
+    build_tx_endpoint: &'static str,
     claim_endpoint: &'static str,
+    holder_challenge_endpoint: &'static str,
+    holder_claim_endpoint: &'static str,
+    holder_min_dauntless_ui: u64,
+    holder_daily_free_tokens: u64,
     balance_endpoint: &'static str,
     burns_endpoint: &'static str,
     rpc_configured: bool,
@@ -828,10 +877,12 @@ async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<Credi
     let payout = state.node_address.to_string();
     let payout_ata = state.dauntless_payout_ata.to_string();
 
-    let dauntless_price = state
-        .dauntless_price_oracle
-        .quote_lamports_per_unit(&state.http)
-        .await;
+    let (dauntless_price, sol_usd_quote) = tokio::join!(
+        state
+            .dauntless_price_oracle
+            .quote_lamports_per_unit(&state.http),
+        state.sol_usd_price_oracle.quote_sol_usd(&state.http),
+    );
     let lpd = dauntless_price.lamports_per_dauntless;
     let min_dauntless_raw = compute_min_deposit_dauntless_raw(min_lamports, lpd);
     let min_dauntless_ui = dauntless_raw_to_ui(min_dauntless_raw);
@@ -872,7 +923,14 @@ async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<Credi
         min_deposit_sol: min_sol,
         min_deposit_tokens: min_tokens,
         tokens_per_sol,
+        sol_usd_price: sol_usd_quote.price_usd,
+        sol_usd_price_source: sol_usd_quote.source,
+        build_tx_endpoint: "/v1/credits/build-tx",
         claim_endpoint: "/v1/credits/claim",
+        holder_challenge_endpoint: "/v1/credits/holder-challenge",
+        holder_claim_endpoint: "/v1/credits/holder-claim",
+        holder_min_dauntless_ui: HOLDER_MIN_DAUNTLESS_UI,
+        holder_daily_free_tokens: HOLDER_DAILY_FREE_TOKENS,
         balance_endpoint: "/v1/credits/balance",
         burns_endpoint: "/v1/credits/burns",
         rpc_configured: state.config.rpc_url.is_some(),
@@ -885,6 +943,500 @@ async fn credits_quote_handler(State(state): State<Arc<AppState>>) -> Json<Credi
         ],
         dauntless,
     })
+}
+
+#[derive(Deserialize)]
+struct CreditsBuildTxRequest {
+    payer: String,
+    asset: String,
+    #[serde(default)]
+    amount_usd: Option<f64>,
+    #[serde(default)]
+    amount_lamports: Option<u64>,
+    #[serde(default)]
+    amount_dauntless_ui: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct CreditsBuildTxResponse {
+    tx_base64: String,
+    message_base64: String,
+    blockhash: String,
+    asset: String,
+    payer: String,
+    recipient: String,
+    amount_raw: String,
+    amount_display: String,
+    estimated_tokens: u64,
+    estimated_burn_ui: f64,
+    burn_bps: u16,
+    discount_bps: u16,
+    sol_usd_price: f64,
+    lamports_per_dauntless: u64,
+    payout_ata_created_in_tx: bool,
+}
+
+async fn credits_build_tx_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreditsBuildTxRequest>,
+) -> Result<Json<CreditsBuildTxResponse>, ApiError> {
+    let payer_str = req.payer.trim();
+    let payer = Address::from_str(payer_str)
+        .map_err(|_| ApiError::bad_request("invalid payer Solana base58 pubkey"))?;
+
+    let asset = req.asset.trim().to_ascii_uppercase();
+    if asset != "SOL" && asset != "DAUNTLESS" {
+        return Err(ApiError::bad_request(
+            "asset must be \"SOL\" or \"DAUNTLESS\"",
+        ));
+    }
+
+    let rpc_url = state.config.rpc_url.as_deref().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "Solana RPC is not configured on this node; transaction building unavailable",
+        )
+    })?;
+
+    let price_lamports_per_token = state.config.lamports_per_token.max(1);
+    let min_deposit_lamports = state.config.min_deposit_lamports;
+
+    let (sol_usd_quote, dauntless_price, bh_res) = tokio::join!(
+        state.sol_usd_price_oracle.quote_sol_usd(&state.http),
+        state
+            .dauntless_price_oracle
+            .quote_lamports_per_unit(&state.http),
+        fetch_latest_blockhash(&state.rpc_http, rpc_url),
+    );
+    let blockhash = bh_res
+        .map_err(|e| ApiError::bad_gateway(format!("failed to fetch recent blockhash: {e}")))?;
+    let sol_usd = sol_usd_quote.price_usd;
+    let lpd = dauntless_price.lamports_per_dauntless.max(1);
+
+    if asset == "SOL" {
+        let lamports = if let Some(override_lamports) = req.amount_lamports {
+            override_lamports
+        } else if let Some(usd) = req.amount_usd {
+            if !usd.is_finite() || usd <= 0.0 || usd > 1_000_000.0 {
+                return Err(ApiError::bad_request(
+                    "amount_usd must be a finite number between 0 and 1,000,000",
+                ));
+            }
+            ((usd / sol_usd) * 1e9).round() as u64
+        } else {
+            return Err(ApiError::bad_request(
+                "provide amount_usd or amount_lamports for SOL payment",
+            ));
+        };
+
+        if lamports < min_deposit_lamports {
+            return Err(ApiError::bad_request(format!(
+                "SOL amount too small: {lamports} lamports ({:.6} SOL), minimum deposit is {min_deposit_lamports} lamports ({:.4} SOL)",
+                lamports as f64 / 1e9,
+                min_deposit_lamports as f64 / 1e9,
+            )));
+        }
+
+        let estimated_tokens = lamports / price_lamports_per_token;
+        if estimated_tokens == 0 {
+            return Err(ApiError::bad_request(
+                "SOL deposit is below 1 compute token at current pricing",
+            ));
+        }
+
+        let ix = ix_system_transfer(payer, state.node_address, lamports);
+        let built = build_unsigned_legacy_tx(&payer, &[ix], blockhash)
+            .map_err(|e| ApiError::internal(format!("failed to build SOL transaction: {e}")))?;
+
+        let sol_ui = lamports as f64 / 1e9;
+        return Ok(Json(CreditsBuildTxResponse {
+            tx_base64: built.tx_base64,
+            message_base64: built.message_base64,
+            blockhash: blockhash.to_string(),
+            asset: "SOL".to_string(),
+            payer: payer.to_string(),
+            recipient: state.node_address.to_string(),
+            amount_raw: lamports.to_string(),
+            amount_display: format!("{sol_ui:.6} SOL"),
+            estimated_tokens,
+            estimated_burn_ui: 0.0,
+            burn_bps: 0,
+            discount_bps: 0,
+            sol_usd_price: sol_usd,
+            lamports_per_dauntless: lpd,
+            payout_ata_created_in_tx: false,
+        }));
+    }
+
+    // DAUNTLESS SPL Token path
+    let amount_raw = if let Some(ui) = req.amount_dauntless_ui {
+        if !ui.is_finite() || ui <= 0.0 || ui > 1e12 {
+            return Err(ApiError::bad_request(
+                "amount_dauntless_ui must be a finite positive number",
+            ));
+        }
+        (ui * DAUNTLESS_RAW_PER_UNIT as f64).round() as u64
+    } else if let Some(override_lamports) = req.amount_lamports {
+        if override_lamports == 0 {
+            return Err(ApiError::bad_request(
+                "amount_lamports must be greater than zero",
+            ));
+        }
+        ((u128::from(override_lamports) * u128::from(DAUNTLESS_RAW_PER_UNIT))
+            .div_ceil(u128::from(lpd)))
+        .min(u128::from(u64::MAX)) as u64
+    } else if let Some(usd) = req.amount_usd {
+        if !usd.is_finite() || usd <= 0.0 || usd > 1_000_000.0 {
+            return Err(ApiError::bad_request(
+                "amount_usd must be a finite number between 0 and 1,000,000",
+            ));
+        }
+        let usd_lamports = ((usd / sol_usd) * 1e9).round() as u64;
+        ((u128::from(usd_lamports) * u128::from(DAUNTLESS_RAW_PER_UNIT))
+            .div_ceil(u128::from(lpd)))
+        .min(u128::from(u64::MAX)) as u64
+    } else {
+        return Err(ApiError::bad_request(
+            "provide amount_usd, amount_dauntless_ui, or amount_lamports for DAUNTLESS payment",
+        ));
+    };
+
+    let min_dauntless_raw = compute_min_deposit_dauntless_raw(min_deposit_lamports, lpd);
+    if amount_raw < min_dauntless_raw {
+        return Err(ApiError::bad_request(format!(
+            "$DAUNTLESS amount too small: {:.2} $DAUNTLESS ({amount_raw} raw), minimum deposit is {:.2} $DAUNTLESS ({min_dauntless_raw} raw)",
+            dauntless_raw_to_ui(amount_raw),
+            dauntless_raw_to_ui(min_dauntless_raw),
+        )));
+    }
+
+    let burn_raw = compute_dauntless_burn_raw(amount_raw, DAUNTLESS_BURN_BPS);
+    if burn_raw == 0 {
+        return Err(ApiError::bad_request(
+            "$DAUNTLESS amount too small for non-zero 30% on-chain burn",
+        ));
+    }
+
+    let (estimated_tokens, _) = compute_dauntless_tokens(
+        amount_raw,
+        lpd,
+        price_lamports_per_token,
+        DAUNTLESS_DISCOUNT_BPS,
+    );
+    if estimated_tokens == 0 {
+        return Err(ApiError::bad_request(
+            "$DAUNTLESS amount is below 1 compute token at current pricing",
+        ));
+    }
+
+    let mint = dauntless_mint_address();
+    let (payer_ata, _) = derive_associated_token_address(&payer, &mint);
+    let payout_ata = state.dauntless_payout_ata;
+
+    let payout_ata_exists = fetch_account_exists(&state.rpc_http, rpc_url, &payout_ata)
+        .await
+        .map_err(|e| {
+            ApiError::bad_gateway(format!(
+                "failed to check node payout ATA existence on Solana RPC: {e}"
+            ))
+        })?;
+
+    let mut ixs = Vec::with_capacity(2);
+    if !payout_ata_exists {
+        ixs.push(ix_create_associated_token_account_idempotent(
+            payer,
+            payout_ata,
+            state.node_address,
+            mint,
+        ));
+    }
+    ixs.push(ix_spl_token_transfer_checked(
+        payer_ata,
+        mint,
+        payout_ata,
+        payer,
+        amount_raw,
+        DAUNTLESS_DECIMALS,
+    ));
+
+    let built = build_unsigned_legacy_tx(&payer, &ixs, blockhash)
+        .map_err(|e| ApiError::internal(format!("failed to build DAUNTLESS transaction: {e}")))?;
+
+    let amount_ui = dauntless_raw_to_ui(amount_raw);
+    let burn_ui = (dauntless_raw_to_ui(burn_raw) * 100.0).round() / 100.0;
+
+    Ok(Json(CreditsBuildTxResponse {
+        tx_base64: built.tx_base64,
+        message_base64: built.message_base64,
+        blockhash: blockhash.to_string(),
+        asset: "DAUNTLESS".to_string(),
+        payer: payer.to_string(),
+        recipient: payout_ata.to_string(),
+        amount_raw: amount_raw.to_string(),
+        amount_display: format!("{amount_ui:.2} $DAUNTLESS"),
+        estimated_tokens,
+        estimated_burn_ui: burn_ui,
+        burn_bps: DAUNTLESS_BURN_BPS,
+        discount_bps: DAUNTLESS_DISCOUNT_BPS,
+        sol_usd_price: sol_usd,
+        lamports_per_dauntless: lpd,
+        payout_ata_created_in_tx: !payout_ata_exists,
+    }))
+}
+
+#[derive(Deserialize)]
+struct HolderChallengeRequest {
+    wallet: String,
+}
+
+#[derive(Serialize)]
+struct HolderChallengeResponse {
+    nonce: String,
+    message: String,
+    expires_at_unix: u64,
+    min_hold_dauntless: u64,
+    daily_free_tokens: u64,
+}
+
+async fn credits_holder_challenge_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HolderChallengeRequest>,
+) -> Result<Json<HolderChallengeResponse>, ApiError> {
+    let wallet_addr = Address::from_str(req.wallet.trim())
+        .map_err(|_| ApiError::bad_request("invalid wallet Solana base58 pubkey"))?;
+    let canonical_wallet = wallet_addr.to_string();
+
+    let mut nonce_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+
+    let now = now_unix_secs();
+    let expires_at_unix = now.saturating_add(HOLDER_CHALLENGE_TTL_SECS);
+    let message = format!(
+        "Dauntless Compute Free Holder Key\nWallet: {canonical_wallet}\nNonce: {nonce}\nExpires: {expires_at_unix}\nClaim: {HOLDER_DAILY_FREE_TOKENS} free compute tokens/24h (requires >= {HOLDER_MIN_DAUNTLESS_UI} $DAUNTLESS)"
+    );
+
+    {
+        let mut map = state
+            .holder_challenges
+            .lock()
+            .expect("holder_challenges mutex poisoned");
+        map.retain(|_, v| v.expires_at_unix > now);
+        if map.len() >= HOLDER_CHALLENGE_MAX_ENTRIES {
+            // Evict oldest expiring entry to bound memory safely.
+            if let Some(oldest_k) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            }
+        }
+        map.insert(
+            nonce.clone(),
+            HolderChallengeEntry {
+                wallet: canonical_wallet,
+                message: message.clone(),
+                expires_at_unix,
+            },
+        );
+    }
+
+    Ok(Json(HolderChallengeResponse {
+        nonce,
+        message,
+        expires_at_unix,
+        min_hold_dauntless: HOLDER_MIN_DAUNTLESS_UI,
+        daily_free_tokens: HOLDER_DAILY_FREE_TOKENS,
+    }))
+}
+
+#[derive(Deserialize)]
+struct HolderClaimRequest {
+    wallet: String,
+    nonce: String,
+    #[serde(default)]
+    signature_base64: Option<String>,
+    #[serde(default)]
+    signature_base58: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+fn verify_ed25519_holder_signature(
+    verifying_key: &VerifyingKey,
+    message: &[u8],
+    sig_str: &str,
+) -> bool {
+    let trimmed = sig_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let mut candidates: Vec<[u8; 64]> = Vec::with_capacity(2);
+    for bytes in [
+        general_purpose::STANDARD.decode(trimmed),
+        general_purpose::STANDARD_NO_PAD.decode(trimmed),
+        general_purpose::URL_SAFE.decode(trimmed),
+        general_purpose::URL_SAFE_NO_PAD.decode(trimmed),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(arr) = <[u8; 64]>::try_from(bytes.as_slice()) {
+            if !candidates.contains(&arr) {
+                candidates.push(arr);
+            }
+            break;
+        }
+    }
+    if let Ok(bytes) = bs58::decode(trimmed).into_vec() {
+        if let Ok(arr) = <[u8; 64]>::try_from(bytes.as_slice()) {
+            if !candidates.contains(&arr) {
+                candidates.push(arr);
+            }
+        }
+    }
+
+    for arr in candidates {
+        let sig = DalekSignature::from_bytes(&arr);
+        if verifying_key.verify_strict(message, &sig).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn credits_holder_claim_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HolderClaimRequest>,
+) -> Result<Json<crate::credits::HolderClaimOutcome>, ApiError> {
+    let wallet_addr = Address::from_str(req.wallet.trim())
+        .map_err(|_| ApiError::bad_request("invalid wallet Solana base58 pubkey"))?;
+    let canonical_wallet = wallet_addr.to_string();
+    let nonce_trimmed = req.nonce.trim();
+    if nonce_trimmed.is_empty() {
+        return Err(ApiError::bad_request("nonce must not be empty"));
+    }
+
+    let now = now_unix_secs();
+    let challenge = {
+        let mut map = state
+            .holder_challenges
+            .lock()
+            .expect("holder_challenges mutex poisoned");
+        map.retain(|_, v| v.expires_at_unix > now);
+        map.remove(nonce_trimmed)
+    };
+
+    let Some(entry) = challenge else {
+        return Err(ApiError::bad_request(
+            "unknown, expired, or already-used challenge nonce; request a new challenge",
+        ));
+    };
+    if entry.expires_at_unix <= now {
+        return Err(ApiError::bad_request(
+            "challenge nonce has expired; request a new challenge",
+        ));
+    }
+    if entry.wallet != canonical_wallet {
+        return Err(ApiError::bad_request(
+            "wallet does not match challenge nonce",
+        ));
+    }
+
+    let verifying_key = VerifyingKey::from_bytes(wallet_addr.as_array())
+        .map_err(|_| ApiError::bad_request("wallet pubkey is not a valid Ed25519 verifying key"))?;
+
+    let sig_raw = req
+        .signature_base64
+        .as_deref()
+        .or(req.signature_base58.as_deref())
+        .or(req.signature.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::unauthorized("missing signature_base64 (or base58 signature)")
+        })?;
+
+    if !verify_ed25519_holder_signature(&verifying_key, entry.message.as_bytes(), sig_raw) {
+        return Err(ApiError::unauthorized(
+            "invalid Ed25519 signature over holder challenge message",
+        ));
+    }
+
+    let mint = dauntless_mint_address();
+    let balance_raw = state
+        .dauntless_balance_checker
+        .fetch_token_balance_raw(
+            &state.rpc_http,
+            state.config.rpc_url.as_deref(),
+            &wallet_addr,
+            &mint,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if state.config.rpc_url.is_none() && msg.contains("not configured") {
+                ApiError::service_unavailable(
+                    "Solana RPC is not configured on this node; holder verification unavailable",
+                )
+            } else {
+                ApiError::bad_gateway(format!(
+                    "failed to query $DAUNTLESS token balance on Solana RPC: {msg}"
+                ))
+            }
+        })?;
+
+    if balance_raw < HOLDER_MIN_DAUNTLESS_RAW {
+        let held_ui = dauntless_raw_to_ui(balance_raw);
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            body: json!({
+                "error": format!(
+                    "Insufficient $DAUNTLESS balance: wallet holds {held_ui:.2} $DAUNTLESS, requires at least {HOLDER_MIN_DAUNTLESS_UI} $DAUNTLESS"
+                ),
+                "wallet": canonical_wallet,
+                "dauntless_balance_raw": balance_raw,
+                "dauntless_balance_ui": held_ui,
+                "required_dauntless_ui": HOLDER_MIN_DAUNTLESS_UI,
+                "required_dauntless_raw": HOLDER_MIN_DAUNTLESS_RAW,
+            }),
+        });
+    }
+
+    let outcome = state
+        .credits
+        .claim_holder_tokens(&canonical_wallet, balance_raw, req.api_key.as_deref())
+        .map_err(|err| match err {
+            HolderClaimError::TooManyRequests {
+                retry_after_secs,
+                next_refresh_unix,
+            } => ApiError {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                body: json!({
+                    "error": format!(
+                        "Holder daily allowance already claimed within the last 24h; retry in {retry_after_secs}s"
+                    ),
+                    "retry_after_secs": retry_after_secs,
+                    "next_refresh_unix": next_refresh_unix,
+                }),
+            },
+            HolderClaimError::NotFound(m) => ApiError::not_found(m),
+            HolderClaimError::Internal(m) => ApiError::internal(m),
+        })?;
+
+    info!(
+        wallet = %outcome.wallet,
+        dauntless_balance_raw = outcome.dauntless_balance_raw,
+        tokens_added = outcome.tokens_added,
+        tokens_remaining = outcome.tokens_remaining,
+        next_refresh_unix = outcome.next_refresh_unix,
+        "issued free daily $DAUNTLESS holder compute tokens"
+    );
+
+    Ok(Json(outcome))
 }
 
 #[derive(Deserialize)]

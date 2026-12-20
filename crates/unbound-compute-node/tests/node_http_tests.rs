@@ -32,9 +32,10 @@ use unbound_compute_node::{
         DEFAULT_LLAMA_MODEL, DEFAULT_MAX_CHAT_TOKENS, DEFAULT_MAX_CONCURRENT_CHAT,
     },
     solana_ops::{
-        dauntless_mint_address, derive_associated_token_address, keypair_to_signing_key, BoxFuture,
-        DauntlessBurnExecutor, DauntlessPriceOracle, DAUNTLESS_BURN_BPS, DAUNTLESS_DECIMALS,
-        DAUNTLESS_DISCOUNT_BPS, DAUNTLESS_MINT, SPL_TOKEN_PROGRAM_ID,
+        dauntless_mint_address, derive_associated_token_address, keypair_to_signing_key,
+        spl_ata_program_address, spl_token_program_address, system_program_address, BoxFuture,
+        DauntlessBurnExecutor, DauntlessPriceOracle, SolUsdPriceOracle, DAUNTLESS_BURN_BPS,
+        DAUNTLESS_DECIMALS, DAUNTLESS_DISCOUNT_BPS, DAUNTLESS_MINT, SPL_TOKEN_PROGRAM_ID,
     },
 };
 
@@ -46,6 +47,7 @@ struct TestServerOpts {
     min_deposit_lamports: u64,
     dauntless_lamports_per_unit_override: Option<u64>,
     dauntless_dexscreener_url: Option<String>,
+    sol_usd_override: Option<f64>,
     burn_executor: Option<Arc<dyn DauntlessBurnExecutor>>,
     credits_file: Option<PathBuf>,
     max_concurrent_chat: usize,
@@ -66,6 +68,7 @@ impl Default for TestServerOpts {
             min_deposit_lamports: DEFAULT_MIN_DEPOSIT_LAMPORTS,
             dauntless_lamports_per_unit_override: Some(600),
             dauntless_dexscreener_url: None,
+            sol_usd_override: Some(60.0),
             burn_executor: None,
             credits_file: None,
             max_concurrent_chat: DEFAULT_MAX_CONCURRENT_CHAT,
@@ -115,6 +118,13 @@ async fn spawn_test_server_with_opts(
         state_raw = state_raw.with_dauntless_price_oracle(Arc::new(DauntlessPriceOracle::new(
             opts.dauntless_lamports_per_unit_override,
             Some(dex_url),
+        )));
+    }
+    if let Some(sol_usd) = opts.sol_usd_override {
+        state_raw = state_raw.with_sol_usd_price_oracle(Arc::new(SolUsdPriceOracle::new(
+            Some(sol_usd),
+            None,
+            None,
         )));
     }
     if let Some(executor) = opts.burn_executor {
@@ -2834,6 +2844,567 @@ async fn dauntless_spl_claim_30pct_burn_20pct_discount_rollback_replay_and_publi
     let reopened_burns = reopened.burns_summary();
     assert_eq!(reopened_burns.total_dauntless_burned_raw, 600_000_000);
     assert_eq!(reopened_burns.total_dauntless_purchases, 2);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn credits_build_tx_builds_canonical_sol_and_dauntless_unsigned_transactions() {
+    use solana_hash::Hash;
+    use solana_message::VersionedMessage;
+    use solana_signature::Signature;
+    use solana_transaction::versioned::VersionedTransaction;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let node_kp = Keypair::new();
+    let payout_owner = node_kp.pubkey();
+    let mint = dauntless_mint_address();
+    let (payout_ata, _) = derive_associated_token_address(&payout_owner, &mint);
+    let payout_ata_str = payout_ata.to_string();
+    let blockhash = Hash::new_from_array([0x5Au8; 32]);
+    let blockhash_str = blockhash.to_string();
+
+    let ata_exists = Arc::new(AtomicBool::new(false));
+    let ata_exists_srv = Arc::clone(&ata_exists);
+    let bh_srv = blockhash_str.clone();
+    let ata_srv = payout_ata_str.clone();
+
+    let rpc_app = AxumRouter::new().route(
+        "/",
+        axum_post(move |AxumJson(body): AxumJson<Value>| {
+            let ata_exists_flag = Arc::clone(&ata_exists_srv);
+            let bh = bh_srv.clone();
+            let ata_expected = ata_srv.clone();
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "getLatestBlockhash" => AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "context": { "slot": 360000000u64 },
+                            "value": { "blockhash": bh, "lastValidBlockHeight": 320000000u64 }
+                        }
+                    })),
+                    "getAccountInfo" => {
+                        let req_addr = body.pointer("/params/0").and_then(Value::as_str).unwrap_or("");
+                        let val = if req_addr == ata_expected && ata_exists_flag.load(Ordering::SeqCst) {
+                            json!({
+                                "data": ["", "base64"],
+                                "executable": false,
+                                "lamports": 2039280u64,
+                                "owner": SPL_TOKEN_PROGRAM_ID,
+                                "rentEpoch": 0u64
+                            })
+                        } else {
+                            Value::Null
+                        };
+                        AxumJson(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "context": { "slot": 360000000u64 }, "value": val }
+                        }))
+                    }
+                    _ => AxumJson(json!({ "jsonrpc": "2.0", "id": 1, "result": null })),
+                }
+            }
+        }),
+    );
+
+    let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(rpc_listener, rpc_app).await.unwrap();
+    });
+
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        node_kp: Some(node_kp),
+        rpc_url: Some(format!("http://{rpc_addr}")),
+        lamports_per_token: 10,
+        min_deposit_lamports: 10_000_000, // 0.01 SOL
+        dauntless_lamports_per_unit_override: Some(600),
+        sol_usd_override: Some(60.0),
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let http = Client::new();
+    let payer_kp = Keypair::new();
+    let payer = payer_kp.pubkey();
+    let (payer_ata, _) = derive_associated_token_address(&payer, &mint);
+
+    // 1. Invalid payer & below-minimum deposit rejected with 400
+    let bad_payer = http
+        .post(format!("{base}/v1/credits/build-tx"))
+        .json(&json!({ "payer": "not-a-pubkey", "asset": "SOL", "amount_usd": 5.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_payer.status(), 400);
+
+    let too_small = http
+        .post(format!("{base}/v1/credits/build-tx"))
+        .json(&json!({ "payer": payer.to_string(), "asset": "SOL", "amount_lamports": 1_000_000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_small.status(), 400);
+
+    // 2. SOL transfer ($5.0 @ $60/SOL = 83_333_333 lamports)
+    let sol_resp = http
+        .post(format!("{base}/v1/credits/build-tx"))
+        .json(&json!({ "payer": payer.to_string(), "asset": "SOL", "amount_usd": 5.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sol_resp.status(), 200);
+    let sol_body: Value = sol_resp.json().await.unwrap();
+    assert_eq!(sol_body["asset"], "SOL");
+    assert_eq!(sol_body["payer"], payer.to_string());
+    assert_eq!(sol_body["recipient"], payout_owner.to_string());
+    assert_eq!(sol_body["blockhash"], blockhash_str);
+    assert_eq!(sol_body["amount_raw"], "83333333");
+    assert_eq!(sol_body["estimated_tokens"], 8_333_333);
+    assert_eq!(sol_body["estimated_burn_ui"], 0.0);
+    assert_eq!(sol_body["payout_ata_created_in_tx"], false);
+
+    let sol_tx_bytes = general_purpose::STANDARD
+        .decode(sol_body["tx_base64"].as_str().unwrap())
+        .unwrap();
+    let sol_msg_bytes = general_purpose::STANDARD
+        .decode(sol_body["message_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(sol_tx_bytes[0], 1u8);
+    assert_eq!(&sol_tx_bytes[1..65], &[0u8; 64]);
+    assert_eq!(&sol_tx_bytes[65..], sol_msg_bytes.as_slice());
+
+    let sol_tx: VersionedTransaction = wincode::deserialize(&sol_tx_bytes).unwrap();
+    assert_eq!(sol_tx.signatures, vec![Signature::default()]);
+    let VersionedMessage::Legacy(sol_msg) = sol_tx.message else {
+        panic!("expected legacy message");
+    };
+    assert_eq!(sol_msg.recent_blockhash, blockhash);
+    assert_eq!(sol_msg.instructions.len(), 1);
+    let sol_ci = &sol_msg.instructions[0];
+    assert_eq!(
+        sol_msg.account_keys[usize::from(sol_ci.program_id_index)],
+        system_program_address()
+    );
+    assert_eq!(&sol_ci.data[0..4], &[0x02, 0x00, 0x00, 0x00]);
+    assert_eq!(&sol_ci.data[4..12], &83_333_333u64.to_le_bytes());
+    assert_eq!(sol_msg.account_keys[usize::from(sol_ci.accounts[0])], payer);
+    assert_eq!(
+        sol_msg.account_keys[usize::from(sol_ci.accounts[1])],
+        payout_owner
+    );
+
+    // 3. DAUNTLESS when payout_ata does NOT exist -> prepends CreateIdempotent + TransferChecked
+    let dnt_resp = http
+        .post(format!("{base}/v1/credits/build-tx"))
+        .json(&json!({ "payer": payer.to_string(), "asset": "DAUNTLESS", "amount_usd": 5.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dnt_resp.status(), 200);
+    let dnt_body: Value = dnt_resp.json().await.unwrap();
+    assert_eq!(dnt_body["asset"], "DAUNTLESS");
+    assert_eq!(dnt_body["payer"], payer.to_string());
+    assert_eq!(dnt_body["recipient"], payout_ata_str);
+    assert_eq!(dnt_body["burn_bps"], 3000);
+    assert_eq!(dnt_body["discount_bps"], 2000);
+    assert_eq!(dnt_body["estimated_tokens"], 10_416_666);
+    assert_eq!(dnt_body["estimated_burn_ui"], 41666.67);
+    assert_eq!(dnt_body["payout_ata_created_in_tx"], true);
+    let expected_raw: u64 = dnt_body["amount_raw"].as_str().unwrap().parse().unwrap();
+    assert_eq!(expected_raw, 138_888_888_334);
+
+    let dnt_tx_bytes = general_purpose::STANDARD
+        .decode(dnt_body["tx_base64"].as_str().unwrap())
+        .unwrap();
+    let dnt_msg_bytes = general_purpose::STANDARD
+        .decode(dnt_body["message_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(dnt_tx_bytes[0], 1u8);
+    assert_eq!(&dnt_tx_bytes[1..65], &[0u8; 64]);
+    assert_eq!(&dnt_tx_bytes[65..], dnt_msg_bytes.as_slice());
+
+    let dnt_tx: VersionedTransaction = wincode::deserialize(&dnt_tx_bytes).unwrap();
+    let VersionedMessage::Legacy(dnt_msg) = dnt_tx.message else {
+        panic!("expected legacy message");
+    };
+    assert_eq!(dnt_msg.instructions.len(), 2);
+
+    // ix 0: CreateAssociatedTokenAccountIdempotent
+    let ci0 = &dnt_msg.instructions[0];
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci0.program_id_index)],
+        spl_ata_program_address()
+    );
+    assert_eq!(ci0.data, vec![1u8]);
+    assert_eq!(ci0.accounts.len(), 6);
+    assert_eq!(dnt_msg.account_keys[usize::from(ci0.accounts[0])], payer);
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci0.accounts[1])],
+        payout_ata
+    );
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci0.accounts[2])],
+        payout_owner
+    );
+    assert_eq!(dnt_msg.account_keys[usize::from(ci0.accounts[3])], mint);
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci0.accounts[4])],
+        system_program_address()
+    );
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci0.accounts[5])],
+        spl_token_program_address()
+    );
+
+    // ix 1: SPL Token TransferChecked (opcode 12, LE u64, 6 decimals)
+    let ci1 = &dnt_msg.instructions[1];
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci1.program_id_index)],
+        spl_token_program_address()
+    );
+    assert_eq!(ci1.data.len(), 10);
+    assert_eq!(ci1.data[0], 12u8);
+    assert_eq!(&ci1.data[1..9], &expected_raw.to_le_bytes());
+    assert_eq!(ci1.data[9], 6u8);
+    assert_eq!(ci1.accounts.len(), 4);
+    assert_eq!(dnt_msg.account_keys[usize::from(ci1.accounts[0])], payer_ata);
+    assert_eq!(dnt_msg.account_keys[usize::from(ci1.accounts[1])], mint);
+    assert_eq!(
+        dnt_msg.account_keys[usize::from(ci1.accounts[2])],
+        payout_ata
+    );
+    assert_eq!(dnt_msg.account_keys[usize::from(ci1.accounts[3])], payer);
+
+    // 4. DAUNTLESS when payout_ata ALREADY exists -> omits ATA create (1 ix only) + amount_dauntless_ui override
+    ata_exists.store(true, Ordering::SeqCst);
+    let dnt_exists_resp = http
+        .post(format!("{base}/v1/credits/build-tx"))
+        .json(&json!({
+            "payer": payer.to_string(),
+            "asset": "DAUNTLESS",
+            "amount_dauntless_ui": 50_000.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dnt_exists_resp.status(), 200);
+    let dnt_exists_body: Value = dnt_exists_resp.json().await.unwrap();
+    assert_eq!(dnt_exists_body["payout_ata_created_in_tx"], false);
+    assert_eq!(dnt_exists_body["amount_raw"], "50000000000");
+
+    let tx2_bytes = general_purpose::STANDARD
+        .decode(dnt_exists_body["tx_base64"].as_str().unwrap())
+        .unwrap();
+    let tx2: VersionedTransaction = wincode::deserialize(&tx2_bytes).unwrap();
+    let VersionedMessage::Legacy(msg2) = tx2.message else {
+        panic!("expected legacy message");
+    };
+    assert_eq!(msg2.instructions.len(), 1);
+    assert_eq!(
+        msg2.account_keys[usize::from(msg2.instructions[0].program_id_index)],
+        spl_token_program_address()
+    );
+    assert_eq!(msg2.instructions[0].data[0], 12u8);
+    assert_eq!(&msg2.instructions[0].data[1..9], &50_000_000_000u64.to_le_bytes());
+    assert_eq!(msg2.instructions[0].data[9], 6u8);
+}
+
+#[tokio::test]
+async fn credits_holder_challenge_and_claim_ed25519_balance_cooldown_and_chat_auth() {
+    use ed25519_dalek::Signer as _;
+    use std::collections::HashMap;
+
+    let rich_kp = Keypair::new();
+    let poor_kp = Keypair::new();
+    let exact_b58_kp = Keypair::new();
+
+    let rich_wallet = rich_kp.pubkey().to_string();
+    let poor_wallet = poor_kp.pubkey().to_string();
+    let exact_b58_wallet = exact_b58_kp.pubkey().to_string();
+
+    // Mock Solana RPC answering getTokenAccountsByOwner
+    let mut balances: HashMap<String, Vec<u64>> = HashMap::new();
+    // Split across two token accounts totaling 1,500,000 $DAUNTLESS
+    balances.insert(rich_wallet.clone(), vec![600_000_000_000, 900_000_000_000]);
+    // 999,999 $DAUNTLESS (just below 1M threshold)
+    balances.insert(poor_wallet.clone(), vec![999_999_000_000]);
+    // Exact 1,000,000 $DAUNTLESS threshold
+    balances.insert(exact_b58_wallet.clone(), vec![1_000_000_000_000]);
+    let balances = Arc::new(balances);
+
+    let rpc_app = AxumRouter::new().route(
+        "/",
+        axum_post(move |AxumJson(body): AxumJson<Value>| {
+            let bal_map = Arc::clone(&balances);
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "getTokenAccountsByOwner" {
+                    let owner = body.pointer("/params/0").and_then(Value::as_str).unwrap_or("");
+                    let mint = body
+                        .pointer("/params/1/mint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    assert_eq!(mint, DAUNTLESS_MINT);
+                    let entries: Vec<Value> = bal_map
+                        .get(owner)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|amt| {
+                            json!({
+                                "pubkey": Address::new_unique().to_string(),
+                                "account": {
+                                    "data": {
+                                        "parsed": {
+                                            "info": {
+                                                "mint": DAUNTLESS_MINT,
+                                                "owner": owner,
+                                                "tokenAmount": {
+                                                    "amount": amt.to_string(),
+                                                    "decimals": 6
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    return AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "context": { "slot": 360000001u64 }, "value": entries }
+                    }));
+                }
+                AxumJson(json!({ "jsonrpc": "2.0", "id": 1, "result": null }))
+            }
+        }),
+    );
+
+    let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(rpc_listener, rpc_app).await.unwrap();
+    });
+
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "dauntless_holder_http_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let credits_path = tmp_dir.join("credits.json");
+
+    let (base, _, _, _) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        rpc_url: Some(format!("http://{rpc_addr}")),
+        credits_file: Some(credits_path.clone()),
+        require_payment: true,
+        ..TestServerOpts::default()
+    })
+    .await;
+
+    let http = Client::new();
+
+    // Helper to fetch a fresh challenge
+    let get_challenge = |wallet: &str| {
+        let http = http.clone();
+        let url = format!("{base}/v1/credits/holder-challenge");
+        let w = wallet.to_string();
+        async move {
+            let resp = http
+                .post(url)
+                .json(&json!({ "wallet": w }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+
+    // 1. Invalid signature -> 401
+    let ch1 = get_challenge(&rich_wallet).await;
+    assert_eq!(ch1["nonce"].as_str().unwrap().len(), 32);
+    assert_eq!(ch1["min_hold_dauntless"], 1_000_000);
+    assert_eq!(ch1["daily_free_tokens"], 100_000);
+    let bad_sig_b64 = general_purpose::STANDARD.encode([0x11u8; 64]);
+    let resp_bad_sig = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": rich_wallet,
+            "nonce": ch1["nonce"],
+            "signature_base64": bad_sig_b64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_sig.status(), 401);
+
+    // 2. Nonce replay (ch1 nonce already consumed!) -> 400
+    let rich_sk = keypair_to_signing_key(&rich_kp);
+    let valid_sig_on_ch1 = rich_sk.sign(ch1["message"].as_str().unwrap().as_bytes());
+    let resp_replay = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": rich_wallet,
+            "nonce": ch1["nonce"],
+            "signature_base64": general_purpose::STANDARD.encode(valid_sig_on_ch1.to_bytes())
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_replay.status(), 400);
+
+    // 3. Mismatched wallet for nonce -> 400
+    let ch_mismatch = get_challenge(&rich_wallet).await;
+    let resp_mismatch = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": poor_wallet,
+            "nonce": ch_mismatch["nonce"],
+            "signature_base64": bad_sig_b64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_mismatch.status(), 400);
+
+    // 4. Below 1,000,000 $DAUNTLESS -> 403 with exact balance held & required
+    let ch_poor = get_challenge(&poor_wallet).await;
+    let poor_sk = keypair_to_signing_key(&poor_kp);
+    let poor_sig = poor_sk.sign(ch_poor["message"].as_str().unwrap().as_bytes());
+    let resp_poor = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": poor_wallet,
+            "nonce": ch_poor["nonce"],
+            "signature_base64": general_purpose::STANDARD.encode(poor_sig.to_bytes())
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_poor.status(), 403);
+    let poor_body: Value = resp_poor.json().await.unwrap();
+    assert_eq!(poor_body["dauntless_balance_ui"], 999_999.0);
+    assert_eq!(poor_body["required_dauntless_ui"], 1_000_000);
+
+    // 5. Valid >= 1M $DAUNTLESS holder claim (base64 sig) -> 200 + 100,000 free tokens!
+    let ch_rich = get_challenge(&rich_wallet).await;
+    let rich_sig = rich_sk.sign(ch_rich["message"].as_str().unwrap().as_bytes());
+    let resp_ok = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": rich_wallet,
+            "nonce": ch_rich["nonce"],
+            "signature_base64": general_purpose::STANDARD.encode(rich_sig.to_bytes())
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), 200);
+    let ok_body: Value = resp_ok.json().await.unwrap();
+    let holder_key = ok_body["api_key"].as_str().unwrap().to_string();
+    assert!(holder_key.starts_with("dnt_"));
+    assert_eq!(ok_body["wallet"], rich_wallet);
+    assert_eq!(ok_body["dauntless_balance_ui"], 1_500_000.0);
+    assert_eq!(ok_body["tokens_added"], 100_000);
+    assert_eq!(ok_body["tokens_remaining"], 100_000);
+    assert!(ok_body["next_refresh_unix"].as_u64().unwrap() > 0);
+
+    // 6. Repeat claim within 24h cooldown -> 429 with retry_after_secs
+    let ch_rich_2 = get_challenge(&rich_wallet).await;
+    let rich_sig_2 = rich_sk.sign(ch_rich_2["message"].as_str().unwrap().as_bytes());
+    let resp_429 = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": rich_wallet,
+            "nonce": ch_rich_2["nonce"],
+            "signature_base64": general_purpose::STANDARD.encode(rich_sig_2.to_bytes())
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_429.status(), 429);
+    let body_429: Value = resp_429.json().await.unwrap();
+    assert!(body_429["retry_after_secs"].as_u64().unwrap() > 80_000);
+
+    // 7. Base58 signature accepted cleanly for exact 1M $DAUNTLESS boundary wallet
+    let ch_b58 = get_challenge(&exact_b58_wallet).await;
+    let b58_sk = keypair_to_signing_key(&exact_b58_kp);
+    let b58_sig = b58_sk.sign(ch_b58["message"].as_str().unwrap().as_bytes());
+    let resp_b58 = http
+        .post(format!("{base}/v1/credits/holder-claim"))
+        .json(&json!({
+            "wallet": exact_b58_wallet,
+            "nonce": ch_b58["nonce"],
+            "signature_base64": bs58::encode(b58_sig.to_bytes()).into_string()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b58.status(), 200);
+    let b58_body: Value = resp_b58.json().await.unwrap();
+    assert_eq!(b58_body["tokens_added"], 100_000);
+
+    // 8. Issued holder dnt_... key works immediately on POST /v1/chat/completions!
+    let chat_resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {holder_key}"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Free holder inference!"}],
+            "max_tokens": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), 200);
+    let rem_hdr = chat_resp
+        .headers()
+        .get("x-dauntless-tokens-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap();
+    assert!(rem_hdr < 100_000);
+
+    // 9. credits.json stores holder_claims[wallet] with ONLY last_claim_unix + key_hash (NO plaintext key!)
+    let disk_raw = std::fs::read_to_string(&credits_path).unwrap();
+    assert!(!disk_raw.contains(&holder_key));
+    let disk_json: Value = serde_json::from_str(&disk_raw).unwrap();
+    let rec = &disk_json["holder_claims"][&rich_wallet];
+    assert_eq!(
+        rec["key_hash"].as_str().unwrap(),
+        unbound_compute_node::credits::hash_api_key(&holder_key)
+    );
+    assert!(rec["last_claim_unix"].as_u64().unwrap() > 0);
+
+    // 10. Landing page HTML includes 1-click wallet pay, $2/$5/$10/$25 presets, Holder Key tab, and collapsed drawer
+    let html = http
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("wallet-standard:register-wallet"));
+    assert!(html.contains("1-Click Buy Credits"));
+    assert!(html.contains("Free $DAUNTLESS Holder Key"));
+    assert!(html.contains("data-usd=\"2\""));
+    assert!(html.contains("data-usd=\"5\""));
+    assert!(html.contains("data-usd=\"10\""));
+    assert!(html.contains("data-usd=\"25\""));
+    assert!(html.contains("/v1/credits/build-tx"));
+    assert!(html.contains("/v1/credits/holder-challenge"));
+    assert!(html.contains("/v1/credits/holder-claim"));
+    assert!(html.contains("<details class=\"manual-drawer\""));
+    assert!(!html.contains("<script src="));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

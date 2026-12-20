@@ -12,6 +12,7 @@ use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_message::{Message as LegacyMessage, VersionedMessage};
+use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
 use std::future::Future;
@@ -48,12 +49,20 @@ pub const PINNED_ARK0001_FINALIZE_TX: &str =
 pub const DAUNTLESS_MINT: &str = "EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa";
 pub const DAUNTLESS_DECIMALS: u8 = 6;
 pub const DAUNTLESS_RAW_PER_UNIT: u64 = 1_000_000;
+/// Standard Solana System Program ID (`11111111111111111111111111111111`).
+pub const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
+/// Wrapped SOL mint address (used for DexScreener SOL/USD spot lookup).
+pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
 /// Standard Solana SPL Token program ID.
 pub const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 /// Standard Solana Associated Token Account (ATA) program ID.
 pub const SPL_ATA_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 /// SPL Token `Burn` instruction opcode (`8u8` + little-endian `u64` amount).
 pub const SPL_TOKEN_IX_BURN: u8 = 8;
+/// SPL Token `TransferChecked` instruction opcode (`12u8` + LE `u64` amount + `u8` decimals).
+pub const SPL_TOKEN_IX_TRANSFER_CHECKED: u8 = 12;
+/// SPL ATA `CreateIdempotent` instruction opcode (`1u8`).
+pub const SPL_ATA_IX_CREATE_IDEMPOTENT: u8 = 1;
 /// Percentage of every `$DAUNTLESS` compute purchase permanently burned on-chain (30.00%).
 pub const DAUNTLESS_BURN_BPS: u16 = 3_000;
 /// Discount granted when paying in `$DAUNTLESS` vs SOL (20.00% off = 1.25x compute tokens).
@@ -61,14 +70,31 @@ pub const DAUNTLESS_DISCOUNT_BPS: u16 = 2_000;
 /// Live DexScreener token pairs endpoint for `$DAUNTLESS`.
 pub const DEXSCREENER_DAUNTLESS_URL: &str =
     "https://api.dexscreener.com/latest/dex/tokens/EjHFefFvbHHt8Fzq4DnTtMLQeXCWCkybkVS5m6DWUKYa";
+/// Live DexScreener token pairs endpoint for Wrapped SOL (SOL/USD lookup).
+pub const DEXSCREENER_SOL_URL: &str =
+    "https://api.dexscreener.com/latest/dex/tokens/So11111111111111111111111111111111111111112";
+/// Live CoinGecko simple price endpoint for SOL/USD fallback.
+pub const COINGECKO_SOL_URL: &str =
+    "https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd";
 /// Cache TTL for live DexScreener `$DAUNTLESS` price quote.
 pub const DAUNTLESS_PRICE_CACHE_TTL_SECS: u64 = 60;
+/// Cache TTL for live SOL/USD spot price quote.
+pub const SOL_USD_PRICE_CACHE_TTL_SECS: u64 = 60;
+/// Safe fallback SOL/USD price if live price feeds are unreachable.
+pub const DEFAULT_SOL_USD_PRICE: f64 = 60.0;
+pub const MIN_SOL_USD_PRICE: f64 = 1.0;
+pub const MAX_SOL_USD_PRICE: f64 = 100_000.0;
 /// Sanity clamp lower bound: `1e-9` SOL per 1.0 `$DAUNTLESS` (1 lamport).
 pub const MIN_DAUNTLESS_LAMPORTS_PER_UNIT: u64 = 1;
 /// Sanity clamp upper bound: `1e-2` SOL per 1.0 `$DAUNTLESS` (10,000,000 lamports).
 pub const MAX_DAUNTLESS_LAMPORTS_PER_UNIT: u64 = 10_000_000;
 /// Safe fallback price (lamports per 1.0 `$DAUNTLESS`) if DexScreener is unreachable.
 pub const DEFAULT_DAUNTLESS_LAMPORTS_PER_UNIT: u64 = 600;
+
+/// Returns the Solana System Program `Address` (`11111111111111111111111111111111`).
+pub fn system_program_address() -> Address {
+    Address::new_from_array([0u8; 32])
+}
 
 /// Returns the parsed `$DAUNTLESS` SPL Mint `Address`.
 pub fn dauntless_mint_address() -> Address {
@@ -96,6 +122,113 @@ pub fn derive_associated_token_address(owner: &Address, mint: &Address) -> (Addr
     )
 }
 
+/// Builds a canonical `SystemProgram::Transfer` instruction
+/// (`[0x02, 0x00, 0x00, 0x00]` + little-endian `u64` lamports).
+/// Accounts: `[payer (writable, signer), recipient (writable)]`.
+pub fn ix_system_transfer(payer: Address, recipient: Address, lamports: u64) -> Instruction {
+    let mut data = Vec::with_capacity(12);
+    data.extend_from_slice(&2u32.to_le_bytes());
+    data.extend_from_slice(&lamports.to_le_bytes());
+
+    Instruction {
+        program_id: system_program_address(),
+        accounts: vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(recipient, false),
+        ],
+        data,
+    }
+}
+
+/// Builds a canonical SPL Associated Token Account `CreateIdempotent` instruction (`[1u8]`).
+/// Accounts: `[payer (w,s), ata (w), owner, mint, system_program, token_program]`.
+pub fn ix_create_associated_token_account_idempotent(
+    payer: Address,
+    ata: Address,
+    owner: Address,
+    mint: Address,
+) -> Instruction {
+    Instruction {
+        program_id: spl_ata_program_address(),
+        accounts: vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(owner, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(system_program_address(), false),
+            AccountMeta::new_readonly(spl_token_program_address(), false),
+        ],
+        data: vec![SPL_ATA_IX_CREATE_IDEMPOTENT],
+    }
+}
+
+/// Builds a canonical SPL Token `TransferChecked` instruction
+/// (`[12u8]` + LE `u64` amount_raw + `[decimals]`).
+/// Accounts: `[source_ata (w), mint, dest_ata (w), authority (s)]`.
+pub fn ix_spl_token_transfer_checked(
+    source_ata: Address,
+    mint: Address,
+    dest_ata: Address,
+    authority: Address,
+    amount_raw: u64,
+    decimals: u8,
+) -> Instruction {
+    let mut data = Vec::with_capacity(10);
+    data.push(SPL_TOKEN_IX_TRANSFER_CHECKED);
+    data.extend_from_slice(&amount_raw.to_le_bytes());
+    data.push(decimals);
+
+    Instruction {
+        program_id: spl_token_program_address(),
+        accounts: vec![
+            AccountMeta::new(source_ata, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(dest_ata, false),
+            AccountMeta::new_readonly(authority, true),
+        ],
+        data,
+    }
+}
+
+/// Serialized unsigned Solana legacy transaction + compiled message bytes & base64.
+#[derive(Clone, Debug)]
+pub struct UnsignedLegacyTx {
+    pub tx_bytes: Vec<u8>,
+    pub message_bytes: Vec<u8>,
+    pub tx_base64: String,
+    pub message_base64: String,
+}
+
+/// Compiles `instructions` into a canonical unsigned Solana legacy `Transaction`
+/// (`compact_u16(num_sigs)` + `num_sigs * 64` zero signature bytes + compiled legacy message).
+pub fn build_unsigned_legacy_tx(
+    payer: &Address,
+    instructions: &[Instruction],
+    blockhash: Hash,
+) -> Result<UnsignedLegacyTx> {
+    let msg = LegacyMessage::new_with_blockhash(instructions, Some(payer), &blockhash);
+    let num_sigs = usize::from(msg.header.num_required_signatures);
+    if num_sigs == 0 {
+        bail!("compiled legacy transaction has zero required signers");
+    }
+    let message_bytes =
+        wincode::serialize(&msg).map_err(|e| anyhow!("legacy message serialize failed: {e}"))?;
+    let tx = VersionedTransaction {
+        signatures: vec![Signature::default(); num_sigs],
+        message: VersionedMessage::Legacy(msg),
+    };
+    let tx_bytes =
+        wincode::serialize(&tx).map_err(|e| anyhow!("unsigned legacy tx serialize failed: {e}"))?;
+    let tx_base64 = B64.encode(&tx_bytes);
+    let message_base64 = B64.encode(&message_bytes);
+    Ok(UnsignedLegacyTx {
+        tx_bytes,
+        message_bytes,
+        tx_base64,
+        message_base64,
+    })
+}
+
 /// Builds a canonical SPL Token `Burn` instruction (opcode `8` + 8-byte LE `u64` amount).
 /// Accounts: `[source_ata (writable), mint (writable), owner (signer)]`.
 pub fn ix_spl_token_burn(
@@ -120,6 +253,99 @@ pub fn ix_spl_token_burn(
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Abstraction for querying a wallet's SPL token balance (`getTokenAccountsByOwner`),
+/// allowing unit and HTTP integration tests to inject deterministic mocks.
+pub trait DauntlessBalanceChecker: Send + Sync {
+    fn fetch_token_balance_raw<'a>(
+        &'a self,
+        http: &'a Client,
+        rpc_url: Option<&'a str>,
+        wallet: &'a Address,
+        mint: &'a Address,
+    ) -> BoxFuture<'a, Result<u64>>;
+}
+
+/// Production Solana JSON-RPC SPL token balance checker (`getTokenAccountsByOwner`).
+pub struct RpcDauntlessBalanceChecker;
+
+impl DauntlessBalanceChecker for RpcDauntlessBalanceChecker {
+    fn fetch_token_balance_raw<'a>(
+        &'a self,
+        http: &'a Client,
+        rpc_url: Option<&'a str>,
+        wallet: &'a Address,
+        mint: &'a Address,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let rpc_url = rpc_url.ok_or_else(|| {
+                anyhow!("Solana RPC is not configured on this node")
+            })?;
+            let res = rpc_call(
+                http,
+                rpc_url,
+                "getTokenAccountsByOwner",
+                json!([
+                    wallet.to_string(),
+                    { "mint": mint.to_string() },
+                    { "encoding": "jsonParsed", "commitment": "confirmed" }
+                ]),
+            )
+            .await?;
+
+            let accounts = res
+                .get("value")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("missing value array in getTokenAccountsByOwner response"))?;
+
+            let mut total: u64 = 0;
+            for item in accounts {
+                if let Some(amt_str) = item
+                    .pointer("/account/data/parsed/info/tokenAmount/amount")
+                    .and_then(Value::as_str)
+                {
+                    if let Ok(amt) = amt_str.parse::<u64>() {
+                        total = total.saturating_add(amt);
+                    }
+                }
+            }
+            Ok(total)
+        })
+    }
+}
+
+/// Fetches a fresh recent blockhash from Solana RPC (`commitment: "confirmed"`).
+/// Never logs or returns `rpc_url`.
+pub async fn fetch_latest_blockhash(http: &Client, rpc_url: &str) -> Result<Hash> {
+    let bh_res = rpc_call(
+        http,
+        rpc_url,
+        "getLatestBlockhash",
+        json!([{"commitment": "confirmed"}]),
+    )
+    .await?;
+    let bh_str = bh_res["value"]["blockhash"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing blockhash in getLatestBlockhash response"))?;
+    Hash::from_str(bh_str).map_err(|_| anyhow!("invalid blockhash in getLatestBlockhash response"))
+}
+
+/// Checks whether a Solana account exists on-chain (`getAccountInfo`, `commitment: "confirmed"`).
+/// Never logs or returns `rpc_url`.
+pub async fn fetch_account_exists(
+    http: &Client,
+    rpc_url: &str,
+    address: &Address,
+) -> Result<bool> {
+    let res = rpc_call(
+        http,
+        rpc_url,
+        "getAccountInfo",
+        json!([address.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
+    )
+    .await?;
+    Ok(!res["value"].is_null())
+}
 
 /// Abstraction for broadcasting and confirming an on-chain SPL Token `Burn` transaction,
 /// allowing unit and HTTP integration tests to inject deterministic mocks without spending SOL.
@@ -396,6 +622,197 @@ async fn fetch_dexscreener_dauntless_quote(
         price_native_sol,
         source: "dexscreener".to_string(),
         liquidity_usd,
+        fetched_at_unix: now_unix_secs(),
+    })
+}
+
+/// Snapshot of the live SOL/USD spot price.
+#[derive(Clone, Debug, Serialize)]
+pub struct SolUsdPriceQuote {
+    pub price_usd: f64,
+    pub source: String,
+    pub fetched_at_unix: u64,
+}
+
+struct CachedSolUsdPrice {
+    fetched_at: Instant,
+    quote: SolUsdPriceQuote,
+}
+
+/// Safe, sanity-clamped, 60-second-cached SOL/USD oracle backed by DexScreener + CoinGecko
+/// with `$60.0` fallback and optional override for deterministic tests.
+pub struct SolUsdPriceOracle {
+    override_price_usd: Option<f64>,
+    dexscreener_url: String,
+    coingecko_url: String,
+    cache_ttl: Duration,
+    cache: RwLock<Option<CachedSolUsdPrice>>,
+}
+
+impl SolUsdPriceOracle {
+    pub fn new(
+        override_price_usd: Option<f64>,
+        dexscreener_url: Option<String>,
+        coingecko_url: Option<String>,
+    ) -> Self {
+        let clamped_override = override_price_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_SOL_USD_PRICE, MAX_SOL_USD_PRICE));
+        Self {
+            override_price_usd: clamped_override,
+            dexscreener_url: dexscreener_url.unwrap_or_else(|| DEXSCREENER_SOL_URL.to_string()),
+            coingecko_url: coingecko_url.unwrap_or_else(|| COINGECKO_SOL_URL.to_string()),
+            cache_ttl: Duration::from_secs(SOL_USD_PRICE_CACHE_TTL_SECS),
+            cache: RwLock::new(None),
+        }
+    }
+
+    /// Returns a bounded, finite SOL/USD price quote (cached 60s, fallback `$60.0`).
+    pub async fn quote_sol_usd(&self, http: &Client) -> SolUsdPriceQuote {
+        if let Some(ov) = self.override_price_usd {
+            return SolUsdPriceQuote {
+                price_usd: ov,
+                source: "override".to_string(),
+                fetched_at_unix: now_unix_secs(),
+            };
+        }
+
+        if let Some(ref cached) = *self.cache.read().await {
+            if cached.fetched_at.elapsed() < self.cache_ttl {
+                return cached.quote.clone();
+            }
+        }
+
+        let live = match fetch_dexscreener_sol_usd(http, &self.dexscreener_url).await {
+            Ok(q) => Some(q),
+            Err(_) => fetch_coingecko_sol_usd(http, &self.coingecko_url).await.ok(),
+        };
+
+        if let Some(quote) = live {
+            let mut w = self.cache.write().await;
+            *w = Some(CachedSolUsdPrice {
+                fetched_at: Instant::now(),
+                quote: quote.clone(),
+            });
+            return quote;
+        }
+
+        if let Some(ref cached) = *self.cache.read().await {
+            let mut stale = cached.quote.clone();
+            stale.source = "sol_usd_stale_cache".to_string();
+            return stale;
+        }
+
+        SolUsdPriceQuote {
+            price_usd: DEFAULT_SOL_USD_PRICE,
+            source: "fallback_default".to_string(),
+            fetched_at_unix: now_unix_secs(),
+        }
+    }
+}
+
+/// Parses DexScreener Wrapped-SOL pairs JSON and picks the highest-liquidity Solana pair
+/// where `baseToken.address == WRAPPED_SOL_MINT`, clamping to `[1.0, 100_000.0]`.
+pub fn parse_dexscreener_sol_usd(body: &Value) -> Option<f64> {
+    let pairs = body.get("pairs").and_then(Value::as_array)?;
+    let mut best: Option<(f64, f64)> = None;
+
+    for pair in pairs {
+        let chain_ok = pair
+            .get("chainId")
+            .and_then(Value::as_str)
+            .map(|c| c.eq_ignore_ascii_case("solana"))
+            .unwrap_or(false);
+        if !chain_ok {
+            continue;
+        }
+        let base_ok = pair
+            .pointer("/baseToken/address")
+            .and_then(Value::as_str)
+            .map(|a| a == WRAPPED_SOL_MINT)
+            .unwrap_or(false);
+        if !base_ok {
+            continue;
+        }
+        let price_usd = match pair.get("priceUsd") {
+            Some(Value::String(s)) => match s.trim().parse::<f64>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(Value::Number(n)) => match n.as_f64() {
+                Some(v) => v,
+                None => continue,
+            },
+            _ => continue,
+        };
+        if !price_usd.is_finite() || price_usd <= 0.0 {
+            continue;
+        }
+        let liq_usd = pair
+            .pointer("/liquidity/usd")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        match best {
+            Some((best_liq, _)) if liq_usd <= best_liq => {}
+            _ => best = Some((liq_usd, price_usd)),
+        }
+    }
+
+    let (_, price_usd) = best?;
+    Some(price_usd.clamp(MIN_SOL_USD_PRICE, MAX_SOL_USD_PRICE))
+}
+
+/// Parses CoinGecko `/simple/price?ids=solana&vs_currencies=usd` payload.
+pub fn parse_coingecko_sol_usd(body: &Value) -> Option<f64> {
+    let price = body.pointer("/solana/usd").and_then(Value::as_f64)?;
+    if !price.is_finite() || price <= 0.0 {
+        return None;
+    }
+    Some(price.clamp(MIN_SOL_USD_PRICE, MAX_SOL_USD_PRICE))
+}
+
+async fn fetch_dexscreener_sol_usd(http: &Client, url: &str) -> Result<SolUsdPriceQuote> {
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| anyhow!("DexScreener SOL/USD HTTP request failed"))?;
+    if !resp.status().is_success() {
+        bail!("DexScreener SOL/USD returned HTTP {}", resp.status());
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| anyhow!("DexScreener SOL/USD returned non-JSON body"))?;
+    let price_usd = parse_dexscreener_sol_usd(&body)
+        .ok_or_else(|| anyhow!("no valid Solana WSOL pair in DexScreener response"))?;
+    Ok(SolUsdPriceQuote {
+        price_usd,
+        source: "dexscreener".to_string(),
+        fetched_at_unix: now_unix_secs(),
+    })
+}
+
+async fn fetch_coingecko_sol_usd(http: &Client, url: &str) -> Result<SolUsdPriceQuote> {
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| anyhow!("CoinGecko SOL/USD HTTP request failed"))?;
+    if !resp.status().is_success() {
+        bail!("CoinGecko SOL/USD returned HTTP {}", resp.status());
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| anyhow!("CoinGecko SOL/USD returned non-JSON body"))?;
+    let price_usd = parse_coingecko_sol_usd(&body)
+        .ok_or_else(|| anyhow!("missing solana.usd in CoinGecko response"))?;
+    Ok(SolUsdPriceQuote {
+        price_usd,
+        source: "coingecko".to_string(),
         fetched_at_unix: now_unix_secs(),
     })
 }
@@ -1181,5 +1598,91 @@ mod tests {
             parse_dexscreener_dauntless_lamports(&tiny).unwrap().0,
             MIN_DAUNTLESS_LAMPORTS_PER_UNIT
         );
+    }
+
+    #[test]
+    fn unsigned_legacy_tx_wire_format_sol_and_dauntless() {
+        let payer = Address::new_unique();
+        let recipient = Address::from_str("3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3").unwrap();
+        let mint = dauntless_mint_address();
+        let (payer_ata, _) = derive_associated_token_address(&payer, &mint);
+        let (payout_ata, _) = derive_associated_token_address(&recipient, &mint);
+        let bh = Hash::new_from_array([0x42u8; 32]);
+
+        // 1. Native SOL transfer
+        let sol_ix = ix_system_transfer(payer, recipient, 83_333_333);
+        let sol_tx = build_unsigned_legacy_tx(&payer, &[sol_ix], bh).unwrap();
+        assert_eq!(sol_tx.tx_bytes[0], 1u8); // compact_u16(1)
+        assert_eq!(&sol_tx.tx_bytes[1..65], &[0u8; 64]); // 64 zero signature bytes
+        assert_eq!(&sol_tx.tx_bytes[65..], sol_tx.message_bytes.as_slice());
+
+        let decoded: VersionedTransaction = wincode::deserialize(&sol_tx.tx_bytes).unwrap();
+        assert_eq!(decoded.signatures.len(), 1);
+        assert_eq!(decoded.signatures[0], Signature::default());
+        let VersionedMessage::Legacy(msg) = decoded.message else {
+            panic!("expected legacy message");
+        };
+        assert_eq!(msg.recent_blockhash, bh);
+        assert_eq!(msg.instructions.len(), 1);
+        let ci = &msg.instructions[0];
+        assert_eq!(msg.account_keys[usize::from(ci.program_id_index)], system_program_address());
+        assert_eq!(&ci.data[0..4], &[0x02, 0x00, 0x00, 0x00]);
+        assert_eq!(&ci.data[4..12], &83_333_333u64.to_le_bytes());
+
+        // 2. $DAUNTLESS with CreateIdempotent + TransferChecked
+        let create_ix =
+            ix_create_associated_token_account_idempotent(payer, payout_ata, recipient, mint);
+        let xfer_ix = ix_spl_token_transfer_checked(
+            payer_ata,
+            mint,
+            payout_ata,
+            payer,
+            138_888_888_833,
+            DAUNTLESS_DECIMALS,
+        );
+        let dnt_tx = build_unsigned_legacy_tx(&payer, &[create_ix, xfer_ix], bh).unwrap();
+        assert_eq!(dnt_tx.tx_bytes[0], 1u8);
+        assert_eq!(&dnt_tx.tx_bytes[1..65], &[0u8; 64]);
+        assert_eq!(&dnt_tx.tx_bytes[65..], dnt_tx.message_bytes.as_slice());
+
+        let decoded_dnt: VersionedTransaction = wincode::deserialize(&dnt_tx.tx_bytes).unwrap();
+        let VersionedMessage::Legacy(dmsg) = decoded_dnt.message else {
+            panic!("expected legacy message");
+        };
+        assert_eq!(dmsg.instructions.len(), 2);
+        let ci0 = &dmsg.instructions[0];
+        assert_eq!(dmsg.account_keys[usize::from(ci0.program_id_index)], spl_ata_program_address());
+        assert_eq!(ci0.data, vec![1u8]);
+        assert_eq!(ci0.accounts.len(), 6);
+        let ci1 = &dmsg.instructions[1];
+        assert_eq!(dmsg.account_keys[usize::from(ci1.program_id_index)], spl_token_program_address());
+        assert_eq!(ci1.data.len(), 10);
+        assert_eq!(ci1.data[0], 12u8);
+        assert_eq!(&ci1.data[1..9], &138_888_888_833u64.to_le_bytes());
+        assert_eq!(ci1.data[9], 6u8);
+    }
+
+    #[test]
+    fn sol_usd_parsers_pick_best_liquidity_and_clamp() {
+        let dex = json!({
+            "pairs": [
+                {
+                    "chainId": "solana",
+                    "baseToken": { "address": WRAPPED_SOL_MINT },
+                    "priceUsd": "120.50",
+                    "liquidity": { "usd": 1000.0 }
+                },
+                {
+                    "chainId": "solana",
+                    "baseToken": { "address": WRAPPED_SOL_MINT },
+                    "priceUsd": "84.25",
+                    "liquidity": { "usd": 50000000.0 }
+                }
+            ]
+        });
+        assert_eq!(parse_dexscreener_sol_usd(&dex), Some(84.25));
+
+        let cg = json!({ "solana": { "usd": 85.75 } });
+        assert_eq!(parse_coingecko_sol_usd(&cg), Some(85.75));
     }
 }

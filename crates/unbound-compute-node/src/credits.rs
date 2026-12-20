@@ -34,6 +34,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default minimum native SOL deposit accepted for self-serve credit claims (0.01 SOL).
 pub const DEFAULT_MIN_DEPOSIT_LAMPORTS: u64 = 10_000_000;
 
+/// Minimum `$DAUNTLESS` UI balance required for a free daily holder API key (`1,000,000 $DAUNTLESS`).
+pub const HOLDER_MIN_DAUNTLESS_UI: u64 = 1_000_000;
+/// Minimum `$DAUNTLESS` raw 6-decimal balance required for a free daily holder API key (`1e12` raw).
+pub const HOLDER_MIN_DAUNTLESS_RAW: u64 = HOLDER_MIN_DAUNTLESS_UI * DAUNTLESS_RAW_PER_UNIT;
+/// Free daily compute token allowance for verified `$DAUNTLESS` holders (non-stackable).
+pub const HOLDER_DAILY_FREE_TOKENS: u64 = 100_000;
+/// Validity window for holder sign-in challenge nonces (5 minutes).
+pub const HOLDER_CHALLENGE_TTL_SECS: u64 = 300;
+/// Rolling per-wallet cooldown between free holder claims (24 hours).
+pub const HOLDER_COOLDOWN_SECS: u64 = 86_400;
+
 /// Prefix for dynamically minted self-serve API keys (`dnt_<32-hex>`).
 pub const CREDIT_KEY_PREFIX: &str = "dnt_";
 
@@ -113,6 +124,14 @@ pub struct BurnsSummaryResponse {
     pub recent_burns: Vec<BurnEventView>,
 }
 
+/// Per-wallet persisted record for free `$DAUNTLESS` holder daily claims.
+/// Strictly stores ONLY `last_claim_unix` and the SHA-256 `key_hash` — NEVER plaintext keys.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HolderClaimRecord {
+    pub last_claim_unix: u64,
+    pub key_hash: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreditsLedgerData {
     #[serde(default = "default_version")]
@@ -125,6 +144,8 @@ pub struct CreditsLedgerData {
     pub total_dauntless_burned_raw: u64,
     #[serde(default)]
     pub burn_events: Vec<BurnEventRecord>,
+    #[serde(default)]
+    pub holder_claims: HashMap<String, HolderClaimRecord>,
 }
 
 fn default_version() -> u32 {
@@ -139,8 +160,30 @@ impl Default for CreditsLedgerData {
             claimed_txs: HashMap::new(),
             total_dauntless_burned_raw: 0,
             burn_events: Vec::new(),
+            holder_claims: HashMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolderClaimError {
+    NotFound(String),
+    TooManyRequests {
+        retry_after_secs: u64,
+        next_refresh_unix: u64,
+    },
+    Internal(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HolderClaimOutcome {
+    pub api_key: String,
+    pub wallet: String,
+    pub dauntless_balance_raw: u64,
+    pub dauntless_balance_ui: f64,
+    pub tokens_added: u64,
+    pub tokens_remaining: u64,
+    pub next_refresh_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -714,6 +757,148 @@ impl CreditStore {
         }
 
         Ok(outcome)
+    }
+
+    /// Grants a verified `>= 1,000,000 $DAUNTLESS` holder up to `100,000` free compute tokens
+    /// once per rolling 24-hour window (non-stackable: refreshes balance to `max(current, 100_000)`).
+    /// Persists `holder_claims[wallet]` (pubkey + `last_claim_unix` + `key_hash` only) atomically.
+    pub fn claim_holder_tokens(
+        &self,
+        wallet: &str,
+        dauntless_balance_raw: u64,
+        existing_api_key: Option<&str>,
+    ) -> std::result::Result<HolderClaimOutcome, HolderClaimError> {
+        self.claim_holder_tokens_at(wallet, dauntless_balance_raw, existing_api_key, unix_now())
+    }
+
+    /// Deterministic-timestamp core for `claim_holder_tokens`.
+    pub fn claim_holder_tokens_at(
+        &self,
+        wallet: &str,
+        dauntless_balance_raw: u64,
+        existing_api_key: Option<&str>,
+        now: u64,
+    ) -> std::result::Result<HolderClaimOutcome, HolderClaimError> {
+        let existing_key_trimmed = existing_api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let existing_key_hash = existing_key_trimmed.as_deref().map(hash_api_key);
+
+        let mut guard = self.inner.lock().expect("credit store mutex poisoned");
+
+        let prev_holder_record = guard.data.holder_claims.get(wallet).cloned();
+        if let Some(ref rec) = prev_holder_record {
+            let elapsed = now.saturating_sub(rec.last_claim_unix);
+            if elapsed < HOLDER_COOLDOWN_SECS {
+                let retry_after_secs = HOLDER_COOLDOWN_SECS - elapsed;
+                let next_refresh_unix = rec.last_claim_unix.saturating_add(HOLDER_COOLDOWN_SECS);
+                return Err(HolderClaimError::TooManyRequests {
+                    retry_after_secs,
+                    next_refresh_unix,
+                });
+            }
+        }
+
+        let (api_key_out, key_hash, prev_account) = match (existing_key_trimmed, existing_key_hash)
+        {
+            (Some(raw_k), Some(kh)) => {
+                let prev = guard.data.accounts.get(&kh).cloned().ok_or_else(|| {
+                    HolderClaimError::NotFound(
+                        "existing api_key not found; omit api_key to mint a new dnt_ key"
+                            .to_string(),
+                    )
+                })?;
+                (raw_k, kh, Some(prev))
+            }
+            _ => {
+                let mut new_key = generate_credit_api_key();
+                let mut kh = hash_api_key(&new_key);
+                while guard.data.accounts.contains_key(&kh) {
+                    new_key = generate_credit_api_key();
+                    kh = hash_api_key(&new_key);
+                }
+                (new_key, kh, None)
+            }
+        };
+
+        // Prevent farming multiple unspent free keys across days: if this wallet previously held a
+        // different free-only key (zero paid SOL / $DAUNTLESS), zero its unspent free balance.
+        let mut revoked_prev_key: Option<(String, CreditAccount)> = None;
+        if let Some(ref rec) = prev_holder_record {
+            if rec.key_hash != key_hash {
+                if let Some(old_acc) = guard.data.accounts.get(&rec.key_hash).cloned() {
+                    if old_acc.total_lamports_paid == 0 && old_acc.total_dauntless_paid_raw == 0 {
+                        let mut zeroed = old_acc.clone();
+                        zeroed.tokens_remaining = 0;
+                        zeroed.updated_unix = now;
+                        guard.data.accounts.insert(rec.key_hash.clone(), zeroed);
+                        revoked_prev_key = Some((rec.key_hash.clone(), old_acc));
+                    }
+                }
+            }
+        }
+
+        let mut next_account = prev_account.clone().unwrap_or(CreditAccount {
+            created_unix: now,
+            ..CreditAccount::default()
+        });
+        let before_tokens = next_account.tokens_remaining;
+        let target_tokens = before_tokens.max(HOLDER_DAILY_FREE_TOKENS);
+        let tokens_added = target_tokens.saturating_sub(before_tokens);
+
+        next_account.tokens_remaining = target_tokens;
+        next_account.total_tokens_credited = next_account
+            .total_tokens_credited
+            .saturating_add(tokens_added);
+        next_account.updated_unix = now;
+
+        guard.data.accounts.insert(key_hash.clone(), next_account);
+        guard.data.holder_claims.insert(
+            wallet.to_string(),
+            HolderClaimRecord {
+                last_claim_unix: now,
+                key_hash: key_hash.clone(),
+            },
+        );
+
+        if let Some(ref path) = self.path {
+            if let Err(e) = persist_ledger_atomic(path, &guard.data) {
+                // Full rollback on disk error.
+                match prev_holder_record {
+                    Some(prev_rec) => {
+                        guard.data.holder_claims.insert(wallet.to_string(), prev_rec);
+                    }
+                    None => {
+                        guard.data.holder_claims.remove(wallet);
+                    }
+                }
+                match prev_account {
+                    Some(prev) => {
+                        guard.data.accounts.insert(key_hash, prev);
+                    }
+                    None => {
+                        guard.data.accounts.remove(&key_hash);
+                    }
+                }
+                if let Some((old_kh, old_acc)) = revoked_prev_key {
+                    guard.data.accounts.insert(old_kh, old_acc);
+                }
+                return Err(HolderClaimError::Internal(format!(
+                    "failed to persist holder claim: {e}"
+                )));
+            }
+        }
+
+        Ok(HolderClaimOutcome {
+            api_key: api_key_out,
+            wallet: wallet.to_string(),
+            dauntless_balance_raw,
+            dauntless_balance_ui: dauntless_raw_to_ui(dauntless_balance_raw),
+            tokens_added,
+            tokens_remaining: target_tokens,
+            next_refresh_unix: now.saturating_add(HOLDER_COOLDOWN_SECS),
+        })
     }
 }
 
@@ -1336,5 +1521,64 @@ mod tests {
                 .unwrap();
         assert_eq!(insp2.received_raw, 700_000_000);
         assert_eq!(insp2.tx_self_burn_raw, 300_000_000);
+    }
+
+    #[test]
+    fn holder_claims_enforce_24h_cooldown_non_stackable_topup_and_no_plaintext_keys() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dauntless_holder_claim_test_{}_{}",
+            std::process::id(),
+            rand::thread_rng().next_u64()
+        ));
+        let path = tmp_dir.join("credits.json");
+        let store = CreditStore::open_or_create(path.clone()).unwrap();
+        let wallet = "HolderWa11et1111111111111111111111111111111";
+        let bal_raw = 2_500_000_000_000u64; // 2.5M $DAUNTLESS
+
+        // First claim at t = 1_000_000
+        let first = store
+            .claim_holder_tokens_at(wallet, bal_raw, None, 1_000_000)
+            .unwrap();
+        assert!(first.api_key.starts_with("dnt_"));
+        assert_eq!(first.tokens_added, HOLDER_DAILY_FREE_TOKENS);
+        assert_eq!(first.tokens_remaining, HOLDER_DAILY_FREE_TOKENS);
+        assert_eq!(first.next_refresh_unix, 1_000_000 + HOLDER_COOLDOWN_SECS);
+
+        // Plaintext key must NEVER appear on disk; wallet + key_hash must appear under holder_claims
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains(&first.api_key));
+        assert!(on_disk.contains(wallet));
+        assert!(on_disk.contains(&hash_api_key(&first.api_key)));
+
+        // Within 24h -> TooManyRequests with exact retry_after_secs
+        let err = store
+            .claim_holder_tokens_at(wallet, bal_raw, Some(&first.api_key), 1_000_000 + 3600)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            HolderClaimError::TooManyRequests {
+                retry_after_secs: HOLDER_COOLDOWN_SECS - 3600,
+                next_refresh_unix: 1_000_000 + HOLDER_COOLDOWN_SECS,
+            }
+        );
+
+        // Spend 60,000 tokens -> 40,000 remaining
+        let kh = hash_api_key(&first.api_key);
+        assert_eq!(store.deduct_tokens(&kh, 60_000).unwrap(), 40_000);
+
+        // After 24h, refreshing tops up to max(40_000, 100_000) = 100_000 (non-stackable!)
+        let second = store
+            .claim_holder_tokens_at(
+                wallet,
+                bal_raw,
+                Some(&first.api_key),
+                1_000_000 + HOLDER_COOLDOWN_SECS,
+            )
+            .unwrap();
+        assert_eq!(second.api_key, first.api_key);
+        assert_eq!(second.tokens_added, 60_000);
+        assert_eq!(second.tokens_remaining, HOLDER_DAILY_FREE_TOKENS);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
