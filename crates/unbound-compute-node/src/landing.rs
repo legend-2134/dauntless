@@ -44,8 +44,8 @@ pub fn render_landing_html(state: &AppState) -> String {
 
     let lpt = state.config.lamports_per_token;
     let sol_per_1m = (lpt as f64 * 1_000_000.0) / 1e9;
-    // Reference estimate at $150/SOL; clearly labeled as approximate.
-    let approx_usd_per_1m = sol_per_1m * 150.0;
+    // Initial reference estimate at $60/SOL; live-updated from /v1/credits/quote sol_usd_price.
+    let approx_usd_per_1m = sol_per_1m * 60.0;
     let min_dep_lamports = state.config.min_deposit_lamports;
     let min_dep_sol = min_dep_lamports as f64 / 1e9;
     let min_dep_tokens = min_dep_lamports / lpt.max(1);
@@ -123,7 +123,7 @@ pub fn render_landing_html(state: &AppState) -> String {
     <div class="stat">
       <div class="stat-label">Token price</div>
       <div class="stat-val amber" id="stat-price">{lpt} lamports / tok</div>
-      <div class="stat-sub" id="stat-price-sub">{sol_per_1m:.4} SOL / 1M (~${approx_usd_per_1m:.2}/1M @ $150 SOL)</div>
+      <div class="stat-sub" id="stat-price-sub">{sol_per_1m:.4} SOL / 1M (~${approx_usd_per_1m:.2}/1M)</div>
     </div>
     <div class="stat">
       <div class="stat-label">On-Chain Bond</div>
@@ -775,10 +775,12 @@ cargo build --release -p unbound-compute-node
         const lpt = Number((info.pricing && info.pricing.lamports_per_token) || 0);
         if (lpt > 0) {{
           const sol1m = (lpt * 1000000) / 1e9;
-          const usd1m = sol1m * 150;
-          document.getElementById("stat-price").textContent = fmtNum(lpt) + " lamports / tok";
+          const liveSolUsd = Math.max(1, Number((typeof quoteState !== "undefined" && quoteState.solUsd) || 60));
+          const usd1m = sol1m * liveSolUsd;
+          const usdDauntless1m = usd1m * 0.8;
+          document.getElementById("stat-price").textContent = fmtNum(lpt) + (lpt === 1 ? " lamport / tok" : " lamports / tok");
           document.getElementById("stat-price-sub").textContent =
-            sol1m.toFixed(4) + " SOL / 1M (~$" + usd1m.toFixed(2) + "/1M @ $150 SOL)";
+            sol1m.toFixed(4) + " SOL / 1M (~$" + usd1m.toFixed(2) + "/1M · ~$" + usdDauntless1m.toFixed(2) + " in $DAUNTLESS)";
         }}
       }}
       document.getElementById("last-refresh").textContent =
@@ -1931,6 +1933,13 @@ cargo build --release -p unbound-compute-node
         }}
         if (typeof q.price_lamports_per_token === "number" && q.price_lamports_per_token > 0) {{
           quoteState.priceLamportsPerToken = q.price_lamports_per_token;
+          const sol1m = (q.price_lamports_per_token * 1000000) / 1e9;
+          const usd1m = sol1m * Math.max(1, Number(quoteState.solUsd || 60));
+          const usdD1m = usd1m * 0.8;
+          const sp = document.getElementById("stat-price");
+          const sps = document.getElementById("stat-price-sub");
+          if (sp) sp.textContent = fmtNum(q.price_lamports_per_token) + (q.price_lamports_per_token === 1 ? " lamport / tok" : " lamports / tok");
+          if (sps) sps.textContent = sol1m.toFixed(4) + " SOL / 1M (~$" + usd1m.toFixed(2) + "/1M · ~$" + usdD1m.toFixed(2) + " in $DAUNTLESS)";
         }}
         if (typeof q.min_deposit_lamports === "number" && q.min_deposit_lamports > 0) {{
           quoteState.minDepositLamports = q.min_deposit_lamports;
