@@ -135,6 +135,11 @@ enum Commands {
         #[arg(long, env = "COMPUTE_CREDITS_FILE")]
         credits_file: Option<PathBuf>,
 
+        /// Path to atomic JSON ledger for Chaumian blind-credit spent nullifiers & settlement accounting.
+        /// Defaults to `~/.config/solana/dauntless-compute/blind_credits.json` unless `--ephemeral-keypair` is used.
+        #[arg(long, env = "COMPUTE_BLIND_CREDITS_FILE")]
+        blind_credits_file: Option<PathBuf>,
+
         /// Path to atomic JSON registry of verified bonded peer GPU endpoints.
         /// Defaults to `~/.config/solana/dauntless-compute/peers.json` unless `--ephemeral-keypair` is used.
         #[arg(long, env = "COMPUTE_PEERS_FILE")]
@@ -281,6 +286,7 @@ async fn main() -> Result<()> {
             require_payment,
             cors_origins,
             credits_file,
+            blind_credits_file,
             peers_file,
             public_endpoint_url,
             min_deposit_lamports,
@@ -326,6 +332,15 @@ async fn main() -> Result<()> {
                 Some(p) => Some(p),
                 None if !ephemeral_keypair => std::env::var_os("HOME").map(|home| {
                     PathBuf::from(home).join(".config/solana/dauntless-compute/credits.json")
+                }),
+                None => None,
+            };
+
+            let resolved_blind_credits_file = match blind_credits_file {
+                Some(p) => Some(p),
+                None if !ephemeral_keypair => std::env::var_os("HOME").map(|home| {
+                    PathBuf::from(home)
+                        .join(".config/solana/dauntless-compute/blind_credits.json")
                 }),
                 None => None,
             };
@@ -380,6 +395,7 @@ async fn main() -> Result<()> {
                     require_payment,
                     cors_origins: parsed_cors,
                     credits_file: resolved_credits_file.clone(),
+                    blind_credits_file: resolved_blind_credits_file.clone(),
                     peers_file: resolved_peers_file.clone(),
                     public_endpoint_url: resolved_public_endpoint_url,
                     min_deposit_lamports,

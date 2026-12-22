@@ -141,6 +141,8 @@ pub struct NodeConfig {
     pub cors_origins: Vec<String>,
     /// Optional path to atomic JSON credit ledger (`COMPUTE_CREDITS_FILE`).
     pub credits_file: Option<PathBuf>,
+    /// Optional path to atomic JSON blind-credit nullifier & settlement ledger (`COMPUTE_BLIND_CREDITS_FILE`).
+    pub blind_credits_file: Option<PathBuf>,
     /// Optional path to atomic JSON peer endpoint registry (`COMPUTE_PEERS_FILE`).
     pub peers_file: Option<PathBuf>,
     /// Optional public HTTPS endpoint URL advertised for this node in `/v1/network/nodes`.
@@ -166,6 +168,7 @@ impl fmt::Debug for NodeConfig {
             .field("require_payment", &self.require_payment)
             .field("cors_origins", &self.cors_origins)
             .field("credits_file_configured", &self.credits_file.is_some())
+            .field("blind_credits_file_configured", &self.blind_credits_file.is_some())
             .field("peers_file_configured", &self.peers_file.is_some())
             .field("public_endpoint_url", &self.public_endpoint_url)
             .field("min_deposit_lamports", &self.min_deposit_lamports)
@@ -404,6 +407,11 @@ impl AppState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let blind_credits = match config.blind_credits_file.clone() {
+            Some(path) => crate::blind_credits::BlindCreditPool::open_or_create(path)
+                .expect("failed to initialize blind credits ledger file"),
+            None => crate::blind_credits::BlindCreditPool::dev_default(),
+        };
         Self {
             config,
             engine,
@@ -419,7 +427,7 @@ impl AppState {
             network_proofs_cache: RwLock::new(None),
             holder_challenges: Mutex::new(HashMap::new()),
             credits,
-            blind_credits: Arc::new(crate::blind_credits::BlindCreditPool::dev_default()),
+            blind_credits: Arc::new(blind_credits),
             peers,
             node_address,
             dauntless_payout_ata,

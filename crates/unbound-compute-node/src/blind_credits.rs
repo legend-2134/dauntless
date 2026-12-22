@@ -15,11 +15,12 @@
 //! NOTE: Local mint/redemption/nullifier tracking & batch settlement accounting are implemented
 //! and tested on this branch; Solana on-chain blind-pool vault settlement is on the Production Roadmap.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub const BLIND_FDH_DOMAIN: &[u8] = b"DAUNTLESS_BLIND_FDH_V1";
@@ -190,6 +191,7 @@ pub fn compute_nullifier_hex(token_id: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PoolInner {
     total_deposited_tokens: u64,
     unredeemed_supply_tokens: u64,
@@ -198,9 +200,10 @@ struct PoolInner {
     spent_nullifiers: HashSet<String>,
 }
 
-/// Thread-safe prepaid blind-credit mint, verifier, nullifier set, and operator settlement ledger.
+/// Thread-safe prepaid blind-credit mint, verifier, persistent nullifier set, and operator settlement ledger.
 pub struct BlindCreditPool {
     keypair: BlindMintKeypair,
+    persist_path: Option<PathBuf>,
     inner: Mutex<PoolInner>,
 }
 
@@ -208,18 +211,44 @@ impl BlindCreditPool {
     pub fn new(keypair: BlindMintKeypair) -> Self {
         Self {
             keypair,
-            inner: Mutex::new(PoolInner {
-                total_deposited_tokens: 0,
-                unredeemed_supply_tokens: 0,
-                operator_pending: HashMap::new(),
-                operator_settled: HashMap::new(),
-                spent_nullifiers: HashSet::new(),
-            }),
+            persist_path: None,
+            inner: Mutex::new(PoolInner::default()),
         }
     }
 
     pub fn dev_default() -> Self {
         Self::new(BlindMintKeypair::dev_default(DEFAULT_BLIND_DENOMINATION_TOKENS))
+    }
+
+    /// Opens or creates an atomically persisted JSON blind-credit nullifier & settlement ledger.
+    pub fn open_or_create(path: PathBuf) -> Result<Self> {
+        let keypair = BlindMintKeypair::dev_default(DEFAULT_BLIND_DENOMINATION_TOKENS);
+        let inner = if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read blind credits file {}", path.display()))?;
+            serde_json::from_str::<PoolInner>(&raw)
+                .with_context(|| format!("failed to parse blind credits file {}", path.display()))?
+        } else {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create directory {}", parent.display())
+                    })?;
+                }
+            }
+            let empty = PoolInner::default();
+            persist_atomic(&path, &empty)?;
+            empty
+        };
+        Ok(Self {
+            keypair,
+            persist_path: Some(path),
+            inner: Mutex::new(inner),
+        })
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.persist_path.is_some()
     }
 
     pub fn public_key(&self) -> BlindMintPublicKey {
@@ -231,19 +260,24 @@ impl BlindCreditPool {
         let blind_sig = self.keypair.blind_sign_hex(blinded_message_hex)?;
         let denom = self.keypair.denomination_tokens;
         let mut g = self.inner.lock().expect("blind credit pool mutex poisoned");
-        g.total_deposited_tokens = g
+        let next_dep = g
             .total_deposited_tokens
             .checked_add(denom)
             .ok_or_else(|| anyhow!("total_deposited_tokens overflow"))?;
-        g.unredeemed_supply_tokens = g
+        let next_unred = g
             .unredeemed_supply_tokens
             .checked_add(denom)
             .ok_or_else(|| anyhow!("unredeemed_supply_tokens overflow"))?;
+        g.total_deposited_tokens = next_dep;
+        g.unredeemed_supply_tokens = next_unred;
+        if let Some(ref p) = self.persist_path {
+            persist_atomic(p, &g)?;
+        }
         Ok((blind_sig, denom))
     }
 
     /// Verifies and redeems an unblinded credit token on an inference node, enforcing strict
-    /// nullifier double-spend rejection and accruing operator settlement balance.
+    /// persistent nullifier double-spend rejection and accruing operator settlement balance.
     pub fn redeem_credit(
         &self,
         token: &UnblindedCreditToken,
@@ -268,6 +302,9 @@ impl BlindCreditPool {
         g.unredeemed_supply_tokens -= token.denomination_tokens;
         *g.operator_pending.entry(operator_id.to_string()).or_insert(0) +=
             token.denomination_tokens;
+        if let Some(ref p) = self.persist_path {
+            persist_atomic(p, &g)?;
+        }
 
         Ok((nullifier, token.denomination_tokens))
     }
@@ -282,6 +319,9 @@ impl BlindCreditPool {
             .or_insert(0);
         *cum = cum.saturating_add(pending);
         let cumulative_settled_tokens = *cum;
+        if let Some(ref p) = self.persist_path {
+            let _ = persist_atomic(p, &g);
+        }
         let accounting = snapshot_accounting(&g);
         OperatorSettlementReceipt {
             operator_id: operator_id.to_string(),
@@ -295,6 +335,26 @@ impl BlindCreditPool {
         let g = self.inner.lock().expect("blind credit pool mutex poisoned");
         snapshot_accounting(&g)
     }
+}
+
+fn persist_atomic(path: &std::path::Path, state: &PoolInner) -> Result<()> {
+    let serialized = serde_json::to_vec_pretty(state)
+        .context("failed to serialize blind credits ledger")?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &serialized)
+        .with_context(|| format!("failed to write temp blind credits file {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).with_context(|| {
+        format!(
+            "failed to atomically replace blind credits file {}",
+            path.display()
+        )
+    })?;
+    Ok(())
 }
 
 fn snapshot_accounting(g: &PoolInner) -> BlindPoolAccounting {
@@ -482,5 +542,52 @@ mod tests {
         assert_eq!(settle.accounting.total_operator_pending_tokens, 0);
         assert_eq!(settle.accounting.total_operator_settled_tokens, denom);
         assert_eq!(settle.accounting.total_deposited_tokens, denom);
+    }
+
+    #[test]
+    fn blind_nullifiers_persist_atomically_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "dauntless_blind_persist_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger_path = dir.join("blind_credits.json");
+
+        let unblinded = {
+            let pool1 = BlindCreditPool::open_or_create(ledger_path.clone()).unwrap();
+            assert!(pool1.is_persistent());
+            let pk = pool1.public_key();
+            let n = BigUint::parse_bytes(pk.n_hex.as_bytes(), 16).unwrap();
+            let e = BigUint::parse_bytes(pk.e_hex.as_bytes(), 16).unwrap();
+
+            let token_id = [0x7Eu8; 32];
+            let m = fdh_hash_token(&token_id, pk.denomination_tokens, &n, pk.modulus_bytes);
+            let r = BigUint::from(555_666_777_888_999u128);
+            let r_inv = mod_inverse(&r, &n).unwrap();
+            let blinded = (&m * r.modpow(&e, &n)) % &n;
+
+            let (s_prime_hex, denom) = pool1
+                .mint_blind_credit(&hex::encode(blinded.to_bytes_be()))
+                .unwrap();
+            let s_prime = BigUint::parse_bytes(s_prime_hex.as_bytes(), 16).unwrap();
+            let s = (&s_prime * &r_inv) % &n;
+            let tok = UnblindedCreditToken {
+                token_id_hex: hex::encode(token_id),
+                signature_hex: hex::encode(s.to_bytes_be()),
+                denomination_tokens: denom,
+            };
+            pool1.redeem_credit(&tok, "op-1").unwrap();
+            tok
+        };
+
+        // Simulate full node restart by reopening from disk
+        let pool2 = BlindCreditPool::open_or_create(ledger_path).unwrap();
+        let replay = pool2.redeem_credit(&unblinded, "op-1");
+        assert!(replay.is_err(), "spent nullifier must persist across restart");
+        assert!(replay.unwrap_err().to_string().contains("double-spend"));
+        assert!(pool2.accounting().conservation_ok);
+        assert_eq!(pool2.accounting().spent_nullifiers_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
