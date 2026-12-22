@@ -19,6 +19,7 @@ ed25519-dalek.workspace = true
 futures-core = "0.3"
 hex.workspace = true
 libc.workspace = true
+num-bigint = "0.4"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

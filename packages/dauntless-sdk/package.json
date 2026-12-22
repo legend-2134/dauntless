@@ -1,0 +1,27 @@
+{
+  "name": "@dauntless/sdk",
+  "version": "0.1.0",
+  "description": "Dauntless client-side verifiable inference SDK (verify: false | true, post-hoc audit, silent delayed random audits, blind sticky sessions, and unlinkable blind credits)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@noble/ed25519": "^2.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}

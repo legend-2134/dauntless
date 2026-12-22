@@ -522,10 +522,9 @@ fn proof_2_cheating_node_1bit_corrupted_tile_isolated_and_slashed() {
         // Execute all 6 interactive bisection rounds on-chain
         let sim = WatchtowerSimulator::new(&weights, &honest, &cheater);
         let disp = run_6_round_bisection_onchain(&mut env, &node_kp, &challenger, &session_id, &sim);
-        assert_eq!(disp.global_disputed_tile_idx(), target_tile);
-        assert_eq!(disp.disputed_layer, (target_tile / 16) as u16);
-        assert_eq!(disp.disputed_phase, ((target_tile % 16) / 4) as u16);
-        assert_eq!(disp.disputed_tile, (target_tile % 4) as u16);
+        assert_eq!(disp.global_disputed_tile_idx(), target_tile as u64);
+        assert_eq!(disp.disputed_step, target_tile as u64);
+        assert_eq!(disp.max_rounds, 6);
 
         let witness = sim.build_tile_witness(&disp);
 
@@ -1051,7 +1050,7 @@ int main(int argc, char** argv) {{
         let (host_next_hash, _, _) = eval_single_tile_expected_hash::<CourtSha>(
             &session_id,
             77,
-            target_tile,
+            target_tile as u64,
             4,
             24,
             &host_trace.chain_states[target_tile as usize],
@@ -1104,7 +1103,7 @@ int main(int argc, char** argv) {{
             env.send(&challenger, &[&challenger], &[ch_ix], 100_000).unwrap();
         }
         let disp = env.read_dispute(&session_id);
-        assert_eq!(disp.global_disputed_tile_idx(), target_tile);
+        assert_eq!(disp.global_disputed_tile_idx(), target_tile as u64);
         assert_eq!(disp.right_hash, host_next_hash);
 
         // Execute on-chain sBPFv3 single-tile verifier: MUST match host bit-for-bit -> honest node wins
@@ -1193,20 +1192,39 @@ fn redteam_security_invariants_ed25519_turns_geometry_and_bounds() {
     );
     assert!(env.send(&challenger, &[&challenger], &[court_only_ix], 250_000).is_err());
 
-    // 3. Invalid bisection geometry (4x4x2 = 5 rounds != 6) rejected
-    let bad_geom = ix_open_dispute(
+    // 3. Invalid bisection geometry (total_steps == 0 or total_steps > 2^48) rejected
+    let bad_zero = ix_open_dispute_parameterized(
         env.pid,
         challenger.pubkey(),
         &valid_receipt,
         1_000_000_000,
+        0,
+        64,
         4,
-        4,
-        2,
         24,
         weights.root(),
+        [0u8; 32],
+        [0u8; 32],
     );
     assert_custom_err(
-        &env.send(&challenger, &[&challenger], &bad_geom, 250_000),
+        &env.send(&challenger, &[&challenger], &bad_zero, 250_000),
+        CourtError::InvalidBisectionGeometry,
+    );
+    let bad_huge = ix_open_dispute_parameterized(
+        env.pid,
+        challenger.pubkey(),
+        &valid_receipt,
+        1_000_000_000,
+        (1u64 << 49) + 1,
+        64,
+        4,
+        24,
+        weights.root(),
+        [0u8; 32],
+        [0u8; 32],
+    );
+    assert_custom_err(
+        &env.send(&challenger, &[&challenger], &bad_huge, 250_000),
         CourtError::InvalidBisectionGeometry,
     );
 
@@ -1287,5 +1305,357 @@ fn redteam_security_invariants_ed25519_turns_geometry_and_bounds() {
     bad_x[0..4].copy_from_slice(&((1i32 << 20) + 1).to_le_bytes());
     let err = eval_q4k_tile_acc(&bad_x, &weights.blocks[0], [0, 0]).unwrap_err();
     assert_eq!(err, CourtError::ActivationOutOf20BitRange);
+}
+
+/// Helper to execute all dynamic bisection rounds on-chain against a `SparseLargeTraceOracle`.
+fn run_sparse_bisection_onchain(
+    env: &mut CourtEnv,
+    node_kp: &Keypair,
+    challenger: &Keypair,
+    session_id: &[u8; 32],
+    oracle: &SparseLargeTraceOracle,
+    honest_mode: bool,
+) -> DisputeAccount {
+    let mut rounds_executed = 0u8;
+    loop {
+        let disp = env.read_dispute(session_id);
+        if disp.status == DISPUTE_STATUS_READY_TO_RESOLVE {
+            assert_eq!(disp.round, rounds_executed);
+            assert!(disp.round <= disp.max_rounds);
+            return disp;
+        }
+        assert_eq!(disp.status, DISPUTE_STATUS_ACTIVE);
+        assert_eq!(disp.turn, TURN_DEFENDER);
+
+        let mid = disp.current_mid();
+        let mid_hash = if honest_mode {
+            oracle.honest_hash_at(mid)
+        } else {
+            oracle.defender_hash_at(mid)
+        };
+        let def_ix = ix_bisect_defender(env.pid, node_kp.pubkey(), session_id, mid_hash);
+        env.send(node_kp, &[node_kp], &[def_ix], 100_000).unwrap();
+
+        let disp_mid = env.read_dispute(session_id);
+        assert_eq!(disp_mid.turn, TURN_CHALLENGER);
+        let choose_right = if honest_mode {
+            // Malicious challenger steers specifically toward `oracle.pivot_step`
+            mid <= oracle.pivot_step
+        } else {
+            oracle.honest_hash_at(mid) == mid_hash
+        };
+        let ch_ix = ix_bisect_challenger(env.pid, challenger.pubkey(), session_id, choose_right);
+        env.send(challenger, &[challenger], &[ch_ix], 100_000).unwrap();
+        rounds_executed += 1;
+    }
+}
+
+/// Proof 6: Parameterized 20-round (~660K-step) single-token trace on-chain in LiteSVM sBPFv3:
+/// - Dishonest prover (1-bit fault at step 421,337 of 660,000) isolated in <= 20 rounds, slashed,
+///   and temporary `DisputeAccount` closed via `0x0D CloseDispute` with 100% rent refund.
+/// - Honest prover defense over 660,000 steps slashes false challenger and refunds dispute rent.
+#[test]
+fn proof_6_parameterized_20_round_660k_step_single_token_dispute_and_rent_refund() {
+    let total_steps: u64 = 660_000;
+    assert_eq!(ceil_log2_u64(total_steps), 20);
+    let pivot_step: u64 = 421_337;
+
+    let blocks: Vec<[u8; Q4K_BLOCK_BYTES]> =
+        (0..64u64).map(|i| deterministic_q4k_block(20_000 + i)).collect();
+    let weights = WeightMerkleTree::build(blocks);
+
+    // --- Case A: Dishonest prover slashed + temporary dispute account rent refund ---
+    {
+        let mut env = CourtEnv::new();
+        env.warp_slot(3_000);
+        let operator = env.funded_keypair(10_000_000_000);
+        let node_kp = env.funded_keypair(10_000_000_000);
+        let challenger = env.funded_keypair(10_000_000_000);
+
+        let initial_bond = 500_000_000u64;
+        let slash_stake = 200_000_000u64;
+        let reg = ix_register_node(env.pid, operator.pubkey(), node_kp.pubkey(), initial_bond);
+        env.send(&operator, &[&operator, &node_kp], &[reg], 100_000).unwrap();
+
+        let session_id = [0x66u8; 32];
+        let prompt_hash = [0x19u8; 32];
+        let oracle = SparseLargeTraceOracle::new(
+            session_id,
+            101,
+            prompt_hash,
+            [0u8; 32],
+            [0u8; 32],
+            total_steps,
+            16,
+            24,
+            pivot_step,
+            &weights,
+            Some(1u64),
+        );
+        assert_ne!(oracle.honest_final_root(), oracle.defender_final_root());
+
+        let node_sk = kp_to_ed25519_sk(&node_kp);
+        let receipt = CommitmentReceipt::sign(
+            &node_sk,
+            session_id,
+            101,
+            prompt_hash,
+            vec![1657],
+            oracle.defender_final_root(),
+            [0xAB; 32],
+        );
+
+        let open_ixs = ix_open_dispute_parameterized(
+            env.pid,
+            challenger.pubkey(),
+            &receipt,
+            slash_stake,
+            total_steps,
+            weights.blocks.len() as u64,
+            16,
+            24,
+            weights.root(),
+            [0u8; 32],
+            [0u8; 32],
+        );
+        env.send(&challenger, &[&challenger], &open_ixs, 250_000).unwrap();
+
+        let disp0 = env.read_dispute(&session_id);
+        assert_eq!(disp0.total_steps, total_steps);
+        assert_eq!(disp0.max_rounds, 20);
+        assert_eq!(disp0.weights_root, weights.root());
+
+        // Cannot close active dispute before resolution
+        let close_early = ix_close_dispute(env.pid, challenger.pubkey(), &session_id, challenger.pubkey());
+        assert_custom_err(
+            &env.send(&challenger, &[&challenger], &[close_early], 100_000),
+            CourtError::InvalidDisputeStatus,
+        );
+
+        // Execute all 20 rounds of binary search on-chain in LiteSVM
+        let disp = run_sparse_bisection_onchain(&mut env, &node_kp, &challenger, &session_id, &oracle, false);
+        assert_eq!(disp.disputed_step, pivot_step);
+        assert!(disp.round == 19 || disp.round == 20, "expected 19 or 20 rounds, got {}", disp.round);
+
+        // Resolve single atomic tile on sBPFv3 -> slashes cheating node
+        let witness = oracle.build_pivot_witness(&weights);
+        let resolve_ix = ix_resolve_single_tile(
+            env.pid,
+            challenger.pubkey(),
+            &session_id,
+            node_kp.pubkey().as_array(),
+            challenger.pubkey(),
+            &witness,
+        );
+        let meta = env.send(&challenger, &[&challenger], &[resolve_ix], 300_000).unwrap();
+        assert!(meta.compute_units_consumed < 300_000);
+        assert_eq!(env.read_dispute(&session_id).status, DISPUTE_STATUS_NODE_SLASHED);
+        assert_eq!(env.read_node(node_kp.pubkey().as_array()).bond_lamports, initial_bond - slash_stake);
+
+        // Close resolved DisputeAccount -> 100% temporary rent refunded to challenger!
+        let (disp_pda, _) = find_dispute_pda(&env.pid, &session_id);
+        let rent_to_refund = env.lamports(&disp_pda);
+        assert!(rent_to_refund > 0);
+        let ch_before_close = env.lamports(&challenger.pubkey());
+        let close_ix = ix_close_dispute(env.pid, challenger.pubkey(), &session_id, challenger.pubkey());
+        env.send(&challenger, &[&challenger], &[close_ix], 100_000).unwrap();
+
+        assert_eq!(env.lamports(&disp_pda), 0);
+        assert_eq!(env.lamports(&challenger.pubkey()) - ch_before_close + 5_000, rent_to_refund);
+    }
+
+    // --- Case B: Honest prover defense over 660,000 steps + rent refund ---
+    {
+        let mut env = CourtEnv::new();
+        env.warp_slot(4_000);
+        let operator = env.funded_keypair(10_000_000_000);
+        let node_kp = env.funded_keypair(10_000_000_000);
+        let challenger = env.funded_keypair(10_000_000_000);
+
+        let initial_bond = 500_000_000u64;
+        let slash_stake = 200_000_000u64;
+        let reg = ix_register_node(env.pid, operator.pubkey(), node_kp.pubkey(), initial_bond);
+        env.send(&operator, &[&operator, &node_kp], &[reg], 100_000).unwrap();
+
+        let session_id = [0x67u8; 32];
+        let prompt_hash = [0x29u8; 32];
+        let oracle = SparseLargeTraceOracle::new(
+            session_id,
+            101,
+            prompt_hash,
+            [0u8; 32],
+            [0u8; 32],
+            total_steps,
+            16,
+            24,
+            pivot_step,
+            &weights,
+            None,
+        );
+        let node_sk = kp_to_ed25519_sk(&node_kp);
+        let receipt = CommitmentReceipt::sign(
+            &node_sk,
+            session_id,
+            101,
+            prompt_hash,
+            vec![1657],
+            oracle.honest_final_root(),
+            [0xCD; 32],
+        );
+        let open_ixs = ix_open_dispute_parameterized(
+            env.pid,
+            challenger.pubkey(),
+            &receipt,
+            slash_stake,
+            total_steps,
+            weights.blocks.len() as u64,
+            16,
+            24,
+            weights.root(),
+            [0u8; 32],
+            [0u8; 32],
+        );
+        env.send(&challenger, &[&challenger], &open_ixs, 250_000).unwrap();
+
+        let disp = run_sparse_bisection_onchain(&mut env, &node_kp, &challenger, &session_id, &oracle, true);
+        assert_eq!(disp.disputed_step, pivot_step);
+
+        let witness = oracle.build_pivot_witness(&weights);
+        let resolve_ix = ix_resolve_single_tile(
+            env.pid,
+            node_kp.pubkey(),
+            &session_id,
+            node_kp.pubkey().as_array(),
+            challenger.pubkey(),
+            &witness,
+        );
+        env.send(&node_kp, &[&node_kp], &[resolve_ix], 300_000).unwrap();
+        assert_eq!(env.read_dispute(&session_id).status, DISPUTE_STATUS_CHALLENGER_SLASHED);
+        assert_eq!(env.read_node(node_kp.pubkey().as_array()).bond_lamports, initial_bond + slash_stake);
+
+        let (disp_pda, _) = find_dispute_pda(&env.pid, &session_id);
+        let rent_to_refund = env.lamports(&disp_pda);
+        let ch_before = env.lamports(&challenger.pubkey());
+        let close_ix = ix_close_dispute(env.pid, node_kp.pubkey(), &session_id, challenger.pubkey());
+        env.send(&node_kp, &[&node_kp], &[close_ix], 100_000).unwrap();
+        assert_eq!(env.lamports(&disp_pda), 0);
+        assert_eq!(env.lamports(&challenger.pubkey()) - ch_before, rent_to_refund);
+    }
+}
+
+/// Proof 7: Parameterized 30-round (~660M-step) 1,000-token multi-turn dispute with non-zero
+/// `kv_checkpoint_root` and `prev_receipt_hash` context anchoring, external blob `weights_root`,
+/// full 30-round sBPFv3 bisection, slashing, and 100% temporary dispute account rent refund.
+#[test]
+fn proof_7_parameterized_30_round_660m_step_multi_token_with_kv_checkpoint_and_rent_refund() {
+    let total_steps: u64 = 660_000_000;
+    assert_eq!(ceil_log2_u64(total_steps), 30);
+    let pivot_step: u64 = 412_345_678;
+
+    let mut env = CourtEnv::new();
+    env.warp_slot(5_000);
+    let operator = env.funded_keypair(10_000_000_000);
+    let node_kp = env.funded_keypair(10_000_000_000);
+    let challenger = env.funded_keypair(10_000_000_000);
+
+    let initial_bond = 1_000_000_000u64;
+    let slash_stake = 300_000_000u64;
+    let reg = ix_register_node(env.pid, operator.pubkey(), node_kp.pubkey(), initial_bond);
+    env.send(&operator, &[&operator, &node_kp], &[reg], 100_000).unwrap();
+
+    // External-blob model weight root (128 Q4_K weight tiles -> depth 7; scales to 48 in contract)
+    let blocks: Vec<[u8; Q4K_BLOCK_BYTES]> =
+        (0..128u64).map(|i| deterministic_q4k_block(30_000 + i)).collect();
+    let weights = WeightMerkleTree::build(blocks);
+
+    let session_id = [0x77u8; 32];
+    let prompt_hash = [0x31u8; 32];
+    let kv_checkpoint_root = [0xA1u8; 32];
+    let prev_receipt_hash = [0xB2u8; 32];
+
+    let oracle = SparseLargeTraceOracle::new(
+        session_id,
+        303,
+        prompt_hash,
+        kv_checkpoint_root,
+        prev_receipt_hash,
+        total_steps,
+        32,
+        24,
+        pivot_step,
+        &weights,
+        Some(0x80u64),
+    );
+    // Verify contextual initial hash differs from zero-context hash
+    let zero_ctx_hash = unbound_compute_court_prog::tile::compute_initial_state_hash::<CourtSha>(
+        &session_id,
+        303,
+        &prompt_hash,
+    );
+    assert_ne!(oracle.initial_hash, zero_ctx_hash);
+
+    let node_sk = kp_to_ed25519_sk(&node_kp);
+    let receipt = CommitmentReceipt::sign(
+        &node_sk,
+        session_id,
+        303,
+        prompt_hash,
+        vec![10, 20, 30, 40],
+        oracle.defender_final_root(),
+        [0xEF; 32],
+    );
+
+    let open_ixs = ix_open_dispute_parameterized(
+        env.pid,
+        challenger.pubkey(),
+        &receipt,
+        slash_stake,
+        total_steps,
+        weights.blocks.len() as u64,
+        32,
+        24,
+        weights.root(),
+        kv_checkpoint_root,
+        prev_receipt_hash,
+    );
+    env.send(&challenger, &[&challenger], &open_ixs, 250_000).unwrap();
+
+    let disp0 = env.read_dispute(&session_id);
+    assert_eq!(disp0.total_steps, total_steps);
+    assert_eq!(disp0.max_rounds, 30);
+    assert_eq!(disp0.kv_checkpoint_root, kv_checkpoint_root);
+    assert_eq!(disp0.prev_receipt_hash, prev_receipt_hash);
+    assert_eq!(disp0.left_hash, oracle.initial_hash);
+    assert!(disp0.has_turn_context());
+
+    // Execute all 30 bisection rounds on-chain in LiteSVM sBPFv3
+    let disp = run_sparse_bisection_onchain(&mut env, &node_kp, &challenger, &session_id, &oracle, false);
+    assert_eq!(disp.disputed_step, pivot_step);
+    assert!(disp.round == 29 || disp.round == 30, "expected 29 or 30 rounds, got {}", disp.round);
+
+    // Resolve single leaf tile on sBPFv3 -> slashes cheating node
+    let witness = oracle.build_pivot_witness(&weights);
+    let resolve_ix = ix_resolve_single_tile(
+        env.pid,
+        challenger.pubkey(),
+        &session_id,
+        node_kp.pubkey().as_array(),
+        challenger.pubkey(),
+        &witness,
+    );
+    let meta = env.send(&challenger, &[&challenger], &[resolve_ix], 300_000).unwrap();
+    assert!(meta.compute_units_consumed < 300_000);
+    assert_eq!(env.read_dispute(&session_id).status, DISPUTE_STATUS_NODE_SLASHED);
+    assert_eq!(env.read_node(node_kp.pubkey().as_array()).bond_lamports, initial_bond - slash_stake);
+
+    // Reclaim 100% of temporary dispute PDA rent
+    let (disp_pda, _) = find_dispute_pda(&env.pid, &session_id);
+    let rent_before = env.lamports(&disp_pda);
+    assert!(rent_before > 0);
+    let ch_before = env.lamports(&challenger.pubkey());
+    let close_ix = ix_close_dispute(env.pid, challenger.pubkey(), &session_id, challenger.pubkey());
+    env.send(&challenger, &[&challenger], &[close_ix], 100_000).unwrap();
+    assert_eq!(env.lamports(&disp_pda), 0);
+    assert_eq!(env.lamports(&challenger.pubkey()) - ch_before + 5_000, rent_before);
 }
 

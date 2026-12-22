@@ -1,6 +1,9 @@
 //! Dauntless Compute Genesis Node #1 — Verifiable Inference Server, RTX 3090 `vminfer` CUDA FFI,
-//! Automatic `ComputeCourt` Bisection Defender, and Solana Node Bond Operations.
+//! Canonical `DAUNTLESS_RCPT_V2` Binding Receipts, Unlinkable Blind-Signed Credits,
+//! Lazy `ComputeCourt` Bisection Defender, and Solana Node Bond Operations.
 
+pub mod binding_receipt;
+pub mod blind_credits;
 pub mod credits;
 pub mod cuda_ffi;
 pub mod engine;

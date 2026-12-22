@@ -1,4 +1,4 @@
-//! Pinocchio sBPFv3 instruction processor for `ComputeCourt`.
+//! Pinocchio sBPFv3 instruction processor for parameterized `ComputeCourt`.
 //!
 //! All handlers are strictly `#![no_std]`, zero-allocation, zero-floating-point, and respect
 //! Solana's 4KB sBPFv3 stack frame budget.
@@ -6,8 +6,8 @@
 use crate::receipt::{ChunkVoucherView, CommitmentReceiptView, VOUCHER_PREIMAGE_LEN};
 use crate::state::*;
 use crate::tile::{
-    acc_from_bytes, compute_initial_state_hash, eval_single_tile_expected_hash, state_hash,
-    ACC_BYTES, Q4K_BLOCK_BYTES, X_Q20_BYTES,
+    acc_from_bytes, climb_u64, compute_contextual_initial_state_hash, court_weight_leaf,
+    eval_single_tile_expected_hash, state_hash, ACC_BYTES, Q4K_BLOCK_BYTES, X_Q20_BYTES,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -17,9 +17,12 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use unbound_common::onchain::{CANONICAL_BURN_VAULT, CANONICAL_TREASURY};
-use unbound_common::vminfer::engine::{climb, tile_leaf, tree_depth, Sha};
+use unbound_common::vminfer::engine::Sha;
 
 pub const LOTTERY_COMMIT_DOMAIN: &[u8; 12] = b"CC_LOTR_V1\0\0";
+
+/// Fixed byte header of `0x04 OpenDispute` before variable `receipt_preimage`.
+pub const OPEN_DISPUTE_HEADER_LEN: usize = 129;
 
 /// SHA-256 implementation backed by `sol_sha256` syscall on sBPFv3 and `sha2::Sha256` on host.
 pub struct CourtSha;
@@ -75,6 +78,7 @@ pub fn process_instruction(
         IX_CLOSE_SESSION_ESCROW => process_close_session_escrow(program_id, accounts, data),
         IX_LOTTERY_COMMIT => process_lottery_commit(program_id, accounts, data),
         IX_LOTTERY_REVEAL => process_lottery_reveal(program_id, accounts, data),
+        IX_CLOSE_DISPUTE => process_close_dispute(program_id, accounts, data),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
@@ -173,13 +177,6 @@ fn transfer_from_pda(
 }
 
 /// Hardened Ed25519 precompile sysvar introspection.
-///
-/// Enforces:
-/// - Immediately preceding instruction (`cur_ix - 1`) is `Ed25519SigVerify`
-/// - Zero accounts on the Ed25519 precompile instruction
-/// - Single signature (`num_signatures == 1`, `padding == 0`)
-/// - `u16::MAX` self-instruction offsets for signature, pubkey, and message
-/// - Exact byte-for-byte match on `expected_signing_key` and `expected_msg`
 #[inline(never)]
 fn verify_preceding_ed25519_precompile(
     ix_sysvar: &AccountView,
@@ -246,8 +243,6 @@ fn verify_preceding_ed25519_precompile(
 
 #[inline(always)]
 fn mul_bps(amount: u64, bps: u64) -> u64 {
-    // Exact floor(amount * bps / 10_000) for all amount: u64 and bps <= 10_000,
-    // without u128 division (avoids pulling in 5.2 KB compiler_builtins u128_div_rem).
     (amount / 10_000) * bps + ((amount % 10_000) * bps) / 10_000
 }
 
@@ -310,19 +305,9 @@ fn verify_lottery_pda(
     Ok(pool)
 }
 
-#[inline(always)]
-fn is_pow2_ge2(n: u16) -> bool {
-    n >= 2 && (n & (n - 1)) == 0
-}
-
-#[inline(always)]
-fn log2_u16(n: u16) -> u8 {
-    n.trailing_zeros() as u8
-}
-
 /// Applies the node-slashed outcome: 50% of `slash_stake` from `node_pda` to challenger,
 /// 50% to protocol treasury/burn (`CANONICAL_BURN_VAULT`), and refunds challenger's counter-bond
-/// from `dispute_pda`.
+/// from `dispute_pda`. Temporary `dispute_pda` rent can then be reclaimed 100% via `0x0D CloseDispute`.
 #[inline(never)]
 fn execute_slash_node(
     program_id: &Address,
@@ -351,10 +336,8 @@ fn execute_slash_node(
     let challenger_reward = stake / 2;
     let treasury_burn = stake - challenger_reward;
 
-    // 50% of slashed bond -> challenger; 50% -> protocol burn/treasury
     transfer_from_pda(program_id, node_acc, challenger_payout, challenger_reward)?;
     transfer_from_pda(program_id, node_acc, treasury, treasury_burn)?;
-    // Return challenger's symmetric counter-bond from dispute PDA
     transfer_from_pda(program_id, dispute_acc, challenger_payout, stake)?;
 
     dispute.status = DISPUTE_STATUS_NODE_SLASHED;
@@ -390,7 +373,6 @@ fn execute_slash_challenger(
         .checked_add(stake)
         .ok_or(ProgramError::ArithmeticOverflow)?;
 
-    // 100% of challenger counter-bond -> honest node bond PDA
     transfer_from_pda(program_id, dispute_acc, node_acc, stake)?;
 
     dispute.status = DISPUTE_STATUS_CHALLENGER_SLASHED;
@@ -592,13 +574,14 @@ fn process_withdraw_bond(
 }
 
 // ============================================================================
-// 2. Interactive 6-Round Bisection Court Handlers
+// 2. Parameterized Interactive Bisection Court Handlers
 // ============================================================================
 
 /// `0x04 OpenDispute`
-/// Data (51 + receipt_preimage_len):
-///   `[0x04, bump(1B), slash_stake(8B), layer_count(2B), phase_count(2B), tile_count(2B),
-///     round_shift(1B), model_weight_root(32B), receipt_len(2B), receipt_preimage...]`
+/// Data (129 + receipt_preimage_len):
+///   `[0x04, bump(1B), slash_stake(8B), total_steps(8B), weight_tile_count(8B), phase_stride(4B),
+///     round_shift(1B), weights_root(32B), kv_checkpoint_root(32B), prev_receipt_hash(32B),
+///     receipt_len(2B), receipt_preimage...]`
 /// Accounts: `[challenger(W,S), node_pda(W), dispute_pda(W), instructions_sysvar(R), system_program(R)]`
 /// Preceding instruction MUST be `Ed25519SigVerify` for `(receipt.node_pubkey, receipt_preimage)`.
 #[inline(never)]
@@ -607,7 +590,7 @@ fn process_open_dispute(
     accounts: &mut [AccountView],
     data: &[u8],
 ) -> ProgramResult {
-    check(data.len() >= 51, ProgramError::InvalidInstructionData)?;
+    check(data.len() >= OPEN_DISPUTE_HEADER_LEN, ProgramError::InvalidInstructionData)?;
     let [challenger, node_acc, dispute_acc, ix_sysvar, sys_prog, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -620,23 +603,27 @@ fn process_open_dispute(
 
     let bump = data[1];
     let slash_stake = read_u64(data, 2);
-    let layer_count = read_u16(data, 10);
-    let phase_count = read_u16(data, 12);
-    let tile_count = read_u16(data, 14);
-    let round_shift = data[16];
-    let model_weight_root = read_32(data, 17);
-    let receipt_len = read_u16(data, 49) as usize;
-    check(data.len() == 51 + receipt_len, ProgramError::InvalidInstructionData)?;
-
+    let total_steps = read_u64(data, 10);
+    let weight_tile_count = read_u64(data, 18);
+    let phase_stride = read_u32(data, 26);
+    let round_shift = data[30];
+    let weights_root = read_32(data, 31);
+    let kv_checkpoint_root = read_32(data, 63);
+    let prev_receipt_hash = read_32(data, 95);
+    let receipt_len = read_u16(data, 127) as usize;
     check(
-        is_pow2_ge2(layer_count) && is_pow2_ge2(phase_count) && is_pow2_ge2(tile_count),
-        CourtError::InvalidBisectionGeometry.into(),
+        data.len() == OPEN_DISPUTE_HEADER_LEN + receipt_len,
+        ProgramError::InvalidInstructionData,
     )?;
-    let total_rounds = log2_u16(layer_count) + log2_u16(phase_count) + log2_u16(tile_count);
-    check(total_rounds == BISECTION_TOTAL_ROUNDS, CourtError::InvalidBisectionGeometry.into())?;
+
+    check(total_steps >= 1 && weight_tile_count >= 1 && phase_stride >= 1, CourtError::InvalidBisectionGeometry.into())?;
+    let max_rounds = ceil_log2_u64(total_steps);
+    check(max_rounds <= MAX_BISECTION_ROUNDS, CourtError::InvalidBisectionGeometry.into())?;
+    let weight_depth = ceil_log2_u64(weight_tile_count);
+    check(weight_depth <= MAX_WEIGHT_MERKLE_DEPTH, CourtError::InvalidBisectionGeometry.into())?;
     check(round_shift > 0 && round_shift < 64, CourtError::InvalidRoundShift.into())?;
 
-    let receipt_bytes = &data[51..];
+    let receipt_bytes = &data[OPEN_DISPUTE_HEADER_LEN..];
     let receipt = CommitmentReceiptView::parse(receipt_bytes)?;
     check(
         challenger.address().as_array() != &receipt.node_pubkey
@@ -644,10 +631,8 @@ fn process_open_dispute(
         ProgramError::InvalidArgument,
     )?;
 
-    // Verify native Solana Ed25519 signature of the node over the Commitment Receipt
     verify_preceding_ed25519_precompile(ix_sysvar, &receipt.node_pubkey, receipt_bytes)?;
 
-    // Validate bonded GPU node PDA and lock symmetric stake
     let mut node = verify_node_pda(program_id, node_acc, Some(&receipt.node_pubkey))?;
     check(
         node.status == NODE_STATUS_ACTIVE || node.status == NODE_STATUS_UNBONDING,
@@ -666,7 +651,6 @@ fn process_open_dispute(
         program_id,
     )?;
 
-    // Create Dispute PDA funded with rent + challenger's symmetric counter-bond
     let seeds = [
         Seed::from(DISPUTE_SEED),
         Seed::from(&receipt.session_id),
@@ -674,7 +658,6 @@ fn process_open_dispute(
     ];
     create_pda_with_extra(challenger, dispute_acc, DISPUTE_SIZE, slash_stake, program_id, &seeds)?;
 
-    // Lock symmetric stake on node bond PDA
     node.locked_bond_lamports = node
         .locked_bond_lamports
         .checked_add(slash_stake)
@@ -688,36 +671,45 @@ fn process_open_dispute(
         node.write_to(&mut n_dst)?;
     }
 
-    // Derive H[0] deterministically on-chain so neither party can spoof an unprovable pre-state
-    let initial_state_hash =
-        compute_initial_state_hash::<CourtSha>(&receipt.session_id, receipt.model_id, &receipt.prompt_hash);
+    let initial_state_hash = compute_contextual_initial_state_hash::<CourtSha>(
+        &receipt.session_id,
+        receipt.model_id,
+        &receipt.prompt_hash,
+        &kv_checkpoint_root,
+        &prev_receipt_hash,
+    );
     let slot = Clock::get()?.slot;
+    let initial_status = if total_steps == 1 {
+        DISPUTE_STATUS_READY_TO_RESOLVE
+    } else {
+        DISPUTE_STATUS_ACTIVE
+    };
 
     let dispute = DisputeAccount {
         session_id: receipt.session_id,
         node_pubkey: receipt.node_pubkey,
         challenger: *challenger.address().as_array(),
-        model_weight_root,
+        weights_root,
         prompt_hash: receipt.prompt_hash,
         logits_sha256: receipt.logits_sha256,
+        kv_checkpoint_root,
+        prev_receipt_hash,
         left_hash: initial_state_hash,
         right_hash: receipt.layer_merkle_root,
         pending_mid_hash: [0u8; 32],
         slash_stake,
         deadline_slot: slot.saturating_add(BISECTION_TIMEOUT_SLOTS),
-        model_id: receipt.model_id,
-        layer_count,
-        phase_count,
-        tile_count,
+        total_steps,
+        weight_tile_count,
         range_lo: 0,
-        range_hi: layer_count,
-        disputed_layer: 0,
-        disputed_phase: 0,
-        disputed_tile: 0,
-        stage: STAGE_LAYER,
+        range_hi: total_steps,
+        disputed_step: 0,
+        model_id: receipt.model_id,
+        phase_stride,
+        max_rounds,
         round: 0,
         turn: TURN_DEFENDER,
-        status: DISPUTE_STATUS_ACTIVE,
+        status: initial_status,
         round_shift,
         bump,
     };
@@ -765,7 +757,7 @@ fn process_bisect_step(
         )?;
         check(data.len() == 2 && data[1] <= 1, ProgramError::InvalidInstructionData)?;
         let choose_right = data[1] == 1;
-        let mid = dispute.range_lo + (dispute.range_hi - dispute.range_lo) / 2;
+        let mid = dispute.current_mid();
         if choose_right {
             dispute.range_lo = mid;
             dispute.left_hash = dispute.pending_mid_hash;
@@ -775,32 +767,13 @@ fn process_bisect_step(
         }
         dispute.pending_mid_hash = [0u8; 32];
         dispute.round = dispute.round.saturating_add(1);
+        check(dispute.round <= dispute.max_rounds, CourtError::InvalidBisectionGeometry.into())?;
 
         if dispute.range_hi - dispute.range_lo == 1 {
-            match dispute.stage {
-                STAGE_LAYER => {
-                    dispute.disputed_layer = dispute.range_lo;
-                    dispute.stage = STAGE_PHASE;
-                    dispute.range_lo = 0;
-                    dispute.range_hi = dispute.phase_count;
-                    dispute.turn = TURN_DEFENDER;
-                }
-                STAGE_PHASE => {
-                    dispute.disputed_phase = dispute.range_lo;
-                    dispute.stage = STAGE_TILE;
-                    dispute.range_lo = 0;
-                    dispute.range_hi = dispute.tile_count;
-                    dispute.turn = TURN_DEFENDER;
-                }
-                _ => {
-                    dispute.disputed_tile = dispute.range_lo;
-                    dispute.status = DISPUTE_STATUS_READY_TO_RESOLVE;
-                    dispute.turn = TURN_DEFENDER;
-                }
-            }
-        } else {
-            dispute.turn = TURN_DEFENDER;
+            dispute.disputed_step = dispute.range_lo;
+            dispute.status = DISPUTE_STATUS_READY_TO_RESOLVE;
         }
+        dispute.turn = TURN_DEFENDER;
         dispute.deadline_slot = slot.saturating_add(BISECTION_TIMEOUT_SLOTS);
     }
 
@@ -811,9 +784,6 @@ fn process_bisect_step(
 /// `0x06 TimeoutSlash`
 /// Data (1B): `[0x06]`
 /// Accounts: `[caller(S), dispute_pda(W), node_pda(W), challenger_payout(W), treasury(W)]`
-///
-/// Triggered permissionlessly once `clock.slot > dispute.deadline_slot` (strictly past 150 slots).
-/// Slashes whichever party currently holds the turn (`TURN_DEFENDER` or `TURN_CHALLENGER`).
 #[inline(never)]
 fn process_timeout_slash(
     program_id: &Address,
@@ -873,9 +843,9 @@ fn process_timeout_slash(
 /// Data: `[0x07, proof_depth(1B), proof_nodes(32 * depth), chain_in(32B), x_q20(1024B), acc_in(16B), q4k_block(144B)]`
 /// Accounts: `[caller(S), dispute_pda(W), node_pda(W), challenger_payout(W), treasury(W)]`
 ///
-/// Re-executes the single isolated 20-bit integer Q4_K_M tile on-chain using the exact
-/// `unbound-vminfer-prog` tile accumulator math (`kernels::tile_dot` + `acc_round`), verifies the
-/// pre-state commitment and weight Merkle proof, and atomically slashes the guilty party.
+/// Re-executes the single isolated atomic 20-bit integer Q4_K_M step on-chain inside sBPFv3,
+/// verifies the pre-state commitment and Merkle inclusion proof against canonical `weights_root`,
+/// and atomically slashes the guilty party.
 #[inline(never)]
 fn process_resolve_single_tile(
     program_id: &Address,
@@ -915,7 +885,7 @@ fn process_resolve_single_tile(
     )?;
 
     let proof_depth = data[1] as usize;
-    let expected_depth = tree_depth(dispute.total_tiles()) as usize;
+    let expected_depth = ceil_log2_u64(dispute.weight_tile_count) as usize;
     check(proof_depth == expected_depth, CourtError::InvalidWeightMerkleProof.into())?;
 
     let proof_end = 2 + proof_depth * 32;
@@ -935,33 +905,34 @@ fn process_resolve_single_tile(
     acc_in_bytes.copy_from_slice(acc_in_slice);
     let acc_in = acc_from_bytes(&acc_in_bytes);
 
-    let global_idx = dispute.global_disputed_tile_idx();
+    let step_idx = dispute.disputed_step;
+    let weight_idx = dispute.weight_tile_idx();
 
     // 1. Verify pre-state hash matches agreed `dispute.left_hash`
     let pre_hash = state_hash::<CourtSha>(
         &dispute.session_id,
         dispute.model_id,
-        global_idx,
+        step_idx,
         &chain_in,
         x_q20_bytes,
         &acc_in_bytes,
     );
     check(pre_hash == dispute.left_hash, CourtError::InvalidPreStateHash.into())?;
 
-    // 2. Verify Q4_K weight block inclusion against `dispute.model_weight_root`
-    let leaf = tile_leaf::<CourtSha>(0, global_idx, q4k_block);
-    let computed_root = climb::<CourtSha>(leaf, global_idx, proof_nodes);
+    // 2. Verify Q4_K weight block inclusion against canonical `dispute.weights_root`
+    let leaf = court_weight_leaf::<CourtSha>(weight_idx, q4k_block);
+    let computed_root = climb_u64::<CourtSha>(leaf, weight_idx, proof_nodes);
     check(
-        computed_root == dispute.model_weight_root,
+        computed_root == dispute.weights_root,
         CourtError::InvalidWeightMerkleProof.into(),
     )?;
 
-    // 3. Re-execute exact 20-bit integer Q4_K_M tile accumulator math on-chain
+    // 3. Re-execute exact 20-bit integer Q4_K_M single atomic tile step on-chain
     let (expected_right_hash, _acc_out, _y_q24) = eval_single_tile_expected_hash::<CourtSha>(
         &dispute.session_id,
         dispute.model_id,
-        global_idx,
-        dispute.tile_count,
+        step_idx,
+        dispute.phase_stride,
         dispute.round_shift,
         &chain_in,
         x_q20_bytes,
@@ -969,7 +940,7 @@ fn process_resolve_single_tile(
         q4k_block,
     )?;
 
-    // 4. Verdict: bit-exact match proves honest node (slash false challenger); mismatch proves cheater (slash node)
+    // 4. Verdict: exact match proves honest node (slash false challenger); mismatch slashes node
     if expected_right_hash == dispute.right_hash {
         execute_slash_challenger(program_id, dispute_acc, node_acc, &mut dispute, &mut node)
     } else {
@@ -985,15 +956,63 @@ fn process_resolve_single_tile(
     }
 }
 
+/// `0x0D CloseDispute`
+/// Data (1B): `[0x0D]`
+/// Accounts: `[caller(S), dispute_pda(W), rent_recipient(W)]`
+///
+/// Closes a resolved `DisputeAccount` (`NODE_SLASHED` or `CHALLENGER_SLASHED`), zeroing all bytes
+/// to prevent revival and refunding 100% of temporary dispute account rent back to `dispute.challenger`
+/// (who funded the PDA rent on `OpenDispute`).
+#[inline(never)]
+fn process_close_dispute(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    check(data.len() == 1, ProgramError::InvalidInstructionData)?;
+    let [caller, dispute_acc, rent_recipient, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    check(
+        caller.is_signer() && dispute_acc.is_writable() && rent_recipient.is_writable(),
+        ProgramError::MissingRequiredSignature,
+    )?;
+    check(
+        dispute_acc.address() != rent_recipient.address(),
+        ProgramError::InvalidAccountData,
+    )?;
+
+    let dispute = verify_dispute_pda(program_id, dispute_acc)?;
+    check(
+        dispute.status == DISPUTE_STATUS_NODE_SLASHED
+            || dispute.status == DISPUTE_STATUS_CHALLENGER_SLASHED,
+        CourtError::InvalidDisputeStatus.into(),
+    )?;
+    check(
+        rent_recipient.address().as_array() == &dispute.challenger,
+        ProgramError::InvalidAccountData,
+    )?;
+
+    let rent_lamports = dispute_acc.lamports();
+    {
+        let mut d_dst = dispute_acc.try_borrow_mut()?;
+        d_dst.fill(0);
+    }
+    dispute_acc.set_lamports(0);
+    let new_bal = rent_recipient
+        .lamports()
+        .checked_add(rent_lamports)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+    rent_recipient.set_lamports(new_bal);
+    Ok(())
+}
+
 // ============================================================================
 // 3. Per-Chunk Payment Voucher Escrow & Watchtower Lottery Pool Handlers
 // ============================================================================
 
 /// `0x08 OpenSessionEscrow`
-/// Data (53B):
-///   `[0x08, escrow_bump(1B), lottery_bump(1B), session_id(32B), deposit_lamports(8B),
-///     protocol_fee_bps(2B), ttl_slots(8B)]`
-/// Accounts: `[user(W,S), node_pda(R), escrow_pda(W), lottery_pool_pda(W), system_program(R)]`
 #[inline(never)]
 fn process_open_session_escrow(
     program_id: &Address,
@@ -1027,7 +1046,6 @@ fn process_open_session_escrow(
     let node = verify_node_pda(program_id, node_acc, None)?;
     check(node.status == NODE_STATUS_ACTIVE, CourtError::InvalidNodeStatus.into())?;
 
-    // Lazily initialize singleton WatchtowerLotteryPool PDA if not yet created
     let lottery_bump_seed = [lottery_bump];
     check_pda(lottery_acc, &[LOTTERY_SEED, &lottery_bump_seed], program_id)?;
     if lottery_acc.data_len() == 0 {
@@ -1081,9 +1099,6 @@ fn process_open_session_escrow(
 }
 
 /// `0x09 SettleChunkVoucher`
-/// Data (165B): `[0x09, voucher_preimage(164B)]`
-/// Accounts: `[node_signer(S), escrow_pda(W), node_payout(W), treasury(W), lottery_pool_pda(W), instructions_sysvar(R)]`
-/// Preceding instruction MUST be `Ed25519SigVerify` for `(escrow.user, voucher_preimage)`.
 #[inline(never)]
 fn process_settle_chunk_voucher(
     program_id: &Address,
@@ -1149,7 +1164,6 @@ fn process_settle_chunk_voucher(
         CourtError::EscrowInsufficientBalance.into(),
     )?;
 
-    // Verify user's Ed25519 signature over the canonical 164-byte chunk voucher preimage
     verify_preceding_ed25519_precompile(ix_sysvar, &escrow.user, voucher_bytes)?;
 
     let delta = voucher.cumulative_lamports - escrow.settled_lamports;
@@ -1189,8 +1203,6 @@ fn process_settle_chunk_voucher(
 }
 
 /// `0x0A CloseSessionEscrow`
-/// Data (1B): `[0x0A]`
-/// Accounts: `[user(W,S), escrow_pda(W)]`
 #[inline(never)]
 fn process_close_session_escrow(
     program_id: &Address,
@@ -1228,8 +1240,6 @@ fn process_close_session_escrow(
 }
 
 /// `0x0B LotteryCommitSpotCheck`
-/// Data (33B): `[0x0B, commit_hash(32B)]`
-/// Accounts: `[watchtower(S), lottery_pool_pda(W)]`
 #[inline(never)]
 fn process_lottery_commit(
     program_id: &Address,
@@ -1263,8 +1273,6 @@ fn process_lottery_commit(
 }
 
 /// `0x0C LotteryRevealSpotCheck`
-/// Data (65B): `[0x0C, session_id(32B), secret_nonce(32B)]`
-/// Accounts: `[watchtower(W,S), lottery_pool_pda(W)]`
 #[inline(never)]
 fn process_lottery_reveal(
     program_id: &Address,

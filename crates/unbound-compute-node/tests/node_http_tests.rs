@@ -589,11 +589,9 @@ async fn http_genesis_node_defends_live_litesvm_compute_court_dispute() {
             .post(format!("{base}/v1/dispute/midpoint"))
             .json(&json!({
                 "session_id": session_hex,
-                "stage": disp.stage,
-                "range_lo": disp.range_lo,
-                "range_hi": disp.range_hi,
-                "disputed_layer": disp.disputed_layer,
-                "disputed_phase": disp.disputed_phase,
+                "stage": 255u8,
+                "range_lo": disp.range_lo as u16,
+                "range_hi": disp.range_hi as u16,
             }))
             .send()
             .await
@@ -622,9 +620,7 @@ async fn http_genesis_node_defends_live_litesvm_compute_court_dispute() {
         .post(format!("{base}/v1/dispute/tile-proof"))
         .json(&json!({
             "session_id": session_hex,
-            "disputed_layer": disp.disputed_layer,
-            "disputed_phase": disp.disputed_phase,
-            "disputed_tile": disp.disputed_tile,
+            "global_tile_idx": disp.disputed_step as u32,
         }))
         .send()
         .await
@@ -1033,7 +1029,8 @@ async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof(
     assert_eq!(rcpt["node_pubkey"], node_kp.pubkey().to_string());
     assert_eq!(rcpt["node_bond_pda"], state.node_bond_pda.to_string());
     assert_eq!(rcpt["backend"], "cpu-ref");
-    assert_eq!(rcpt["verified_tiles"], 64);
+    assert_eq!(rcpt["trace_materialized"], false);
+    assert_eq!(state.engine.lazy_traces_generated(), 0, "happy path must have zero trace overhead");
     assert_eq!(rcpt["receipt_sig_hex"].as_str().unwrap(), hdr_sig);
     assert_eq!(rcpt["session_id"].as_str().unwrap(), hdr_sid);
     assert_eq!(rcpt["program_id"].as_str().unwrap(), hdr_pid);
@@ -1055,18 +1052,22 @@ async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof(
         hex::encode(expected_seed)
     );
 
-    // Verify DAUNTLESS_CC_R01 Ed25519 signature strictly
-    let preimage = hex::decode(rcpt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
-    let sig_bytes: [u8; 64] = hex::decode(&hdr_sig).unwrap().try_into().unwrap();
-    let parsed = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
-    assert_eq!(parsed.prompt_hash, expected_seed);
-    assert_eq!(parsed.node_pubkey, *node_kp.pubkey().as_array());
-    assert_eq!(hex::encode(parsed.session_id), hdr_sid);
-    let vk = VerifyingKey::from_bytes(&parsed.node_pubkey).unwrap();
-    vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
-        .expect("chat completion receipt signature must verify strictly");
+    // Verify canonical DAUNTLESS_RCPT_V2 BindingReceipt Ed25519 signature strictly
+    let binding: unbound_compute_node::binding_receipt::BindingReceipt =
+        serde_json::from_value(body["binding_receipt"].clone()).expect("valid binding_receipt JSON");
+    assert_eq!(binding.version, "2");
+    assert_eq!(binding.model_id, "unbound-35b-q4_k_m");
+    assert_eq!(binding.prompt_hash, hex::encode(expected_prompt_hash));
+    assert_eq!(binding.output_hash, hex::encode(expected_completion_sha256));
+    assert_eq!(binding.node_pubkey, node_kp.pubkey().to_string());
+    assert_eq!(binding.signature, hdr_sig);
+    binding
+        .verify_strict()
+        .expect("binding receipt Ed25519 signature must verify strictly");
 
-    // 3. Verify POST /v1/dispute/tile-proof works for this chat completion session_id
+    let session_bytes: [u8; 32] = hex::decode(&hdr_sid).unwrap().try_into().unwrap();
+
+    // 3. Verify POST /v1/dispute/tile-proof lazily materializes trace for this chat session_id
     let proof_resp = http
         .post(format!("{base}/v1/dispute/tile-proof"))
         .json(&json!({
@@ -1077,6 +1078,7 @@ async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof(
         .await
         .unwrap();
     assert_eq!(proof_resp.status(), 200);
+    assert_eq!(state.engine.lazy_traces_generated(), 1, "dispute query triggers lazy trace generation");
     let proof: Value = proof_resp.json().await.unwrap();
     assert_eq!(proof["session_id"], hdr_sid);
     assert_eq!(proof["global_tile_idx"], 17);
@@ -1097,7 +1099,7 @@ async fn chat_completions_receipt_signature_headers_stream_error_and_tile_proof(
     let x_q20 = hex::decode(proof["x_q20_hex"].as_str().unwrap()).unwrap();
     let acc_in = hex::decode(proof["acc_in_hex"].as_str().unwrap()).unwrap();
     let (expected_right, _, y_q24) = eval_single_tile_expected_hash::<CourtSha>(
-        &parsed.session_id,
+        &session_bytes,
         1,
         17,
         4,
@@ -1883,27 +1885,23 @@ async fn chat_completions_batch_fans_out_concurrently_verifies_receipts_and_dedu
         expected_prompt_tokens += p_tok;
         expected_completion_tokens += c_tok;
 
-        // Strictly verify Ed25519 DAUNTLESS_CC_R01 receipt for each item
+        // Strictly verify Ed25519 DAUNTLESS_RCPT_V2 binding receipt for each item
         let rcpt = &item["dauntless_receipt"];
         assert_eq!(rcpt["program_id"], program_id.to_string());
         assert_eq!(rcpt["node_pubkey"], node_kp_out.pubkey().to_string());
-        assert_eq!(rcpt["verified_tiles"], 64);
+        assert_eq!(rcpt["trace_materialized"], false);
 
         let sid = rcpt["session_id"].as_str().unwrap().to_string();
         assert!(seen_sessions.insert(sid.clone()), "session IDs must be unique");
 
-        let preimage = hex::decode(rcpt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
-        let sig_bytes: [u8; 64] = hex::decode(rcpt["receipt_sig_hex"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let parsed = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
-        assert_eq!(parsed.node_pubkey, *node_kp_out.pubkey().as_array());
-        let vk = VerifyingKey::from_bytes(&parsed.node_pubkey).unwrap();
-        vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
-            .expect("batch receipt Ed25519 signature must verify strictly");
+        let binding: unbound_compute_node::binding_receipt::BindingReceipt =
+            serde_json::from_value(item["binding_receipt"].clone()).expect("valid binding_receipt");
+        assert_eq!(binding.node_pubkey, node_kp_out.pubkey().to_string());
+        binding
+            .verify_strict()
+            .expect("batch binding receipt Ed25519 signature must verify strictly");
 
-        // Verify trace is cached and serves /v1/dispute/tile-proof
+        // Verify lazy trace materialization serves /v1/dispute/tile-proof on demand
         let proof_resp = http
             .post(format!("{base}/v1/dispute/tile-proof"))
             .json(&json!({ "session_id": sid, "global_tile_idx": (i as u32) * 7 }))
@@ -2078,18 +2076,14 @@ async fn demo_chat_success_validation_and_per_ip_rate_limit() {
         assert_eq!(body["remaining_demo_calls"], expected_rem);
         assert!(body["usage"]["total_tokens"].as_u64().unwrap() > 0);
 
-        // Verify Ed25519 DAUNTLESS_CC_R01 receipt signature strictly
+        // Verify Ed25519 DAUNTLESS_RCPT_V2 binding receipt signature strictly
         let receipt = &body["dauntless_receipt"];
-        let preimage = hex::decode(receipt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
-        let sig_bytes: [u8; 64] = hex::decode(receipt["receipt_sig_hex"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let parsed = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
-        assert_eq!(parsed.node_pubkey, *node_kp.pubkey().as_array());
-        let vk = VerifyingKey::from_bytes(&parsed.node_pubkey).unwrap();
-        vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
-            .expect("Ed25519 receipt signature valid");
+        let binding: unbound_compute_node::binding_receipt::BindingReceipt =
+            serde_json::from_value(receipt.clone()).expect("valid DAUNTLESS_RCPT_V2 binding receipt");
+        assert_eq!(binding.node_pubkey, node_kp.pubkey().to_string());
+        binding
+            .verify_strict()
+            .expect("Ed25519 binding receipt signature valid");
 
         // Verify sample_tile_proof matches cached /v1/dispute/tile-proof for tile 0
         let sample = &body["sample_tile_proof"];
@@ -3615,9 +3609,9 @@ async fn chat_completions_sse_streaming_receipt_tile_proof_and_credit_deduction(
     let rcpt = &final_chunk["dauntless_receipt"];
     assert_eq!(rcpt["program_id"], program_id.to_string());
     assert_eq!(rcpt["node_pubkey"], node_kp.pubkey().to_string());
-    assert_eq!(rcpt["verified_tiles"], 64);
+    assert_eq!(rcpt["trace_materialized"], false);
 
-    // Strictly verify Ed25519 DAUNTLESS_CC_R01 signature and prompt/completion hashes
+    // Strictly verify Ed25519 DAUNTLESS_RCPT_V2 binding signature and prompt/completion hashes
     let expected_prompt_hash = CourtSha::hashv(&[&serde_json::to_vec(&messages).unwrap()]);
     let expected_completion_sha256 = CourtSha::hashv(&[streamed_text.as_bytes()]);
     let expected_seed = CourtSha::hashv(&[&expected_prompt_hash, &expected_completion_sha256]);
@@ -3634,17 +3628,13 @@ async fn chat_completions_sse_streaming_receipt_tile_proof_and_credit_deduction(
         hex::encode(expected_seed)
     );
 
-    let preimage = hex::decode(rcpt["receipt_preimage_hex"].as_str().unwrap()).unwrap();
-    let sig_bytes: [u8; 64] = hex::decode(rcpt["receipt_sig_hex"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let parsed_rcpt = CommitmentReceiptView::parse(&preimage).expect("valid DAUNTLESS_CC_R01");
-    assert_eq!(parsed_rcpt.prompt_hash, expected_seed);
-    assert_eq!(parsed_rcpt.node_pubkey, *node_kp.pubkey().as_array());
-    let vk = VerifyingKey::from_bytes(&parsed_rcpt.node_pubkey).unwrap();
-    vk.verify_strict(&preimage, &Signature::from_bytes(&sig_bytes))
-        .expect("SSE dauntless_receipt Ed25519 signature must verify strictly");
+    let binding: unbound_compute_node::binding_receipt::BindingReceipt =
+        serde_json::from_value(final_chunk["binding_receipt"].clone()).expect("valid SSE binding_receipt");
+    assert_eq!(binding.node_pubkey, node_kp.pubkey().to_string());
+    assert_eq!(binding.output_hash, hex::encode(expected_completion_sha256));
+    binding
+        .verify_strict()
+        .expect("SSE binding_receipt Ed25519 signature must verify strictly");
 
     // 4. Verify chat_semaphore permit was released immediately
     assert_eq!(state.chat_semaphore.available_permits(), 4);
@@ -4032,4 +4022,254 @@ async fn network_register_endpoint_verifies_sig_bond_ssrf_and_merges_into_nodes(
     assert!(html.contains("/v1/network/register-endpoint"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn verifiable_client_protocol_no_verify_flag_zero_happy_path_trace_and_lazy_commitment() {
+    use base64::Engine as _;
+    use unbound_compute_node::binding_receipt::BindingReceipt;
+
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let (base, node_kp, _program_id, state) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        require_payment: false,
+        max_chat_tokens: 64,
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. Core Principle #1: server MUST reject any server-side `verify` flag (`true` or `false`)
+    for flag in [json!(true), json!(false)] {
+        let rej = http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "unbound-35b-q4_k_m",
+                "messages": [{"role": "user", "content": "test"}],
+                "verify": flag
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rej.status(), 400, "server-side verify flag must be rejected");
+        let err_json: Value = rej.json().await.unwrap();
+        assert!(err_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("client-side"));
+
+        let rej_infer = http
+            .post(format!("{base}/v1/infer"))
+            .json(&json!({
+                "prompt": "test",
+                "max_tokens": 4,
+                "verify": flag
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rej_infer.status(), 400);
+    }
+
+    // 2. Normal completion returns canonical DAUNTLESS_RCPT_V2 BindingReceipt in body & headers
+    //    with ZERO happy-path trace generation overhead (`lazy_traces_generated() == 0`).
+    let kv_hex = "aa".repeat(32);
+    let prev_hex = "bb".repeat(32);
+    let resp = http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Determinism check"}],
+            "kv_checkpoint_hash": kv_hex,
+            "prev_receipt_hash": prev_hex
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        state.engine.lazy_traces_generated(),
+        0,
+        "happy-path completion must NOT build execution traces or Merkle proofs"
+    );
+
+    let hdr_binding_b64 = resp
+        .headers()
+        .get("x-dauntless-binding-receipt")
+        .expect("X-Dauntless-Binding-Receipt header present")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let hdr_out_hash = resp
+        .headers()
+        .get("x-dauntless-output-hash")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let hdr_sid = resp
+        .headers()
+        .get("x-dauntless-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let body: Value = resp.json().await.unwrap();
+    let body_binding: BindingReceipt =
+        serde_json::from_value(body["binding_receipt"].clone()).unwrap();
+    let hdr_binding: BindingReceipt = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&hdr_binding_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_binding, hdr_binding);
+    assert_eq!(body_binding.version, "2");
+    assert_eq!(body_binding.output_hash, hdr_out_hash);
+    assert_eq!(body_binding.kv_checkpoint_hash, kv_hex);
+    assert_eq!(body_binding.prev_receipt_hash, prev_hex);
+    assert_eq!(body_binding.node_pubkey, node_kp.pubkey().to_string());
+    body_binding.verify_strict().unwrap();
+
+    // 3. Lazy bisection commitment hook ONLY triggers when a dispute challenge arrives!
+    let c1: Value = http
+        .post(format!("{base}/v1/dispute/commitment"))
+        .json(&json!({
+            "session_id": hdr_sid,
+            "step_index": 32
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c1["trace_materialized_now"], true);
+    assert_eq!(c1["total_steps"], 64);
+    assert_eq!(c1["max_rounds"], 6);
+    assert_eq!(c1["step_index"], 32);
+    assert_eq!(state.engine.lazy_traces_generated(), 1);
+
+    // Second dispute query on the same session reuses cached trace
+    let c2: Value = http
+        .post(format!("{base}/v1/dispute/commitment"))
+        .json(&json!({
+            "session_id": hdr_sid,
+            "step_index": 48
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c2["trace_materialized_now"], false);
+    assert_eq!(state.engine.lazy_traces_generated(), 1);
+}
+
+#[tokio::test]
+async fn blind_credits_mint_unblind_redeem_double_spend_and_settle_e2e() {
+    use base64::Engine as _;
+    use num_bigint::BigUint;
+    use unbound_compute_node::blind_credits::{
+        fdh_hash_token, mod_inverse, BlindMintPublicKey, UnblindedCreditToken,
+    };
+
+    let mock_llama = spawn_mock_llama_upstream(0).await;
+    let (base, node_kp, _program_id, _state) = spawn_test_server_with_opts(TestServerOpts {
+        llama_server: Some(mock_llama),
+        require_payment: true,
+        api_keys: vec!["mint-admin-key".to_string()],
+        max_chat_tokens: 64,
+        ..TestServerOpts::default()
+    })
+    .await;
+    let http = Client::new();
+
+    // 1. Fetch public RSA blind mint key
+    let pk_resp: Value = http
+        .get(format!("{base}/v1/credits/blind-pubkey"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pubkey: BlindMintPublicKey =
+        serde_json::from_value(pk_resp["public_key"].clone()).unwrap();
+    let n = BigUint::parse_bytes(pubkey.n_hex.as_bytes(), 16).unwrap();
+    let e = BigUint::parse_bytes(pubkey.e_hex.as_bytes(), 16).unwrap();
+
+    // 2. Client locally blinds a fresh secret token_id (mint never sees token_id!)
+    let token_id = [0x9Cu8; 32];
+    let m = fdh_hash_token(&token_id, pubkey.denomination_tokens, &n, pubkey.modulus_bytes);
+    let r = BigUint::from(123_456_789_101_112_131u128);
+    let r_inv = mod_inverse(&r, &n).unwrap();
+    let blinded = (&m * r.modpow(&e, &n)) % &n;
+    let blinded_hex = hex::encode(blinded.to_bytes_be());
+
+    // 3. Mint signs blinded message using prepaid Bearer auth
+    let mint_resp: Value = http
+        .post(format!("{base}/v1/credits/blind-mint"))
+        .header("Authorization", "Bearer mint-admin-key")
+        .json(&json!({ "blinded_message_hex": blinded_hex }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s_prime_hex = mint_resp["blind_signature_hex"].as_str().unwrap();
+    let s_prime = BigUint::parse_bytes(s_prime_hex.as_bytes(), 16).unwrap();
+    let s = (&s_prime * &r_inv) % &n;
+
+    let unblinded = UnblindedCreditToken {
+        token_id_hex: hex::encode(token_id),
+        signature_hex: hex::encode(s.to_bytes_be()),
+        denomination_tokens: pubkey.denomination_tokens,
+    };
+    let hdr_val = base64::engine::general_purpose::STANDARD
+        .encode(serde_json::to_vec(&unblinded).unwrap());
+
+    // 4. Redeem unlinkable token on /v1/chat/completions WITHOUT any Authorization / API key!
+    let chat_ok = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("X-Dauntless-Blind-Credit", &hdr_val)
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Unlinkable blind credit call"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_ok.status(), 200);
+
+    // 5. Replaying the same blind credit token MUST return 402 Payment Required (double-spend blocked!)
+    let replay = http
+        .post(format!("{base}/v1/chat/completions"))
+        .header("X-Dauntless-Blind-Credit", &hdr_val)
+        .json(&json!({
+            "model": "unbound-35b-q4_k_m",
+            "messages": [{"role": "user", "content": "Replay attempt"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 402);
+
+    // 6. Batch-settle operator payout and verify exact accounting conservation!
+    let settle: Value = http
+        .post(format!("{base}/v1/credits/blind-settle"))
+        .json(&json!({ "operator_id": node_kp.pubkey().to_string() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settle["settled_now_tokens"], pubkey.denomination_tokens);
+    assert_eq!(settle["accounting"]["conservation_ok"], true);
+    assert_eq!(settle["accounting"]["spent_nullifiers_count"], 1);
+    assert_eq!(settle["accounting"]["unredeemed_supply_tokens"], 0);
 }

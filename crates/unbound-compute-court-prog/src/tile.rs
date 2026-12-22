@@ -7,7 +7,7 @@
 
 use crate::state::CourtError;
 use unbound_common::vminfer::{
-    engine::Sha,
+    engine::{tile_leaf, Sha},
     fx::{norm_shift, shift},
     kernels::{acc_round, tile_dot, Acc, Q4_K},
 };
@@ -26,6 +26,7 @@ pub const X_Q20_MAX_ABS: i32 = 1 << 20;
 pub const STATE_HASH_DOMAIN: &[u8; 12] = b"CC_STATE_V1\0";
 pub const CHAIN_HASH_DOMAIN: &[u8; 12] = b"CC_CHAIN_V1\0";
 pub const INIT_X_DOMAIN: &[u8; 12] = b"CC_INITX_V1\0";
+pub const CTX_CHAIN_DOMAIN: &[u8; 12] = b"CC_CTX_V1\0\0\0";
 
 /// Encodes an `Acc` (`[u64; 2]`) to 16 little-endian bytes.
 #[inline(always)]
@@ -44,31 +45,73 @@ pub fn acc_from_bytes(b: &[u8]) -> Acc {
     [lo, hi]
 }
 
+/// Canonical weight tile Merkle leaf hash supporting both legacy 16-bit `vminfer::tile_leaf`
+/// indices (`tile_idx <= u16::MAX`) and arbitrary 64-bit external-blob weight trees (`tile_idx > u16::MAX`).
+#[inline(never)]
+pub fn court_weight_leaf<S: Sha>(tile_idx: u64, payload: &[u8]) -> [u8; 32] {
+    if tile_idx <= u16::MAX as u64 {
+        tile_leaf::<S>(0, tile_idx as u32, payload)
+    } else {
+        let t = tile_idx.to_le_bytes();
+        let hdr = [0u8, 0xFF, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]];
+        S::hashv(&[&hdr, payload])
+    }
+}
+
+/// Merkle root climb over 64-bit leaf indices (matches `unbound_common::vminfer::engine::climb`
+/// identically for indices `< 2^32` and scales cleanly to depth 48+).
+#[inline(never)]
+pub fn climb_u64<S: Sha>(mut h: [u8; 32], mut at: u64, path: &[u8]) -> [u8; 32] {
+    for sib in path.as_chunks::<32>().0 {
+        h = if at & 1 == 0 {
+            S::hashv(&[&[1], &h, sib])
+        } else {
+            S::hashv(&[&[1], sib, &h])
+        };
+        at >>= 1;
+    }
+    h
+}
+
 /// Canonical boundary state hash committing to `(session_id, model_id, step_idx, chain_hash, x_q20, acc)`.
 ///
-/// Chaining `chain_hash` absorbs every single bit of every tile's 128-bit accumulator `acc_out`
-/// and settled `y_q24` into `H[t+1]` through `H[total_tiles] == layer_merkle_root`, guaranteeing
-/// that even a 1-bit flip in bit 0 of any tile cannot be masked by phase rounding or resets.
+/// For `step_idx <= u32::MAX`, encodes `step_idx` as 4-byte LE for 100% compatibility with existing
+/// 64-step traces; for `step_idx > u32::MAX`, encodes the full 8-byte LE `u64` with a length-unambiguous
+/// high-word tag so frontier traces past 4.29B steps never collide.
 #[inline(never)]
 pub fn state_hash<S: Sha>(
     session_id: &[u8; 32],
     model_id: u32,
-    step_idx: u32,
+    step_idx: u64,
     chain_hash: &[u8; 32],
     x_q20_bytes: &[u8],
     acc_bytes: &[u8; ACC_BYTES],
 ) -> [u8; 32] {
     let mid = model_id.to_le_bytes();
-    let step = step_idx.to_le_bytes();
-    S::hashv(&[
-        STATE_HASH_DOMAIN,
-        session_id,
-        &mid,
-        &step,
-        chain_hash,
-        x_q20_bytes,
-        acc_bytes,
-    ])
+    if step_idx <= u32::MAX as u64 {
+        let step = (step_idx as u32).to_le_bytes();
+        S::hashv(&[
+            STATE_HASH_DOMAIN,
+            session_id,
+            &mid,
+            &step,
+            chain_hash,
+            x_q20_bytes,
+            acc_bytes,
+        ])
+    } else {
+        let step = step_idx.to_le_bytes();
+        S::hashv(&[
+            STATE_HASH_DOMAIN,
+            session_id,
+            &mid,
+            &[0xFF],
+            &step,
+            chain_hash,
+            x_q20_bytes,
+            acc_bytes,
+        ])
+    }
 }
 
 /// Advances the rolling per-tile commitment chain by absorbing all 128 bits of `acc_out` and `y_q24`.
@@ -80,6 +123,22 @@ pub fn next_chain_hash<S: Sha>(
 ) -> [u8; 32] {
     let y_bytes = y_q24.to_le_bytes();
     S::hashv(&[CHAIN_HASH_DOMAIN, prev_chain, acc_out_bytes, &y_bytes])
+}
+
+/// Derives the initial rolling chain anchor `chain[0]`:
+/// - `[0u8; 32]` when both `kv_checkpoint_root` and `prev_receipt_hash` are zero (single-turn / turn 0).
+/// - `SHA-256("CC_CTX_V1\0\0\0" || kv_checkpoint_root || prev_receipt_hash)` for multi-turn disputes
+///   so bisection strictly anchors the disputed turn to the agreed prior KV root & receipt chain.
+#[inline(never)]
+pub fn derive_initial_chain_hash<S: Sha>(
+    kv_checkpoint_root: &[u8; 32],
+    prev_receipt_hash: &[u8; 32],
+) -> [u8; 32] {
+    if kv_checkpoint_root == &[0u8; 32] && prev_receipt_hash == &[0u8; 32] {
+        [0u8; 32]
+    } else {
+        S::hashv(&[CTX_CHAIN_DOMAIN, kv_checkpoint_root, prev_receipt_hash])
+    }
 }
 
 /// Deterministically derives the initial 20-bit activation vector `x_0` (`[i32; 256]` packed as
@@ -111,18 +170,36 @@ pub fn derive_initial_x_q20_bytes<S: Sha>(prompt_hash: &[u8; 32], out: &mut [u8;
     }
 }
 
-/// Computes `H[0]` on-chain in a dedicated stack frame (~1.2 KB total).
+/// Computes `H[0]` on-chain in a dedicated stack frame (~1.2 KB total) with zero turn context.
 #[inline(never)]
 pub fn compute_initial_state_hash<S: Sha>(
     session_id: &[u8; 32],
     model_id: u32,
     prompt_hash: &[u8; 32],
 ) -> [u8; 32] {
+    compute_contextual_initial_state_hash::<S>(
+        session_id,
+        model_id,
+        prompt_hash,
+        &[0u8; 32],
+        &[0u8; 32],
+    )
+}
+
+/// Computes `H[0]` on-chain anchored to optional multi-turn `(kv_checkpoint_root, prev_receipt_hash)`.
+#[inline(never)]
+pub fn compute_contextual_initial_state_hash<S: Sha>(
+    session_id: &[u8; 32],
+    model_id: u32,
+    prompt_hash: &[u8; 32],
+    kv_checkpoint_root: &[u8; 32],
+    prev_receipt_hash: &[u8; 32],
+) -> [u8; 32] {
     let mut x0 = [0u8; X_Q20_BYTES];
     derive_initial_x_q20_bytes::<S>(prompt_hash, &mut x0);
-    let zero_chain = [0u8; 32];
+    let init_chain = derive_initial_chain_hash::<S>(kv_checkpoint_root, prev_receipt_hash);
     let zero_acc = [0u8; ACC_BYTES];
-    state_hash::<S>(session_id, model_id, 0, &zero_chain, &x0, &zero_acc)
+    state_hash::<S>(session_id, model_id, 0, &init_chain, &x0, &zero_acc)
 }
 
 /// Executes one exact 20-bit integer Q4_K_M tile dot-product using `unbound-vminfer-prog`'s
@@ -175,21 +252,16 @@ pub fn eval_q4k_tile_acc(
 
 /// Pure-integer phase-boundary residual update and 20-bit requantization (`norm_shift(max_abs, 20)`).
 ///
-/// Settled Q24 output `y_q24 = acc_round(&acc_out, round_shift)` is mixed deterministically into
-/// `x_q20` (zero floating point, identical across CPU/CUDA/sBPFv3) and requantized back into
-/// signed 20-bit range `[-2^20, 2^20]`.
-///
 /// Stack budget: ~1.1 KB (no 2KB `i64` array on stack).
 #[inline(never)]
 pub fn phase_end_requantize_and_hash<S: Sha>(
     session_id: &[u8; 32],
     model_id: u32,
-    next_step_idx: u32,
+    next_step_idx: u64,
     next_chain: &[u8; 32],
     x_q20_bytes: &[u8],
     y_q24: i64,
 ) -> [u8; 32] {
-    // Pass 1: find max_abs of updated Q24 residual values
     let mut max_a = 0i64;
     let mut i = 0usize;
     while i < Q4K_BLOCK_ELEMS {
@@ -219,7 +291,6 @@ pub fn phase_end_requantize_and_hash<S: Sha>(
         norm_shift(max_a, 20)
     };
 
-    // Pass 2: requantize each entry into [-2^20, 2^20] and pack as LE i32
     let mut x_next = [0u8; X_Q20_BYTES];
     let mut j = 0usize;
     while j < Q4K_BLOCK_ELEMS {
@@ -245,7 +316,7 @@ pub fn phase_end_requantize_and_hash<S: Sha>(
     state_hash::<S>(session_id, model_id, next_step_idx, next_chain, &x_next, &zero_acc)
 }
 
-/// Evaluates one complete tile transition `(chain_in, x_q20, acc_in, q4k_block) -> expected_right_hash`.
+/// Evaluates one complete atomic tile transition `(chain_in, x_q20, acc_in, q4k_block) -> expected_right_hash`.
 ///
 /// Used identically by both the host/watchtower reference engine and the on-chain sBPFv3
 /// `ResolveSingleTile` instruction handler.
@@ -254,8 +325,8 @@ pub fn phase_end_requantize_and_hash<S: Sha>(
 pub fn eval_single_tile_expected_hash<S: Sha>(
     session_id: &[u8; 32],
     model_id: u32,
-    step_idx: u32,
-    tile_count: u16,
+    step_idx: u64,
+    phase_stride: u32,
     round_shift: u8,
     chain_in: &[u8; 32],
     x_q20_bytes: &[u8],
@@ -265,11 +336,14 @@ pub fn eval_single_tile_expected_hash<S: Sha>(
     if round_shift == 0 || round_shift >= 64 {
         return Err(CourtError::InvalidRoundShift);
     }
+    if phase_stride == 0 {
+        return Err(CourtError::InvalidBisectionGeometry);
+    }
     let acc_out = eval_q4k_tile_acc(x_q20_bytes, q4k_block, acc_in)?;
     let y_q24 = acc_round(&acc_out, round_shift as u32);
     let acc_out_bytes = acc_to_bytes(acc_out);
     let chain_out = next_chain_hash::<S>(chain_in, &acc_out_bytes, y_q24);
-    let is_phase_end = (step_idx + 1).is_multiple_of(tile_count as u32);
+    let is_phase_end = (step_idx + 1).is_multiple_of(phase_stride as u64);
     let next_hash = if is_phase_end {
         phase_end_requantize_and_hash::<S>(
             session_id,
@@ -292,8 +366,7 @@ pub fn eval_single_tile_expected_hash<S: Sha>(
     Ok((next_hash, acc_out, y_q24))
 }
 
-/// Computes `x_next` bytes after a phase boundary (used by host trace builders to step through
-/// all layers/phases/tiles cleanly without duplicating the requantization formula).
+/// Computes `x_next` bytes after a phase boundary.
 #[inline(never)]
 pub fn phase_end_next_x_bytes(x_q20_bytes: &[u8], y_q24: i64, out: &mut [u8; X_Q20_BYTES]) {
     let mut max_a = 0i64;

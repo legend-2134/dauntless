@@ -9,6 +9,42 @@ export const PUBLIC_RPC = "https://api.mainnet-beta.solana.com";
 export const MANIFEST_PROGRAM_ID = "AuCnWStCdZpsorn7jXUTZAE1tYqdyevzKdbHSGfJXBNe";
 export const REPO_URL = "https://github.com/legend-2134/dauntless";
 
+export const MAINNET_VM_PROOF = {
+  programId: "wfpDbkSXHM1L6DCzWGVacGmRn7Xw16HzN3R3XVT6Y5J",
+  programDataAccount: "Ervais7mbEsrrbTJXbRkBq7J3oqLmqJxGwfLsivjV1pQ",
+  receiptPda: "E99jHcH1YAcfjiSpB8S1X4Y276bAheBDmYDScUnV6VKp",
+  tensorIndexPda: "3yg2VGsehuun5gKEJix7gZRGhYyXXD2q4ffB6py5gLuS",
+  argmaxTx:
+    "3kwz3qzyqhY49gY2oTgKbgV9x6pyLZkxwLNGXpXte7mhCmzLMGrzsjzpLCza6TZWXyE3HLraH1yEknrNpKD5zHmo",
+  elfBytes: 161_456,
+  elfFlags: "sBPFv3 (0x3, CPU v3)",
+  tilesVerified: 804_118,
+  promptText: "Daunt",
+  promptTokens: [29426, 3722],
+  outputText: "less",
+  outputToken: 1657,
+  logitsSha256:
+    "1412be6bd0915d1bc3ff5c0e987260af8e09ae318e0ec6ff0fa900125d8627bf",
+  slotRange: "482,858,427..482,906,623 (Epoch 1117)",
+  governanceNote:
+    "ManifestPDAs are permanently frozen (frozen = 1). Deployed sBPFv3 programs currently retain deployer upgrade authority pending --final.",
+} as const;
+
+export const COMPUTE_COURT_STATUS = {
+  mainnetProgramId: "7FTuSaLcSUWbKgiBvW3G9gJWMfXEfF16RyWh5GTQa5XL",
+  genesisNodePubkey: "3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3",
+  genesisBondPda: "CNzELakStHiqF8kRBdoLztJeS9ViaytmFmxwYZkP6G9",
+  mainnetStatusLabel: "LIVE ON MAINNET (6-ROUND V1)",
+  branchUpgradeStatusLabel:
+    "PARAMETERIZED CEIL(LOG2(N)) TESTED ON BRANCH (PENDING MAINNET UPGRADE)",
+  supportedScales: [
+    "6 rounds (64-step legacy trace)",
+    "20 rounds (~660K-step single-token trace)",
+    "30 rounds (~660M-step 1,000-token trace)",
+    "32-48 rounds (frontier multi-TB external-blob models via canonical weights_root)",
+  ],
+} as const;
+
 export const SLOTS_PER_EPOCH = 432_000;
 export const OLD_FAITHFUL_EPOCH = 1114;
 export const OLD_FAITHFUL_CAR_URL = "https://files.old-faithful.net/1114/epoch-1114.car";
@@ -81,10 +117,10 @@ export const ARK_PROOFS: ArkProof[] = [
     sha256: "9f1f7cbbee5286e81cfb112a4181c97575398312c5ec9f8af316ab4c308cc7f0",
     merkleRoot: "22bace2389578ff96291d87964c37bc1795bbfe6d29401d77c6a36174cd684b8",
     outFile: "dauntless-35b.gguf",
-    status: "in_progress",
-    statusLabel: "FULL PULL IN PROGRESS",
+    status: "verified",
+    statusLabel: "100% RECONSTRUCTED & VERIFIED",
     statusNote:
-      "Manifest decode and sample chunk checks pass today. The full 5,235,387-chunk public reconstruction run is underway; this badge flips to VERIFIED only after sha256sum and dauntless verify both match.",
+      "5,235,387 / 5,235,387 chunks reconstructed bit-for-bit from Mainnet ledger history, Merkle root matched, UNB1 unpacked, sha256sum matched 9f1f7cbb..., and keyless dauntless verify returned verified: true.",
   },
   {
     key: "ark0003",

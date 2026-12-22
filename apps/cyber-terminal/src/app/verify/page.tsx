@@ -3,17 +3,17 @@
 import Link from "next/link";
 import { useState } from "react";
 import { ReproduceWalkthrough } from "@/components/verify/ReproduceWalkthrough";
+import { UniversalReceiptVerifier } from "@/components/verify/UniversalReceiptVerifier";
+import { VmProofCard } from "@/components/verify/VmProofCard";
 import { XPostReceiptVerifier } from "@/components/verify/XPostReceiptVerifier";
-import {
-  verifyInferenceReceipt,
-  type InferenceReceipt,
-  type ReceiptVerificationResult,
-} from "@/lib/receipt";
 
 /**
- * `/verify`: Reproduce & Verify walkthrough + standalone offline receipt verifier.
- * STRICTLY ZERO `@solana/wallet-adapter` imports; the only network call is the opt-in,
- * button-triggered keyless `getAccountInfo` in the walkthrough.
+ * `/verify`: Three distinct cryptographic proofs without overstating what is live:
+ * 1. Canonical Weights Proof (ARK #0001 / #0002 / #0003 anchored on Solana)
+ * 2. Mainnet sBPFv3 VM Proof & Parameterized Bisection Court status
+ * 3. Universal Call Receipt Verifier (V1, V2 binding receipt, Dual-Signed verify: true bundle, Hash-Chained Agent Session)
+ *
+ * STRICTLY ZERO `@solana/wallet-adapter` or `@solana/web3.js` imports.
  */
 const MANIFEST_144_FIELDS = [
   { offset: "0..8", len: "8 B", name: "discriminator", desc: "Opaque SHA-256 tag (zero ASCII in .so)" },
@@ -30,30 +30,7 @@ const MANIFEST_144_FIELDS = [
 ];
 
 export default function VerifyPage() {
-  const [receiptJson, setReceiptJson] = useState("");
-  const [prompt, setPrompt] = useState("");
-  const [thinking, setThinking] = useState("");
-  const [output, setOutput] = useState("");
   const [selectedShard, setSelectedShard] = useState(0);
-  const [result, setResult] = useState<ReceiptVerificationResult | null>(null);
-
-  async function handleVerify() {
-    try {
-      const parsed: InferenceReceipt = JSON.parse(receiptJson);
-      const checkContent =
-        prompt.length > 0 || thinking.length > 0 || output.length > 0
-          ? { prompt, thinking, output }
-          : undefined;
-      const res = await verifyInferenceReceipt(parsed, checkContent);
-      setResult(res);
-    } catch (err) {
-      setResult({
-        valid: false,
-        signatureValid: false,
-        error: err instanceof Error ? err.message : "Invalid JSON",
-      });
-    }
-  }
 
   return (
     <main className="mx-auto min-h-screen max-w-5xl px-6 py-10">
@@ -65,18 +42,18 @@ export default function VerifyPage() {
           <Link href="/" className="text-[#7f8d9c] hover:text-[#00ff66]">
             HOME
           </Link>
+          <a href="#reproduce" className="text-[#7f8d9c] hover:text-[#00ff66]">
+            1. WEIGHTS PROOF
+          </a>
+          <a href="#vm-proof" className="text-[#7f8d9c] hover:text-[#00ff66]">
+            2. VM &amp; COURT PROOF
+          </a>
+          <a href="#receipt-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
+            3. RECEIPT VERIFIER
+          </a>
           <Link href="/lucy" className="text-cyan-300 hover:text-[#00ff66]">
             LUCY PURSE
           </Link>
-          <Link href="/swap" className="text-[#00ff66] hover:text-white">
-            SWAP
-          </Link>
-          <a href="#x-post-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
-            X POST RECEIPT
-          </a>
-          <a href="#receipt-verifier" className="text-[#7f8d9c] hover:text-[#00ff66]">
-            RECEIPT VERIFIER
-          </a>
           <Link href="/docs" className="text-[#7f8d9c] hover:text-[#00ff66]">
             DOCS
           </Link>
@@ -86,97 +63,16 @@ export default function VerifyPage() {
         </div>
       </div>
 
+      {/* Proof 1: Canonical Weights Proof (ARK #0001 / #0002 / #0003) */}
       <ReproduceWalkthrough />
 
+      {/* Proof 2: Mainnet sBPFv3 VM Execution Proof & Bisection Court Status */}
+      <VmProofCard />
+
+      {/* Proof 3: Universal Call Receipt Verifier (Single V1/V2, Dual-Signed verify: true, Hash-Chained Session) */}
+      <UniversalReceiptVerifier />
+
       <XPostReceiptVerifier />
-
-      <h2
-        id="receipt-verifier"
-        className="mt-14 scroll-mt-6 border-t border-[#1e2630] pt-8 text-sm font-bold tracking-widest text-[#00ff66]"
-      >
-        BROWSER ED25519 RECEIPT VERIFIER
-      </h2>
-      <p className="mt-2 text-xs text-[#7f8d9c]">
-        Verifies canonical 168-byte <code className="text-[#e4ebf1]">UNBOUND_RCPT_V1</code>{" "}
-        Ed25519 signatures and WebCrypto SHA-256 digests directly in your browser. Fully offline:
-        no RPC call and no wallet code.
-      </p>
-
-      <div className="mt-6 space-y-4 text-xs">
-        <div>
-          <label className="mb-1 block text-[#7f8d9c]">RECEIPT JSON</label>
-          <textarea
-            rows={8}
-            value={receiptJson}
-            onChange={(e) => setReceiptJson(e.target.value)}
-            placeholder='{"manifest_pda": "...", "slot": ..., "signature": "..."}'
-            className="w-full border border-[#1e2630] bg-[#0b0d10] p-3 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-[#7f8d9c]">
-              PROMPT (OPTIONAL HASH CHECK)
-            </label>
-            <textarea
-              rows={3}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              className="w-full border border-[#1e2630] bg-[#0b0d10] p-2 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[#7f8d9c]">
-              THINKING TRACE (OPTIONAL)
-            </label>
-            <textarea
-              rows={3}
-              value={thinking}
-              onChange={(e) => setThinking(e.target.value)}
-              className="w-full border border-[#1e2630] bg-[#0b0d10] p-2 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[#7f8d9c]">
-              OUTPUT TEXT (OPTIONAL)
-            </label>
-            <textarea
-              rows={3}
-              value={output}
-              onChange={(e) => setOutput(e.target.value)}
-              className="w-full border border-[#1e2630] bg-[#0b0d10] p-2 text-[#e4ebf1] focus:border-[#00ff66] focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleVerify}
-          className="border border-[#00ff66] bg-[#00ff66] px-5 py-2 font-bold tracking-widest text-black hover:bg-[#00ff66]/90"
-        >
-          VERIFY ED25519 SIGNATURE
-        </button>
-
-        {result && (
-          <div
-            className={`border p-4 min-w-0 overflow-x-auto ${
-              result.valid
-                ? "border-[#00ff66] bg-[#00ff66]/10 text-[#00ff66]"
-                : "border-[#ff3b5c] bg-[#ff3b5c]/10 text-[#ff3b5c]"
-            }`}
-          >
-            <div className="font-bold">
-              {result.valid
-                ? "VALID // ED25519 SIGNATURE & SHA-256 DIGESTS MATCH"
-                : `INVALID // ${result.error ?? "VERIFICATION FAILED"}`}
-            </div>
-            <pre className="mt-2 text-[11px] text-[#e4ebf1] overflow-x-auto">
-              {JSON.stringify(result, null, 2)}
-            </pre>
-          </div>
-        )}
-      </div>
 
       {/* 36-Shard ChaCha20 Merkle Constellation + 144-Byte ManifestState Layout */}
       <section className="mt-12 space-y-6 border-t border-[#1e2630] pt-8 text-xs font-mono-raw min-w-0">

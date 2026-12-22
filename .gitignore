@@ -10,6 +10,9 @@ python/forge/.venv/
 apps/cyber-terminal/node_modules/
 apps/cyber-terminal/.next/
 apps/cyber-terminal/.vercel/
+packages/*/node_modules/
+packages/*/dist/
+formal/.lake/
 
 # Secrets, keypairs, seeds, backups & local env files (STRICT OPSEC HYGIENE)
 *.keypair.json

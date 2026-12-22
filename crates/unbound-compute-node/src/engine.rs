@@ -1,12 +1,16 @@
 //! Deterministic `vminfer` integer Q4_K_M inference engine, model weight Merkle registry,
 //! bounded session trace cache, and automatic `ComputeCourt` bisection defender.
 
+use crate::binding_receipt::BindingReceipt;
 use crate::cuda_ffi::{CudaTileBackend, GpuStatus};
 use anyhow::{anyhow, bail, Result};
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLock,
+};
 use std::time::Instant;
 use unbound_common::vminfer::{
     engine::Sha,
@@ -16,16 +20,15 @@ use unbound_compute_court_prog::{
     processor::CourtSha,
     receipt::MAX_RECEIPT_TOKENS,
     state::{
-        DisputeAccount, DISPUTE_STATUS_ACTIVE, IX_RESOLVE_SINGLE_TILE, MIN_NODE_BOND_LAMPORTS,
-        STAGE_LAYER, STAGE_PHASE, STAGE_TILE, TURN_DEFENDER,
+        ceil_log2_u64, IX_RESOLVE_SINGLE_TILE, STAGE_LAYER, STAGE_PHASE, STAGE_TILE,
     },
     tile::{
-        acc_to_bytes, derive_initial_x_q20_bytes, eval_q4k_tile_acc,
+        acc_to_bytes, derive_initial_chain_hash, derive_initial_x_q20_bytes, eval_q4k_tile_acc,
         eval_single_tile_expected_hash, next_chain_hash, phase_end_next_x_bytes, state_hash,
         ACC_BYTES, Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMS, X_Q20_BYTES, X_Q20_MAX_ABS,
     },
     watchtower::{
-        boundary_step_for_mid, CommitmentReceipt, ExecutionTrace, TileWitness, WeightMerkleTree,
+        boundary_step_for_stage, CommitmentReceipt, ExecutionTrace, TileWitness, WeightMerkleTree,
     },
 };
 
@@ -90,13 +93,43 @@ pub fn synthesize_model_q4k_blocks(model_id: u32, total_tiles: usize) -> Vec<[u8
     blocks
 }
 
+/// Minimal metadata recorded on the happy path so full execution traces & Merkle proofs are
+/// computed lazily ONLY when a dispute challenge arrives (zero happy-path trace overhead).
+#[derive(Clone)]
+pub struct LazySessionSeed {
+    pub session_id: [u8; 32],
+    pub model_id: u32,
+    pub commitment_seed: [u8; 32],
+    pub kv_checkpoint_root: [u8; 32],
+    pub prev_receipt_hash: [u8; 32],
+    pub max_tokens: usize,
+    pub model_weight_root: [u8; 32],
+    pub voucher_verified: bool,
+}
+
 #[derive(Clone)]
 pub struct CachedSession {
-    pub trace: ExecutionTrace,
-    pub receipt: CommitmentReceipt,
+    /// Lazily populated (`None` on happy path, `Some(...)` once a dispute challenge triggers).
+    pub trace: Option<ExecutionTrace>,
+    pub receipt: Option<CommitmentReceipt>,
+    pub lazy_seed: Option<LazySessionSeed>,
     pub model_weight_root: [u8; 32],
     pub backend: String,
     pub voucher_verified: bool,
+}
+
+/// Output of the lazy bisection commitment hook (`generate_bisection_commitment`).
+#[derive(Clone, Debug)]
+pub struct BisectionCommitment {
+    pub session_id: [u8; 32],
+    pub model_id: u32,
+    pub weights_root: [u8; 32],
+    pub total_steps: u64,
+    pub max_rounds: u8,
+    pub step_index: u64,
+    pub step_hash: [u8; 32],
+    pub final_root: [u8; 32],
+    pub trace_materialized_now: bool,
 }
 
 struct SessionCacheInner {
@@ -182,6 +215,7 @@ pub struct ComputeEngine {
     cuda: CudaTileBackend,
     models: HashMap<u32, ModelEntry>,
     cache: RwLock<SessionCacheInner>,
+    lazy_traces_generated: AtomicU64,
 }
 
 impl ComputeEngine {
@@ -214,6 +248,7 @@ impl ComputeEngine {
             cuda,
             models,
             cache: RwLock::new(SessionCacheInner::new(max_cached_sessions)),
+            lazy_traces_generated: AtomicU64::new(0),
         }
     }
 
@@ -251,6 +286,224 @@ impl ComputeEngine {
 
     pub fn active_sessions(&self) -> usize {
         self.cache.read().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// Number of execution traces materialized lazily on dispute challenges.
+    /// Remains `0` across normal `/v1/chat/completions` happy-path requests.
+    pub fn lazy_traces_generated(&self) -> u64 {
+        self.lazy_traces_generated.load(Ordering::Relaxed)
+    }
+
+    /// Canonical 32-byte `weights_root` for the specified model ID.
+    pub fn weights_root_for_model(&self, model_id: u32) -> Result<[u8; 32]> {
+        let model = self
+            .models
+            .get(&model_id)
+            .ok_or_else(|| anyhow!("unsupported model_id {model_id}"))?;
+        Ok(model.weights.root())
+    }
+
+    /// Signs a canonical `DAUNTLESS_RCPT_V2` `BindingReceipt` backed by the node's registered
+    /// Solana bond keypair with zero happy-path trace or Solana overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_binding_receipt(
+        &self,
+        model_name: &str,
+        weights_root: [u8; 32],
+        prompt_hash: [u8; 32],
+        output_hash: [u8; 32],
+        kv_checkpoint_hash: [u8; 32],
+        prev_receipt_hash: [u8; 32],
+        timestamp: u64,
+    ) -> BindingReceipt {
+        BindingReceipt::sign(
+            &self.node_sk,
+            model_name,
+            weights_root,
+            prompt_hash,
+            output_hash,
+            kv_checkpoint_hash,
+            prev_receipt_hash,
+            timestamp,
+        )
+    }
+
+    /// Records minimal session metadata on the happy path WITHOUT building any step-by-step trace
+    /// or Merkle proofs. Traces are generated lazily only if a dispute challenge arrives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_lazy_session(
+        &self,
+        session_id: [u8; 32],
+        model_id: u32,
+        commitment_seed: [u8; 32],
+        kv_checkpoint_root: [u8; 32],
+        prev_receipt_hash: [u8; 32],
+        max_tokens: usize,
+        voucher_verified: bool,
+    ) -> Result<[u8; 32]> {
+        let model = self
+            .models
+            .get(&model_id)
+            .ok_or_else(|| anyhow!("unsupported model_id {model_id}"))?;
+        let model_weight_root = model.weights.root();
+        let cached = CachedSession {
+            trace: None,
+            receipt: None,
+            lazy_seed: Some(LazySessionSeed {
+                session_id,
+                model_id,
+                commitment_seed,
+                kv_checkpoint_root,
+                prev_receipt_hash,
+                max_tokens: max_tokens.clamp(1, MAX_RECEIPT_TOKENS),
+                model_weight_root,
+                voucher_verified,
+            }),
+            model_weight_root,
+            backend: self.backend_name().to_string(),
+            voucher_verified,
+        };
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(session_id, cached);
+        }
+        Ok(model_weight_root)
+    }
+
+    /// Ensures a cached session's execution trace is materialized, lazily generating it on first
+    /// dispute access and incrementing `lazy_traces_generated`.
+    fn ensure_trace_materialized(&self, session_id: &[u8; 32]) -> Result<(ExecutionTrace, [u8; 32], bool)> {
+        let cached = self
+            .cache
+            .read()
+            .map_err(|_| anyhow!("session cache lock poisoned"))?
+            .get(session_id)
+            .ok_or_else(|| anyhow!("session not found in cache"))?;
+
+        if let Some(trace) = cached.trace {
+            return Ok((trace, cached.model_weight_root, false));
+        }
+
+        let seed = cached
+            .lazy_seed
+            .ok_or_else(|| anyhow!("session missing lazy trace seed"))?;
+        let model = self
+            .models
+            .get(&seed.model_id)
+            .ok_or_else(|| anyhow!("model {} not loaded", seed.model_id))?;
+
+        let (trace, backend_used) = self.run_trace_with_context(
+            seed.session_id,
+            seed.model_id,
+            seed.commitment_seed,
+            seed.kv_checkpoint_root,
+            seed.prev_receipt_hash,
+            model.info.layer_count,
+            model.info.phase_count,
+            model.info.tile_count,
+            model.info.round_shift,
+            &model.weights,
+        )?;
+        let output_tokens = derive_output_tokens(&trace.logits_sha256, &trace.settled_q24, seed.max_tokens);
+        let receipt = CommitmentReceipt::sign(
+            &self.node_sk,
+            seed.session_id,
+            seed.model_id,
+            seed.commitment_seed,
+            output_tokens,
+            trace.layer_merkle_root(),
+            trace.logits_sha256,
+        );
+
+        self.lazy_traces_generated.fetch_add(1, Ordering::Relaxed);
+
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(
+                *session_id,
+                CachedSession {
+                    trace: Some(trace.clone()),
+                    receipt: Some(receipt),
+                    lazy_seed: Some(seed),
+                    model_weight_root: cached.model_weight_root,
+                    backend: backend_used,
+                    voucher_verified: cached.voucher_verified,
+                },
+            );
+        }
+
+        Ok((trace, cached.model_weight_root, true))
+    }
+
+    /// Lazy trace/checkpoint generator hook triggered ONLY when a dispute challenge arrives.
+    ///
+    /// Computes the exact step commitment at `step_index` for either a cached session (materializing
+    /// its trace lazily on first dispute) or a raw `(prompt_bytes, step_index)` replay.
+    pub fn generate_bisection_commitment(
+        &self,
+        session_id: &[u8; 32],
+        prompt_bytes: Option<&[u8]>,
+        model_id: Option<u32>,
+        step_index: u64,
+    ) -> Result<BisectionCommitment> {
+        let (trace, weights_root, materialized_now) =
+            match self.ensure_trace_materialized(session_id) {
+                Ok(res) => res,
+                Err(_) => {
+                    let prompt = prompt_bytes.ok_or_else(|| {
+                        anyhow!("session not found in cache and no prompt provided for lazy replay")
+                    })?;
+                    let mid = model_id.unwrap_or(1);
+                    let model = self
+                        .models
+                        .get(&mid)
+                        .ok_or_else(|| anyhow!("unsupported model_id {mid}"))?;
+                    let prompt_hash = CourtSha::hashv(&[prompt]);
+                    let (trace, backend_used) = self.run_trace(
+                        *session_id,
+                        mid,
+                        prompt_hash,
+                        model.info.layer_count,
+                        model.info.phase_count,
+                        model.info.tile_count,
+                        model.info.round_shift,
+                        &model.weights,
+                    )?;
+                    self.lazy_traces_generated.fetch_add(1, Ordering::Relaxed);
+                    let root = model.weights.root();
+                    if let Ok(mut guard) = self.cache.write() {
+                        guard.insert(
+                            *session_id,
+                            CachedSession {
+                                trace: Some(trace.clone()),
+                                receipt: None,
+                                lazy_seed: None,
+                                model_weight_root: root,
+                                backend: backend_used,
+                                voucher_verified: false,
+                            },
+                        );
+                    }
+                    (trace, root, true)
+                }
+            };
+
+        let total_steps = (trace.layer_count as u64)
+            * (trace.phase_count as u64)
+            * (trace.tile_count as u64);
+        if step_index > total_steps {
+            bail!("step_index {step_index} exceeds total_steps {total_steps}");
+        }
+
+        Ok(BisectionCommitment {
+            session_id: *session_id,
+            model_id: trace.model_id,
+            weights_root,
+            total_steps,
+            max_rounds: ceil_log2_u64(total_steps),
+            step_index,
+            step_hash: trace.boundary_hashes[step_index as usize],
+            final_root: trace.layer_merkle_root(),
+            trace_materialized_now: materialized_now,
+        })
     }
 
     /// Executes a full 64-tile deterministic `vminfer` integer forward trace (using RTX 3090
@@ -313,8 +566,9 @@ impl ComputeEngine {
 
         let model_weight_root = model.weights.root();
         let cached = CachedSession {
-            trace,
-            receipt: receipt.clone(),
+            trace: Some(trace),
+            receipt: Some(receipt.clone()),
+            lazy_seed: None,
             model_weight_root,
             backend: backend_used.clone(),
             voucher_verified,
@@ -351,6 +605,34 @@ impl ComputeEngine {
         round_shift: u8,
         weights: &WeightMerkleTree,
     ) -> Result<(ExecutionTrace, String)> {
+        self.run_trace_with_context(
+            session_id,
+            model_id,
+            prompt_hash,
+            [0u8; 32],
+            [0u8; 32],
+            layer_count,
+            phase_count,
+            tile_count,
+            round_shift,
+            weights,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trace_with_context(
+        &self,
+        session_id: [u8; 32],
+        model_id: u32,
+        prompt_hash: [u8; 32],
+        kv_checkpoint_root: [u8; 32],
+        prev_receipt_hash: [u8; 32],
+        layer_count: u16,
+        phase_count: u16,
+        tile_count: u16,
+        round_shift: u8,
+        weights: &WeightMerkleTree,
+    ) -> Result<(ExecutionTrace, String)> {
         let total_tiles = (layer_count as usize) * (phase_count as usize) * (tile_count as usize);
         if weights.blocks.len() != total_tiles {
             bail!(
@@ -366,7 +648,8 @@ impl ComputeEngine {
             "cpu-ref".to_string()
         };
 
-        let mut chain_cur = [0u8; 32];
+        let mut chain_cur =
+            derive_initial_chain_hash::<CourtSha>(&kv_checkpoint_root, &prev_receipt_hash);
         let mut x_cur = [0u8; X_Q20_BYTES];
         derive_initial_x_q20_bytes::<CourtSha>(&prompt_hash, &mut x_cur);
         let mut acc_cur: Acc = [0, 0];
@@ -448,7 +731,7 @@ impl ComputeEngine {
                     boundary_hashes.push(state_hash::<CourtSha>(
                         &session_id,
                         model_id,
-                        (step + 1) as u32,
+                        (step + 1) as u64,
                         &chain_cur,
                         &x_cur,
                         &acc_to_bytes(acc_cur),
@@ -506,7 +789,7 @@ impl ComputeEngine {
                 boundary_hashes.push(state_hash::<CourtSha>(
                     &session_id,
                     model_id,
-                    (step + 1) as u32,
+                    (step + 1) as u64,
                     &chain_cur,
                     &x_cur,
                     &acc_to_bytes(acc_cur),
@@ -519,6 +802,8 @@ impl ComputeEngine {
                 session_id,
                 model_id,
                 prompt_hash,
+                kv_checkpoint_root,
+                prev_receipt_hash,
                 layer_count,
                 phase_count,
                 tile_count,
@@ -534,7 +819,9 @@ impl ComputeEngine {
         ))
     }
 
-    /// Computes the exact defender bisection midpoint hash for any cached session.
+    /// Computes the exact defender bisection midpoint hash for any cached session (lazily
+    /// materializing the trace if it has not been built yet). Supports both legacy staged
+    /// coordinates (`stage` 0/1/2) and flat parameterized `[range_lo, range_hi)` ranges (`stage == 255`).
     pub fn defender_midpoint(
         &self,
         session_id: &[u8; 32],
@@ -544,80 +831,87 @@ impl ComputeEngine {
         disputed_layer: u16,
         disputed_phase: u16,
     ) -> Result<MidpointDefense> {
-        let cached = self
-            .cache
-            .read()
-            .map_err(|_| anyhow!("session cache lock poisoned"))?
-            .get(session_id)
-            .ok_or_else(|| anyhow!("session not found in cache"))?;
+        let (trace, _weight_root, _lazy) = self.ensure_trace_materialized(session_id)?;
+        let total_steps =
+            (trace.layer_count as usize) * (trace.phase_count as usize) * (trace.tile_count as usize);
+
+        if stage == u8::MAX {
+            let lo = range_lo as usize;
+            let hi = range_hi as usize;
+            if lo >= hi || hi > total_steps || (hi - lo) < 2 {
+                bail!("invalid flat bisection bracket [{lo}, {hi}) (limit {total_steps})");
+            }
+            let mid = lo + (hi - lo) / 2;
+            return Ok(MidpointDefense {
+                session_id: *session_id,
+                stage,
+                mid: mid as u16,
+                boundary_step: mid,
+                mid_hash: trace.boundary_hashes[mid],
+                left_hash: trace.boundary_hashes[lo],
+                right_hash: trace.boundary_hashes[hi],
+            });
+        }
 
         if stage > STAGE_TILE {
-            bail!("invalid bisection stage {stage} (expected 0=layer, 1=phase, 2=tile)");
+            bail!("invalid bisection stage {stage} (expected 0=layer, 1=phase, 2=tile, 255=flat)");
         }
         let stage_limit = match stage {
-            STAGE_LAYER => cached.trace.layer_count,
-            STAGE_PHASE => cached.trace.phase_count,
-            _ => cached.trace.tile_count,
+            STAGE_LAYER => trace.layer_count,
+            STAGE_PHASE => trace.phase_count,
+            _ => trace.tile_count,
         };
         if range_lo >= range_hi || range_hi > stage_limit || (range_hi - range_lo) < 2 {
             bail!(
                 "invalid bisection bracket [{range_lo}, {range_hi}) for stage {stage} (limit {stage_limit})"
             );
         }
-        if disputed_layer >= cached.trace.layer_count {
+        if disputed_layer >= trace.layer_count {
             bail!("disputed_layer {disputed_layer} out of bounds");
         }
-        if disputed_phase >= cached.trace.phase_count {
+        if disputed_phase >= trace.phase_count {
             bail!("disputed_phase {disputed_phase} out of bounds");
         }
 
-        let dummy_dispute = DisputeAccount {
-            session_id: *session_id,
-            node_pubkey: self.node_pubkey_bytes(),
-            challenger: [0u8; 32],
-            model_weight_root: cached.model_weight_root,
-            prompt_hash: cached.trace.prompt_hash,
-            logits_sha256: cached.trace.logits_sha256,
-            left_hash: [0u8; 32],
-            right_hash: [0u8; 32],
-            pending_mid_hash: [0u8; 32],
-            slash_stake: MIN_NODE_BOND_LAMPORTS,
-            deadline_slot: 0,
-            model_id: cached.trace.model_id,
-            layer_count: cached.trace.layer_count,
-            phase_count: cached.trace.phase_count,
-            tile_count: cached.trace.tile_count,
+        let mid = range_lo + (range_hi - range_lo) / 2;
+        let left_step = boundary_step_for_stage(
+            stage,
             range_lo,
+            disputed_layer,
+            disputed_phase,
+            trace.phase_count,
+            trace.tile_count,
+        );
+        let mid_step = boundary_step_for_stage(
+            stage,
+            mid,
+            disputed_layer,
+            disputed_phase,
+            trace.phase_count,
+            trace.tile_count,
+        );
+        let right_step = boundary_step_for_stage(
+            stage,
             range_hi,
             disputed_layer,
             disputed_phase,
-            disputed_tile: 0,
-            stage,
-            round: 0,
-            turn: TURN_DEFENDER,
-            status: DISPUTE_STATUS_ACTIVE,
-            round_shift: cached.trace.round_shift,
-            bump: 0,
-        };
-
-        let mid = range_lo + (range_hi - range_lo) / 2;
-        let left_step = boundary_step_for_mid(&dummy_dispute, range_lo);
-        let mid_step = boundary_step_for_mid(&dummy_dispute, mid);
-        let right_step = boundary_step_for_mid(&dummy_dispute, range_hi);
+            trace.phase_count,
+            trace.tile_count,
+        );
 
         Ok(MidpointDefense {
             session_id: *session_id,
             stage,
             mid,
             boundary_step: mid_step,
-            mid_hash: cached.trace.boundary_hashes[mid_step],
-            left_hash: cached.trace.boundary_hashes[left_step],
-            right_hash: cached.trace.boundary_hashes[right_step],
+            mid_hash: trace.boundary_hashes[mid_step],
+            left_hash: trace.boundary_hashes[left_step],
+            right_hash: trace.boundary_hashes[right_step],
         })
     }
 
     /// Builds and self-verifies the single-tile Q4_K Merkle proof & pre-state witness
-    /// for `0x07 ResolveSingleTile` on any cached session.
+    /// for `0x07 ResolveSingleTile` on any cached session (lazily materializing trace on demand).
     pub fn defender_tile_proof(
         &self,
         session_id: &[u8; 32],
@@ -625,14 +919,7 @@ impl ComputeEngine {
         disputed_phase: u16,
         disputed_tile: u16,
     ) -> Result<TileProofDefense> {
-        let cached = self
-            .cache
-            .read()
-            .map_err(|_| anyhow!("session cache lock poisoned"))?
-            .get(session_id)
-            .ok_or_else(|| anyhow!("session not found in cache"))?;
-
-        let trace = &cached.trace;
+        let (trace, model_weight_root, _lazy) = self.ensure_trace_materialized(session_id)?;
         if disputed_layer >= trace.layer_count
             || disputed_phase >= trace.phase_count
             || disputed_tile >= trace.tile_count
@@ -658,19 +945,18 @@ impl ComputeEngine {
 
         let witness = TileWitness {
             proof_depth: model.weights.depth(),
-            proof_nodes: model.weights.proof_bytes(global_tile_idx),
+            proof_nodes: model.weights.proof_bytes(global_tile_idx as u64),
             chain_in: trace.chain_states[idx],
             x_q20_bytes: trace.x_states[idx],
             acc_in_bytes: acc_to_bytes(trace.acc_states[idx]),
             q4k_block: model.weights.blocks[idx],
         };
 
-        // Self-verify against the exact sBPFv3 `ResolveSingleTile` math
         let (expected_right_hash, acc_out, y_q24) = eval_single_tile_expected_hash::<CourtSha>(
             session_id,
             trace.model_id,
-            global_tile_idx,
-            trace.tile_count,
+            global_tile_idx as u64,
+            trace.tile_count as u32,
             trace.round_shift,
             &witness.chain_in,
             &witness.x_q20_bytes,
@@ -696,7 +982,7 @@ impl ComputeEngine {
 
         Ok(TileProofDefense {
             session_id: *session_id,
-            model_weight_root: cached.model_weight_root,
+            model_weight_root,
             disputed_layer,
             disputed_phase,
             disputed_tile,

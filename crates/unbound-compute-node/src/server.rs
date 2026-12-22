@@ -90,9 +90,14 @@ use unbound_compute_court_prog::{
 };
 
 pub const HEADER_VOUCHER: &str = "x-dauntless-voucher";
+pub const HEADER_BLIND_CREDIT: &str = "x-dauntless-blind-credit";
 pub const HEADER_RECEIPT_SIG: &str = "x-dauntless-receipt-sig";
 pub const HEADER_SESSION_ID: &str = "x-dauntless-session-id";
 pub const HEADER_PROGRAM_ID: &str = "x-dauntless-program-id";
+pub const HEADER_BINDING_RECEIPT: &str = "x-dauntless-binding-receipt";
+pub const HEADER_OUTPUT_HASH: &str = "x-dauntless-output-hash";
+pub const HEADER_WEIGHTS_ROOT: &str = "x-dauntless-weights-root";
+pub const HEADER_NODE_PUBKEY: &str = "x-dauntless-node-pubkey";
 
 pub const DEFAULT_CORS_ORIGINS: &str =
     "https://dauntless.rip,https://www.dauntless.rip,https://compute.dauntless.rip,http://localhost:3000";
@@ -303,6 +308,7 @@ pub struct AppState {
     network_proofs_cache: RwLock<Option<CachedEntry<NetworkProofsResponse>>>,
     holder_challenges: Mutex<HashMap<String, HolderChallengeEntry>>,
     pub credits: Arc<CreditStore>,
+    pub blind_credits: Arc<crate::blind_credits::BlindCreditPool>,
     pub peers: Arc<PeerRegistry>,
     pub node_address: Address,
     pub dauntless_payout_ata: Address,
@@ -413,6 +419,7 @@ impl AppState {
             network_proofs_cache: RwLock::new(None),
             holder_challenges: Mutex::new(HashMap::new()),
             credits,
+            blind_credits: Arc::new(crate::blind_credits::BlindCreditPool::dev_default()),
             peers,
             node_address,
             dauntless_payout_ata,
@@ -491,12 +498,17 @@ fn build_cors_layer(origins: &[String]) -> CorsLayer {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             HeaderName::from_static(HEADER_VOUCHER),
+            HeaderName::from_static(HEADER_BLIND_CREDIT),
         ])
         .expose_headers([
             HeaderName::from_static(HEADER_RECEIPT_SIG),
             HeaderName::from_static(HEADER_SESSION_ID),
             HeaderName::from_static(HEADER_PROGRAM_ID),
             HeaderName::from_static(HEADER_TOKENS_REMAINING),
+            HeaderName::from_static(HEADER_BINDING_RECEIPT),
+            HeaderName::from_static(HEADER_OUTPUT_HASH),
+            HeaderName::from_static(HEADER_WEIGHTS_ROOT),
+            HeaderName::from_static(HEADER_NODE_PUBKEY),
         ])
 }
 
@@ -515,6 +527,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/credits/holder-claim", post(credits_holder_claim_handler))
         .route("/v1/credits/balance", get(credits_balance_handler))
         .route("/v1/credits/burns", get(credits_burns_handler))
+        .route("/v1/credits/blind-pubkey", get(credits_blind_pubkey_handler))
+        .route("/v1/credits/blind-mint", post(credits_blind_mint_handler))
+        .route("/v1/credits/blind-settle", post(credits_blind_settle_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route(BATCH_CHAT_ENDPOINT, post(chat_completions_batch_handler))
         .route("/v1/demo/chat", post(demo_chat_handler))
@@ -527,6 +542,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/infer", post(infer_handler))
         .route("/v1/dispute/midpoint", post(dispute_midpoint_handler))
         .route("/v1/dispute/tile-proof", post(dispute_tile_proof_handler))
+        .route("/v1/dispute/commitment", post(dispute_commitment_handler))
         .layer(cors)
         .with_state(state)
 }
@@ -719,6 +735,30 @@ fn decode_voucher_header(headers: &HeaderMap) -> Result<Option<ChunkVoucherInput
     Ok(Some(parsed))
 }
 
+fn decode_blind_credit_header(
+    headers: &HeaderMap,
+) -> Result<Option<crate::blind_credits::UnblindedCreditToken>, String> {
+    let Some(val) = headers.get(HEADER_BLIND_CREDIT) else {
+        return Ok(None);
+    };
+    let raw = val
+        .to_str()
+        .map_err(|_| "X-Dauntless-Blind-Credit header is not valid ASCII/UTF-8".to_string())?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let decoded = general_purpose::STANDARD
+        .decode(raw)
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(raw))
+        .or_else(|_| general_purpose::URL_SAFE.decode(raw))
+        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(raw))
+        .map_err(|_| "X-Dauntless-Blind-Credit header is not valid base64".to_string())?;
+    let parsed: crate::blind_credits::UnblindedCreditToken = serde_json::from_slice(&decoded)
+        .map_err(|e| format!("X-Dauntless-Blind-Credit JSON decode failed: {e}"))?;
+    Ok(Some(parsed))
+}
+
 fn authorize_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -727,6 +767,38 @@ fn authorize_request(
     req_user_pubkey: Option<[u8; 32]>,
     max_tokens: usize,
 ) -> Result<AuthOutcome, ApiError> {
+    // Check unlinkable Chaumian blind-signed credit header FIRST (zero user/wallet linkability!)
+    match decode_blind_credit_header(headers) {
+        Ok(Some(token)) => {
+            let op_id = state.node_address.to_string();
+            match state.blind_credits.redeem_credit(&token, &op_id) {
+                Ok((_nullifier, credited_tokens)) => {
+                    if credited_tokens < max_tokens as u64 && state.config.require_payment {
+                        return Err(ApiError::payment_required(
+                            state,
+                            max_tokens,
+                            format!(
+                                "blind credit denomination ({credited_tokens} tokens) below requested max_tokens ({max_tokens})"
+                            ),
+                        ));
+                    }
+                    return Ok(AuthOutcome {
+                        voucher_verified: false,
+                        voucher_session_id: None,
+                        credit_key_hash: None,
+                    });
+                }
+                Err(e) => {
+                    return Err(ApiError::payment_required(state, max_tokens, e.to_string()));
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => {
+            return Err(ApiError::payment_required(state, max_tokens, msg));
+        }
+    }
+
     let static_bearer_ok = check_bearer_auth(headers, &state.config.api_keys);
 
     // Check self-serve dynamic `dnt_...` credit keys if not a static key.
@@ -1541,6 +1613,105 @@ async fn credits_burns_handler(State(state): State<Arc<AppState>>) -> Json<Burns
     Json(state.credits.burns_summary())
 }
 
+#[derive(Serialize)]
+struct BlindPubkeyResponse {
+    public_key: crate::blind_credits::BlindMintPublicKey,
+    accounting: crate::blind_credits::BlindPoolAccounting,
+    scope_note: &'static str,
+}
+
+async fn credits_blind_pubkey_handler(
+    State(state): State<Arc<AppState>>,
+) -> Json<BlindPubkeyResponse> {
+    Json(BlindPubkeyResponse {
+        public_key: state.blind_credits.public_key(),
+        accounting: state.blind_credits.accounting(),
+        scope_note: "Chaumian RSA blind-signed credits hide user identity across mint and node redemption (anti-profiling). Local/gateway pool active on branch; Solana blind vault settlement is on the Production Roadmap.",
+    })
+}
+
+#[derive(Deserialize)]
+struct BlindMintRequest {
+    blinded_message_hex: String,
+}
+
+#[derive(Serialize)]
+struct BlindMintResponse {
+    blind_signature_hex: String,
+    denomination_tokens: u64,
+    accounting: crate::blind_credits::BlindPoolAccounting,
+}
+
+async fn credits_blind_mint_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BlindMintRequest>,
+) -> Result<Json<BlindMintResponse>, ApiError> {
+    let denom = state.blind_credits.public_key().denomination_tokens;
+    let static_ok = check_bearer_auth(&headers, &state.config.api_keys);
+    let mut credit_kh: Option<String> = None;
+    if !static_ok {
+        if let Some(tok) = extract_bearer_token(&headers) {
+            if let Some((kh, acc)) = state.credits.lookup_key(tok) {
+                if acc.tokens_remaining >= denom {
+                    credit_kh = Some(kh);
+                } else {
+                    return Err(ApiError::payment_required(
+                        &state,
+                        denom as usize,
+                        format!(
+                            "insufficient prepaid credit balance ({}) to mint {denom}-token blind credit",
+                            acc.tokens_remaining
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if state.config.require_payment && !static_ok && credit_kh.is_none() {
+        return Err(ApiError::payment_required(
+            &state,
+            denom as usize,
+            "prepaid Bearer API key required to mint unlinkable blind credits",
+        ));
+    }
+
+    let (blind_signature_hex, denomination_tokens) = state
+        .blind_credits
+        .mint_blind_credit(&req.blinded_message_hex)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    if let Some(kh) = credit_kh {
+        let _ = state.credits.deduct_tokens(&kh, denomination_tokens);
+    }
+
+    Ok(Json(BlindMintResponse {
+        blind_signature_hex,
+        denomination_tokens,
+        accounting: state.blind_credits.accounting(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct BlindSettleRequest {
+    #[serde(default)]
+    operator_id: Option<String>,
+}
+
+async fn credits_blind_settle_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BlindSettleRequest>,
+) -> Json<crate::blind_credits::OperatorSettlementReceipt> {
+    let op = req
+        .operator_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| state.node_address.to_string());
+    Json(state.blind_credits.settle_operator_batch(&op))
+}
+
 async fn credits_balance_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1553,6 +1724,27 @@ async fn credits_balance_handler(
         .balance_for_key(token)
         .ok_or_else(|| ApiError::unauthorized("unknown or invalid credit API key"))?;
     Ok(Json(view))
+}
+
+fn attach_binding_receipt_headers(
+    headers: &mut HeaderMap,
+    binding: &crate::binding_receipt::BindingReceipt,
+) {
+    if let Ok(json_bytes) = serde_json::to_vec(binding) {
+        let b64 = general_purpose::STANDARD.encode(json_bytes);
+        if let Ok(v) = HeaderValue::from_str(&b64) {
+            headers.insert(HeaderName::from_static(HEADER_BINDING_RECEIPT), v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&binding.output_hash) {
+        headers.insert(HeaderName::from_static(HEADER_OUTPUT_HASH), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&binding.weights_root) {
+        headers.insert(HeaderName::from_static(HEADER_WEIGHTS_ROOT), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&binding.node_pubkey) {
+        headers.insert(HeaderName::from_static(HEADER_NODE_PUBKEY), v);
+    }
 }
 
 fn attach_receipt_headers(
@@ -1783,13 +1975,22 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     top_p: Option<f64>,
     #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
+    kv_checkpoint_hash: Option<String>,
+    #[serde(default)]
+    prev_receipt_hash: Option<String>,
+    #[serde(default)]
     user_pubkey: Option<String>,
     #[serde(default)]
     chunk_voucher: Option<ChunkVoucherInput>,
+    /// Explicitly rejected: nodes must NEVER accept a server-side `verify` flag.
+    #[serde(default)]
+    verify: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1805,12 +2006,16 @@ struct PreparedChatItem {
     clamped_max_tokens: usize,
     temperature: Option<f64>,
     top_p: Option<f64>,
+    seed: Option<u64>,
     chat_template_kwargs: Option<Value>,
     session_id: [u8; 32],
+    kv_checkpoint_hash: [u8; 32],
+    prev_receipt_hash: [u8; 32],
 }
 
 struct CompletedChatItem {
     completion_json: Value,
+    binding_receipt: crate::binding_receipt::BindingReceipt,
     session_id: [u8; 32],
     session_id_hex: String,
     receipt_sig_hex: String,
@@ -1854,37 +2059,40 @@ impl Stream for MpscBytesStream {
     }
 }
 
-fn build_dauntless_receipt_json(
+#[allow(clippy::too_many_arguments)]
+fn build_binding_dauntless_receipt_json(
     state: &AppState,
-    prompt_hash: &[u8; 32],
-    completion_sha256: &[u8; 32],
+    session_id: &[u8; 32],
+    _prompt_hash: &[u8; 32],
+    output_hash: &[u8; 32],
     commitment_seed: &[u8; 32],
-    out: &crate::engine::InferOutput,
+    binding: &crate::binding_receipt::BindingReceipt,
+    voucher_verified: bool,
 ) -> (String, String, Value) {
-    let session_id_hex = hex::encode(out.session_id);
-    let receipt_sig_hex = hex::encode(out.receipt.ed25519_sig);
-    let preimage = out.receipt.encode_preimage();
-    let total_tiles =
-        (out.layer_count as u32) * (out.phase_count as u32) * (out.tile_count as u32);
+    let session_id_hex = hex::encode(session_id);
+    let receipt_sig_hex = binding.signature.clone();
 
     let receipt = json!({
+        "version": binding.version,
+        "model_id": binding.model_id,
+        "weights_root": binding.weights_root,
+        "prompt_hash": binding.prompt_hash,
+        "output_hash": binding.output_hash,
+        "kv_checkpoint_hash": binding.kv_checkpoint_hash,
+        "prev_receipt_hash": binding.prev_receipt_hash,
+        "timestamp": binding.timestamp,
+        "node_pubkey": binding.node_pubkey,
+        "signature": binding.signature,
         "program_id": state.config.program_id.to_string(),
-        "node_pubkey": state.node_address.to_string(),
         "node_bond_pda": state.node_bond_pda.to_string(),
         "session_id": session_id_hex,
-        "prompt_hash": hex::encode(prompt_hash),
-        "completion_sha256": hex::encode(completion_sha256),
+        "completion_sha256": hex::encode(output_hash),
         "commitment_seed": hex::encode(commitment_seed),
-        "layer_merkle_root": hex::encode(out.receipt.layer_merkle_root),
-        "logits_sha256": hex::encode(out.receipt.logits_sha256),
         "receipt_sig_hex": receipt_sig_hex,
-        "receipt_preimage_hex": hex::encode(&preimage),
-        "model_id": out.model_id,
-        "model_weight_root": hex::encode(out.model_weight_root),
-        "output_tokens": out.receipt.output_tokens,
-        "backend": out.backend,
-        "verified_tiles": total_tiles,
-        "voucher_verified": out.voucher_verified,
+        "model_weight_root": binding.weights_root,
+        "backend": state.engine.backend_name(),
+        "trace_materialized": false,
+        "voucher_verified": voucher_verified,
     });
     (session_id_hex, receipt_sig_hex, receipt)
 }
@@ -2182,28 +2390,40 @@ async fn execute_streaming_chat_completion(
             })
             .max(1);
 
-        let state_for_compute = state_task.clone();
+        // Zero happy-path trace overhead: record lightweight lazy seed and sign canonical
+        // DAUNTLESS_RCPT_V2 BindingReceipt immediately (trace builds lazily only on dispute).
         let voucher_verified = auth.voucher_verified;
-        let compute_res = tokio::task::spawn_blocking(move || {
-            state_for_compute.engine.infer_with_prompt_hash(
-                session_id,
-                CHAT_COMMITMENT_MODEL_ID,
-                commitment_seed,
-                reported_completion_tokens,
-                voucher_verified,
-            )
-        })
-        .await;
+        let weights_root_res = state_task.engine.record_lazy_session(
+            session_id,
+            CHAT_COMMITMENT_MODEL_ID,
+            commitment_seed,
+            item.kv_checkpoint_hash,
+            item.prev_receipt_hash,
+            reported_completion_tokens,
+            voucher_verified,
+        );
 
-        match compute_res {
-            Ok(Ok(out)) => {
+        match weights_root_res {
+            Ok(weights_root) => {
+                let ts = now_unix_secs();
+                let binding = state_task.engine.sign_binding_receipt(
+                    &public_model,
+                    weights_root,
+                    prompt_hash,
+                    completion_sha256,
+                    item.kv_checkpoint_hash,
+                    item.prev_receipt_hash,
+                    ts,
+                );
                 let (session_id_hex, _receipt_sig_hex, dauntless_receipt) =
-                    build_dauntless_receipt_json(
+                    build_binding_dauntless_receipt_json(
                         &state_task,
+                        &session_id,
                         &prompt_hash,
                         &completion_sha256,
                         &commitment_seed,
-                        &out,
+                        &binding,
+                        voucher_verified,
                     );
 
                 let tokens_remaining = if let Some(ref kh) = auth.credit_key_hash {
@@ -2242,6 +2462,10 @@ async fn execute_streaming_chat_completion(
                         "total_tokens": total_tokens,
                     }),
                 );
+                final_obj.insert(
+                    "binding_receipt".to_string(),
+                    serde_json::to_value(&binding).unwrap_or(Value::Null),
+                );
                 final_obj.insert("dauntless_receipt".to_string(), dauntless_receipt);
                 if let Some(rem) = tokens_remaining {
                     final_obj.insert("tokens_remaining".to_string(), json!(rem));
@@ -2252,11 +2476,8 @@ async fn execute_streaming_chat_completion(
                     .send(Ok(Bytes::from(format!("data: {final_json}\n\n"))))
                     .await;
             }
-            Ok(Err(e)) => {
-                warn!(error = %e, "verifiable commitment execution failed for SSE stream");
-            }
             Err(e) => {
-                warn!(error = %e, "compute task join failure for SSE stream");
+                warn!(error = %e, "lazy session recording failed for SSE stream");
             }
         }
 
@@ -2314,9 +2535,12 @@ async fn execute_chat_completion_item(
     upstream_body.insert("model".to_string(), Value::String(item.upstream_model));
     upstream_body.insert("messages".to_string(), canonical_messages_val);
     upstream_body.insert("max_tokens".to_string(), json!(item.clamped_max_tokens));
-    if let Some(t) = item.temperature {
-        upstream_body.insert("temperature".to_string(), json!(t));
-    }
+    // Enforce deterministic fixed-seed execution so independent bonded nodes match bit-for-bit.
+    upstream_body.insert("seed".to_string(), json!(item.seed.unwrap_or(0)));
+    upstream_body.insert(
+        "temperature".to_string(),
+        json!(item.temperature.unwrap_or(0.0)),
+    );
     if let Some(p) = item.top_p {
         upstream_body.insert("top_p".to_string(), json!(p));
     }
@@ -2379,33 +2603,50 @@ async fn execute_chat_completion_item(
         .filter(|&n| n > 0)
         .unwrap_or(item.clamped_max_tokens);
 
-    let state_for_compute = state.clone();
+    // Zero happy-path trace & Solana overhead: record lightweight lazy seed and immediately
+    // sign canonical DAUNTLESS_RCPT_V2 BindingReceipt backed by the node's Solana bond pubkey.
     let session_id = item.session_id;
-    let out = tokio::task::spawn_blocking(move || {
-        state_for_compute.engine.infer_with_prompt_hash(
+    let weights_root = state
+        .engine
+        .record_lazy_session(
             session_id,
             CHAT_COMMITMENT_MODEL_ID,
             commitment_seed,
+            item.kv_checkpoint_hash,
+            item.prev_receipt_hash,
             reported_completion_tokens,
             voucher_verified,
         )
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("compute task join failure: {e}")))?
-    .map_err(|e| ApiError::internal(format!("verifiable commitment execution failed: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("lazy session recording failed: {e}")))?;
 
-    let (session_id_hex, receipt_sig_hex, dauntless_receipt) = build_dauntless_receipt_json(
+    let binding_receipt = state.engine.sign_binding_receipt(
+        &state.config.llama_model_name,
+        weights_root,
+        prompt_hash,
+        completion_sha256,
+        item.kv_checkpoint_hash,
+        item.prev_receipt_hash,
+        now_unix_secs(),
+    );
+
+    let (session_id_hex, receipt_sig_hex, dauntless_receipt) = build_binding_dauntless_receipt_json(
         &state,
+        &session_id,
         &prompt_hash,
         &completion_sha256,
         &commitment_seed,
-        &out,
+        &binding_receipt,
+        voucher_verified,
     );
 
     if let Some(obj) = completion_json.as_object_mut() {
         obj.insert(
             "model".to_string(),
             Value::String(state.config.llama_model_name.clone()),
+        );
+        obj.insert(
+            "binding_receipt".to_string(),
+            serde_json::to_value(&binding_receipt).unwrap_or(Value::Null),
         );
         obj.insert("dauntless_receipt".to_string(), dauntless_receipt);
     } else {
@@ -2441,7 +2682,8 @@ async fn execute_chat_completion_item(
 
     Ok(CompletedChatItem {
         completion_json,
-        session_id: out.session_id,
+        binding_receipt,
+        session_id,
         session_id_hex,
         receipt_sig_hex,
         prompt_tokens,
@@ -2455,6 +2697,13 @@ async fn chat_completions_handler(
     headers: HeaderMap,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Result<Response, ApiError> {
+    // Core Architectural Principle #1: nodes must NEVER know whether a call is being verified.
+    if req.verify.is_some() {
+        return Err(ApiError::bad_request(
+            "server-side verify flag is forbidden by Dauntless protocol; verification is strictly client-side",
+        ));
+    }
+
     let clamped_max_tokens = clamp_chat_max_tokens(req.max_tokens, state.config.max_chat_tokens)?;
 
     let req_session_id = req
@@ -2463,6 +2712,26 @@ async fn chat_completions_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(parse_or_derive_32);
+
+    let kv_checkpoint_hash = match req
+        .kv_checkpoint_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => parse_hex_32_str(h).map_err(ApiError::bad_request)?,
+        None => [0u8; 32],
+    };
+
+    let prev_receipt_hash = match req
+        .prev_receipt_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => parse_hex_32_str(h).map_err(ApiError::bad_request)?,
+        None => [0u8; 32],
+    };
 
     let req_user_pubkey = match req
         .user_pubkey
@@ -2515,8 +2784,11 @@ async fn chat_completions_handler(
         clamped_max_tokens,
         temperature: req.temperature,
         top_p: req.top_p,
+        seed: req.seed,
         chat_template_kwargs: None,
         session_id,
+        kv_checkpoint_hash,
+        prev_receipt_hash,
     };
 
     if req.stream == Some(true) {
@@ -2552,6 +2824,7 @@ async fn chat_completions_handler(
         &completed.session_id_hex,
         &state.config.program_id,
     );
+    attach_binding_receipt_headers(resp.headers_mut(), &completed.binding_receipt);
     attach_tokens_remaining_header(resp.headers_mut(), tokens_remaining);
     Ok(resp)
 }
@@ -2576,6 +2849,11 @@ async fn chat_completions_batch_handler(
     let mut total_max_tokens: usize = 0;
     let mut validated: Vec<(PreparedChatItem, Option<[u8; 32]>)> = Vec::with_capacity(count);
     for (idx, item) in batch_req.requests.into_iter().enumerate() {
+        if item.verify.is_some() {
+            return Err(ApiError::bad_request(format!(
+                "server-side verify flag is forbidden by Dauntless protocol (item {idx}); verification is strictly client-side"
+            )));
+        }
         if item.stream == Some(true) {
             return Err(ApiError::bad_request(format!(
                 "streaming not yet supported on batch requests (item {idx}); set stream=false"
@@ -2596,6 +2874,26 @@ async fn chat_completions_batch_handler(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(parse_or_derive_32);
+
+        let kv_checkpoint_hash = match item
+            .kv_checkpoint_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(h) => parse_hex_32_str(h).map_err(ApiError::bad_request)?,
+            None => [0u8; 32],
+        };
+
+        let prev_receipt_hash = match item
+            .prev_receipt_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(h) => parse_hex_32_str(h).map_err(ApiError::bad_request)?,
+            None => [0u8; 32],
+        };
 
         if let Some(u) = item
             .user_pubkey
@@ -2621,8 +2919,11 @@ async fn chat_completions_batch_handler(
                 clamped_max_tokens,
                 temperature: item.temperature,
                 top_p: item.top_p,
+                seed: item.seed,
                 chat_template_kwargs: None,
                 session_id: req_session_id.unwrap_or_else(random_session_id),
+                kv_checkpoint_hash,
+                prev_receipt_hash,
             },
             req_session_id,
         ));
@@ -2874,8 +3175,11 @@ async fn demo_chat_handler(
         clamped_max_tokens: DEMO_MAX_TOKENS,
         temperature: Some(DEMO_TEMPERATURE),
         top_p: None,
+        seed: Some(0),
         chat_template_kwargs: Some(json!({ "enable_thinking": false })),
         session_id,
+        kv_checkpoint_hash: [0u8; 32],
+        prev_receipt_hash: [0u8; 32],
     };
 
     let completed = match execute_chat_completion_item(state.clone(), llama_server, prepared, false)
@@ -3275,6 +3579,8 @@ struct InferRequest {
     user_pubkey: Option<String>,
     #[serde(default)]
     chunk_voucher: Option<ChunkVoucherInput>,
+    #[serde(default)]
+    verify: Option<Value>,
 }
 
 fn default_model_id() -> u32 {
@@ -3330,6 +3636,11 @@ async fn infer_handler(
     headers: HeaderMap,
     Json(req): Json<InferRequest>,
 ) -> Result<Response, ApiError> {
+    if req.verify.is_some() {
+        return Err(ApiError::bad_request(
+            "server-side verify flag is forbidden by Dauntless protocol; verification is strictly client-side",
+        ));
+    }
     if req.prompt.is_empty() {
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
@@ -3553,6 +3864,7 @@ fn verify_incoming_voucher(
 #[derive(Deserialize)]
 struct MidpointRequest {
     session_id: String,
+    #[serde(default = "default_flat_stage")]
     stage: u8,
     range_lo: u16,
     range_hi: u16,
@@ -3560,6 +3872,10 @@ struct MidpointRequest {
     disputed_layer: u16,
     #[serde(default)]
     disputed_phase: u16,
+}
+
+fn default_flat_stage() -> u8 {
+    u8::MAX
 }
 
 #[derive(Serialize)]
@@ -3701,6 +4017,70 @@ async fn dispute_tile_proof_handler(
         acc_out_hex: hex::encode(acc_to_bytes(def.acc_out)),
         y_q24: def.y_q24,
         resolve_ix_data_hex: hex::encode(&def.resolve_ix_data),
+        node_pubkey: state.node_address.to_string(),
+    }))
+}
+
+// ============================================================================
+// POST /v1/dispute/commitment (Lazy Bisection Commitment Generator Hook)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct DisputeCommitmentRequest {
+    session_id: String,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    model_id: Option<u32>,
+    step_index: u64,
+}
+
+#[derive(Serialize)]
+struct DisputeCommitmentResponse {
+    session_id: String,
+    model_id: u32,
+    weights_root_hex: String,
+    total_steps: u64,
+    max_rounds: u8,
+    step_index: u64,
+    step_hash_hex: String,
+    final_root_hex: String,
+    trace_materialized_now: bool,
+    node_pubkey: String,
+}
+
+async fn dispute_commitment_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DisputeCommitmentRequest>,
+) -> Result<Json<DisputeCommitmentResponse>, ApiError> {
+    let session_id = parse_or_derive_32(req.session_id.trim());
+    let commitment = state
+        .engine
+        .generate_bisection_commitment(
+            &session_id,
+            req.prompt.as_deref().map(str::as_bytes),
+            req.model_id,
+            req.step_index,
+        )
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("not found") {
+                ApiError::not_found(msg)
+            } else {
+                ApiError::bad_request(msg)
+            }
+        })?;
+
+    Ok(Json(DisputeCommitmentResponse {
+        session_id: hex::encode(commitment.session_id),
+        model_id: commitment.model_id,
+        weights_root_hex: hex::encode(commitment.weights_root),
+        total_steps: commitment.total_steps,
+        max_rounds: commitment.max_rounds,
+        step_index: commitment.step_index,
+        step_hash_hex: hex::encode(commitment.step_hash),
+        final_root_hex: hex::encode(commitment.final_root),
+        trace_materialized_now: commitment.trace_materialized_now,
         node_pubkey: state.node_address.to_string(),
     }))
 }

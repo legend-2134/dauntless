@@ -1,0 +1,6 @@
+name = "dauntless_proofs"
+version = "0.1.0"
+defaultTargets = ["DauntlessProofs"]
+
+[[lean_lib]]
+name = "DauntlessProofs"

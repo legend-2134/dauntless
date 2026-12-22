@@ -1,5 +1,5 @@
 //! Zero-copy `#![no_std]` on-chain account layouts, discriminators, constants, and custom error
-//! codes for `ComputeCourt` (`unbound-compute-court-prog`).
+//! codes for parameterized `ComputeCourt` (`unbound-compute-court-prog`).
 
 use pinocchio::{error::ProgramError, Address};
 
@@ -23,7 +23,9 @@ pub const SYSVAR_INSTRUCTIONS_ID: Address = Address::new_from_array([
 // ============================================================================
 
 pub const NODE_BOND_DISC: [u8; 8] = *b"CCNODE01";
-pub const DISPUTE_DISC: [u8; 8] = *b"CCDISP01";
+/// Parameterized `DisputeAccount` v2 discriminator (`total_steps: u64`, `max_rounds = ceil(log2(total_steps))`,
+/// canonical `weights_root`, and optional multi-turn `kv_checkpoint_root` + `prev_receipt_hash`).
+pub const DISPUTE_DISC: [u8; 8] = *b"CCDISP02";
 pub const ESCROW_DISC: [u8; 8] = *b"CCESCR01";
 pub const LOTTERY_DISC: [u8; 8] = *b"CCLOTR01";
 
@@ -49,9 +51,10 @@ pub const IX_SETTLE_CHUNK_VOUCHER: u8 = 0x09;
 pub const IX_CLOSE_SESSION_ESCROW: u8 = 0x0A;
 pub const IX_LOTTERY_COMMIT: u8 = 0x0B;
 pub const IX_LOTTERY_REVEAL: u8 = 0x0C;
+pub const IX_CLOSE_DISPUTE: u8 = 0x0D;
 
 // ============================================================================
-// Protocol Economics & Bisection Court Parameters
+// Protocol Economics & Parameterized Bisection Court Constants
 // ============================================================================
 
 /// Minimum SOL bond required to register and serve as a bonded GPU compute node (0.10 SOL).
@@ -63,8 +66,31 @@ pub const UNBOND_COOLDOWN_SLOTS: u64 = 1_500;
 /// Strict per-round response deadline in slots during interactive bisection & single-tile resolution.
 pub const BISECTION_TIMEOUT_SLOTS: u64 = 150;
 
-/// Exact total number of interactive bisection rounds across (layer -> phase -> tile).
+/// Legacy 64-step bisection round count (retained for backward-compatible test helpers).
 pub const BISECTION_TOTAL_ROUNDS: u8 = 6;
+
+/// Maximum supported bisection depth (`2^48` steps -> 48 rounds; covers single-token 20 rounds,
+/// 1,000-token 30 rounds, and frontier multi-TB models at 32-48 rounds).
+pub const MAX_BISECTION_ROUNDS: u8 = 48;
+
+/// Maximum supported weight Merkle tree depth fitting comfortably in SIMD-0385 `txv1` (4096B wire).
+pub const MAX_WEIGHT_MERKLE_DEPTH: u8 = 48;
+
+/// Computes `ceil(log2(n))` for any `n: u64`.
+/// - `ceil_log2_u64(0) == 0`
+/// - `ceil_log2_u64(1) == 0`
+/// - `ceil_log2_u64(64) == 6`
+/// - `ceil_log2_u64(660_000) == 20`
+/// - `ceil_log2_u64(660_000_000) == 30`
+/// - `ceil_log2_u64(1u64 << 32) == 32`
+#[inline(always)]
+pub const fn ceil_log2_u64(n: u64) -> u8 {
+    if n <= 1 {
+        0
+    } else {
+        (64 - (n - 1).leading_zeros()) as u8
+    }
+}
 
 /// Voucher chunk token granularity bounds (16-32 tokens per chunk).
 pub const MIN_CHUNK_TOKENS: u32 = 16;
@@ -86,7 +112,7 @@ pub const NODE_STATUS_ACTIVE: u8 = 1;
 pub const NODE_STATUS_UNBONDING: u8 = 2;
 pub const NODE_STATUS_SLASHED: u8 = 3;
 
-/// Bisection stages.
+/// Legacy 3-stage bisection tags (retained for backward-compatible HTTP defender routes).
 pub const STAGE_LAYER: u8 = 0;
 pub const STAGE_PHASE: u8 = 1;
 pub const STAGE_TILE: u8 = 2;
@@ -146,7 +172,7 @@ impl From<CourtError> for ProgramError {
 // ============================================================================
 
 pub const NODE_BOND_SIZE: usize = 120;
-pub const DISPUTE_SIZE: usize = 344;
+pub const DISPUTE_SIZE: usize = 432;
 pub const ESCROW_SIZE: usize = 144;
 pub const LOTTERY_SIZE: usize = 112;
 
@@ -208,29 +234,46 @@ impl NodeBondAccount {
     }
 }
 
+/// Parameterized interactive bisection dispute account (432 bytes).
+///
+/// Supports arbitrary `total_steps: u64` (`max_rounds = ceil_log2_u64(total_steps)`), canonical
+/// 32-byte `weights_root` (covering both on-chain `ARK #0001` weights and multi-TB external blob
+/// models via Merkle inclusion proofs), and optional multi-turn `kv_checkpoint_root` +
+/// `prev_receipt_hash` context anchoring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisputeAccount {
     pub session_id: [u8; 32],
     pub node_pubkey: [u8; 32],
     pub challenger: [u8; 32],
-    pub model_weight_root: [u8; 32],
+    /// Canonical 32-byte Merkle root over the model's weight tiles (ARK #0001 or external blob).
+    pub weights_root: [u8; 32],
     pub prompt_hash: [u8; 32],
     pub logits_sha256: [u8; 32],
+    /// Optional prior KV cache checkpoint root for multi-turn disputes (`[0; 32]` for turn 0).
+    pub kv_checkpoint_root: [u8; 32],
+    /// Optional prior turn receipt hash for multi-turn disputes (`[0; 32]` for turn 0).
+    pub prev_receipt_hash: [u8; 32],
     pub left_hash: [u8; 32],
     pub right_hash: [u8; 32],
     pub pending_mid_hash: [u8; 32],
     pub slash_stake: u64,
     pub deadline_slot: u64,
+    /// Total atomic execution steps covered by this dispute (`>= 1`).
+    pub total_steps: u64,
+    /// Number of leaves in the model's weight Merkle tree (`>= 1`).
+    pub weight_tile_count: u64,
+    /// Current inclusive left boundary of bisection bracket (`[range_lo, range_hi)`).
+    pub range_lo: u64,
+    /// Current exclusive right boundary of bisection bracket (`[range_lo, range_hi)`).
+    pub range_hi: u64,
+    /// Isolated disputed step index once `range_hi - range_lo == 1`.
+    pub disputed_step: u64,
     pub model_id: u32,
-    pub layer_count: u16,
-    pub phase_count: u16,
-    pub tile_count: u16,
-    pub range_lo: u16,
-    pub range_hi: u16,
-    pub disputed_layer: u16,
-    pub disputed_phase: u16,
-    pub disputed_tile: u16,
-    pub stage: u8,
+    /// Phase boundary stride (requantize when `(step + 1) % phase_stride == 0`).
+    pub phase_stride: u32,
+    /// Upper bound `ceil(log2(total_steps))`.
+    pub max_rounds: u8,
+    /// Number of completed bisection rounds.
     pub round: u8,
     pub turn: u8,
     pub status: u8,
@@ -240,18 +283,32 @@ pub struct DisputeAccount {
 
 impl DisputeAccount {
     #[inline(always)]
-    pub fn total_tiles(&self) -> u32 {
-        (self.layer_count as u32)
-            * (self.phase_count as u32)
-            * (self.tile_count as u32)
+    pub fn total_tiles(&self) -> u64 {
+        self.total_steps
     }
 
     #[inline(always)]
-    pub fn global_disputed_tile_idx(&self) -> u32 {
-        ((self.disputed_layer as u32) * (self.phase_count as u32)
-            + (self.disputed_phase as u32))
-            * (self.tile_count as u32)
-            + (self.disputed_tile as u32)
+    pub fn global_disputed_tile_idx(&self) -> u64 {
+        self.disputed_step
+    }
+
+    #[inline(always)]
+    pub fn weight_tile_idx(&self) -> u64 {
+        if self.weight_tile_count == 0 {
+            0
+        } else {
+            self.disputed_step % self.weight_tile_count
+        }
+    }
+
+    #[inline(always)]
+    pub fn current_mid(&self) -> u64 {
+        self.range_lo + (self.range_hi - self.range_lo) / 2
+    }
+
+    #[inline(always)]
+    pub fn has_turn_context(&self) -> bool {
+        self.kv_checkpoint_root != [0u8; 32] || self.prev_receipt_hash != [0u8; 32]
     }
 
     pub fn from_bytes(d: &[u8]) -> Result<Self, ProgramError> {
@@ -262,29 +319,29 @@ impl DisputeAccount {
             session_id: read_32(d, 8),
             node_pubkey: read_32(d, 40),
             challenger: read_32(d, 72),
-            model_weight_root: read_32(d, 104),
+            weights_root: read_32(d, 104),
             prompt_hash: read_32(d, 136),
             logits_sha256: read_32(d, 168),
-            left_hash: read_32(d, 200),
-            right_hash: read_32(d, 232),
-            pending_mid_hash: read_32(d, 264),
-            slash_stake: read_u64(d, 296),
-            deadline_slot: read_u64(d, 304),
-            model_id: read_u32(d, 312),
-            layer_count: read_u16(d, 316),
-            phase_count: read_u16(d, 318),
-            tile_count: read_u16(d, 320),
-            range_lo: read_u16(d, 322),
-            range_hi: read_u16(d, 324),
-            disputed_layer: read_u16(d, 326),
-            disputed_phase: read_u16(d, 328),
-            disputed_tile: read_u16(d, 330),
-            stage: d[332],
-            round: d[333],
-            turn: d[334],
-            status: d[335],
-            round_shift: d[336],
-            bump: d[337],
+            kv_checkpoint_root: read_32(d, 200),
+            prev_receipt_hash: read_32(d, 232),
+            left_hash: read_32(d, 264),
+            right_hash: read_32(d, 296),
+            pending_mid_hash: read_32(d, 328),
+            slash_stake: read_u64(d, 360),
+            deadline_slot: read_u64(d, 368),
+            total_steps: read_u64(d, 376),
+            weight_tile_count: read_u64(d, 384),
+            range_lo: read_u64(d, 392),
+            range_hi: read_u64(d, 400),
+            disputed_step: read_u64(d, 408),
+            model_id: read_u32(d, 416),
+            phase_stride: read_u32(d, 420),
+            max_rounds: d[424],
+            round: d[425],
+            turn: d[426],
+            status: d[427],
+            round_shift: d[428],
+            bump: d[429],
         })
     }
 
@@ -296,30 +353,30 @@ impl DisputeAccount {
         dst[8..40].copy_from_slice(&self.session_id);
         dst[40..72].copy_from_slice(&self.node_pubkey);
         dst[72..104].copy_from_slice(&self.challenger);
-        dst[104..136].copy_from_slice(&self.model_weight_root);
+        dst[104..136].copy_from_slice(&self.weights_root);
         dst[136..168].copy_from_slice(&self.prompt_hash);
         dst[168..200].copy_from_slice(&self.logits_sha256);
-        dst[200..232].copy_from_slice(&self.left_hash);
-        dst[232..264].copy_from_slice(&self.right_hash);
-        dst[264..296].copy_from_slice(&self.pending_mid_hash);
-        dst[296..304].copy_from_slice(&self.slash_stake.to_le_bytes());
-        dst[304..312].copy_from_slice(&self.deadline_slot.to_le_bytes());
-        dst[312..316].copy_from_slice(&self.model_id.to_le_bytes());
-        dst[316..318].copy_from_slice(&self.layer_count.to_le_bytes());
-        dst[318..320].copy_from_slice(&self.phase_count.to_le_bytes());
-        dst[320..322].copy_from_slice(&self.tile_count.to_le_bytes());
-        dst[322..324].copy_from_slice(&self.range_lo.to_le_bytes());
-        dst[324..326].copy_from_slice(&self.range_hi.to_le_bytes());
-        dst[326..328].copy_from_slice(&self.disputed_layer.to_le_bytes());
-        dst[328..330].copy_from_slice(&self.disputed_phase.to_le_bytes());
-        dst[330..332].copy_from_slice(&self.disputed_tile.to_le_bytes());
-        dst[332] = self.stage;
-        dst[333] = self.round;
-        dst[334] = self.turn;
-        dst[335] = self.status;
-        dst[336] = self.round_shift;
-        dst[337] = self.bump;
-        dst[338..344].fill(0);
+        dst[200..232].copy_from_slice(&self.kv_checkpoint_root);
+        dst[232..264].copy_from_slice(&self.prev_receipt_hash);
+        dst[264..296].copy_from_slice(&self.left_hash);
+        dst[296..328].copy_from_slice(&self.right_hash);
+        dst[328..360].copy_from_slice(&self.pending_mid_hash);
+        dst[360..368].copy_from_slice(&self.slash_stake.to_le_bytes());
+        dst[368..376].copy_from_slice(&self.deadline_slot.to_le_bytes());
+        dst[376..384].copy_from_slice(&self.total_steps.to_le_bytes());
+        dst[384..392].copy_from_slice(&self.weight_tile_count.to_le_bytes());
+        dst[392..400].copy_from_slice(&self.range_lo.to_le_bytes());
+        dst[400..408].copy_from_slice(&self.range_hi.to_le_bytes());
+        dst[408..416].copy_from_slice(&self.disputed_step.to_le_bytes());
+        dst[416..420].copy_from_slice(&self.model_id.to_le_bytes());
+        dst[420..424].copy_from_slice(&self.phase_stride.to_le_bytes());
+        dst[424] = self.max_rounds;
+        dst[425] = self.round;
+        dst[426] = self.turn;
+        dst[427] = self.status;
+        dst[428] = self.round_shift;
+        dst[429] = self.bump;
+        dst[430..432].fill(0);
         Ok(())
     }
 }
