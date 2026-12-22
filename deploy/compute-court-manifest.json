@@ -1,10 +1,26 @@
 {
   "mainnet": {
     "program_id": "7FTuSaLcSUWbKgiBvW3G9gJWMfXEfF16RyWh5GTQa5XL",
+    "program_data_address": "5Lyi9MtGQdUaJa3JSTc2ngS6vBzwde5j7A2cbgg9HSAv",
     "upgrade_authority": "FvZBNgDGAHvVDdBvfKPD6Sfyx68J247xqqWVBk3i2SK9",
-    "elf_bytes": 55352,
-    "elf_sha256": "3724d6dba68059526510ec2369fefdb3dc08866c51de611414a2f13b5c382d19",
-    "permanent_rent_and_fees_lamports": 143694175,
-    "deployed_at_utc": "2026-12-19T14:55:34Z"
+    "protocol_version": 2,
+    "dispute_discriminator": "CCDISP02",
+    "max_rounds_mode": "ceil(log2(total_steps)) (1..=48)",
+    "elf_bytes": 56880,
+    "elf_sha256": "6bcc4516b84b147e4d277196affc97224368fa9ebc99881b5ec1271657767576",
+    "upgrade_tx": "53crxFwFurmxWJQCkskGQhcoaKJMwRTGvEv2T8A3qbhX53HBUGSvYhF3Cbi4FfMt7KTcYtn6Xi5Ry2r9hBZwpLvi",
+    "upgrade_slot": 484672048,
+    "upgrade_net_lamports": 4589600,
+    "permanent_rent_lamports": 146911475,
+    "upgraded_at_utc": "2026-12-22T16:50:00Z",
+    "v1_deployed_at_utc": "2026-12-19T14:55:34Z"
+  },
+  "devnet": {
+    "program_id": "1wn48q7SdKAdkhVbCQT2BYHfLS57uq6iqZP1hX8TKmm",
+    "elf_bytes": 56880,
+    "elf_sha256": "6bcc4516b84b147e4d277196affc97224368fa9ebc99881b5ec1271657767576",
+    "deploy_tx": "2HDqu6nxjLDJGTNNrmeHnPR6XYn4G9iZGWABa6hGa7PGgiDpBbQKVgyadpF99JGVKqWvaXuC6P3C4rDBC6MhT11r",
+    "smoke_20_round_resolve_tx": "5v5kwvi9FSy9kw7jLt4v14eoLfyrQDpbKEB3ktNo3dodJM6LmnQscLmuQrPcBt6yFmZDVyddQXFVUWbdteEi14hX",
+    "smoke_20_round_close_tx": "3Chj1THC6LRLhxcf51YYgWq7TsQnGTrcYw6uRBobDZ8iJMmY81GXTcTpfBXqXbMcPxGhfMYJp17gjWxubcDH511d"
   }
 }

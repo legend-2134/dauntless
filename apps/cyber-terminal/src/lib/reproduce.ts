@@ -32,15 +32,25 @@ export const MAINNET_VM_PROOF = {
 
 export const COMPUTE_COURT_STATUS = {
   mainnetProgramId: "7FTuSaLcSUWbKgiBvW3G9gJWMfXEfF16RyWh5GTQa5XL",
+  programDataAccount: "5Lyi9MtGQdUaJa3JSTc2ngS6vBzwde5j7A2cbgg9HSAv",
+  mainnetUpgradeTx:
+    "53crxFwFurmxWJQCkskGQhcoaKJMwRTGvEv2T8A3qbhX53HBUGSvYhF3Cbi4FfMt7KTcYtn6Xi5Ry2r9hBZwpLvi",
+  mainnetUpgradeSlot: 484_672_048,
+  elfBytes: 56_880,
+  elfSha256:
+    "6bcc4516b84b147e4d277196affc97224368fa9ebc99881b5ec1271657767576",
+  devnetProgramId: "1wn48q7SdKAdkhVbCQT2BYHfLS57uq6iqZP1hX8TKmm",
+  devnetSmokeTx:
+    "5v5kwvi9FSy9kw7jLt4v14eoLfyrQDpbKEB3ktNo3dodJM6LmnQscLmuQrPcBt6yFmZDVyddQXFVUWbdteEi14hX",
   genesisNodePubkey: "3rt9MbEjecVhimJM8KfT3KhHBMQXTt7sQ33RZv8XJBx3",
   genesisBondPda: "CNzELakStHiqF8kRBdoLztJeS9ViaytmFmxwYZkP6G9",
-  mainnetStatusLabel: "LIVE ON MAINNET (6-ROUND V1)",
+  mainnetStatusLabel: "LIVE ON MAINNET (PARAMETERIZED V2)",
   branchUpgradeStatusLabel:
-    "PARAMETERIZED CEIL(LOG2(N)) TESTED ON BRANCH (PENDING MAINNET UPGRADE)",
+    "UPGRADED IN-PLACE AT SLOT 484,672,048 (ceil(log2(total_steps)) + 0x0D RENT REFUND)",
   supportedScales: [
     "6 rounds (64-step legacy trace)",
-    "20 rounds (~660K-step single-token trace)",
-    "30 rounds (~660M-step 1,000-token trace)",
+    "20 rounds (~660K-step single-token trace; proved live on Devnet)",
+    "30 rounds (~660M-step 1,000-token trace with KV checkpoint)",
     "32-48 rounds (frontier multi-TB external-blob models via canonical weights_root)",
   ],
 } as const;

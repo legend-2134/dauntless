@@ -89,13 +89,13 @@ export function VmProofCard() {
             <span className="font-bold text-[#e4ebf1]">
               COMPUTECOURT SINGLE-STEP BISECTION CONTRACT
             </span>
-            <span className="text-[10px] text-amber-300">
+            <span className="text-[10px] text-[#00ff66]">
               {COMPUTE_COURT_STATUS.mainnetStatusLabel}
             </span>
           </div>
           <dl className="space-y-1.5 text-[11px] break-all">
             <div>
-              <dt className="text-[#7f8d9c]">MAINNET PROGRAM ID</dt>
+              <dt className="text-[#7f8d9c]">MAINNET PROGRAM ID (sBPFv3)</dt>
               <dd className="text-[#e4ebf1]">
                 <a
                   href={`https://solscan.io/account/${COMPUTE_COURT_STATUS.mainnetProgramId}`}
@@ -104,6 +104,22 @@ export function VmProofCard() {
                   className="text-cyan-300 hover:underline"
                 >
                   {COMPUTE_COURT_STATUS.mainnetProgramId}
+                </a>{" "}
+                <span className="text-[#7f8d9c]">
+                  ({COMPUTE_COURT_STATUS.elfBytes.toLocaleString()} B)
+                </span>
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[#7f8d9c]">MAINNET V2 UPGRADE TX</dt>
+              <dd className="text-[#e4ebf1]">
+                <a
+                  href={`https://solscan.io/tx/${COMPUTE_COURT_STATUS.mainnetUpgradeTx}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-cyan-300 hover:underline"
+                >
+                  {COMPUTE_COURT_STATUS.mainnetUpgradeTx}
                 </a>
               </dd>
             </div>
@@ -112,13 +128,13 @@ export function VmProofCard() {
               <dd className="text-[#e4ebf1]">{COMPUTE_COURT_STATUS.genesisBondPda}</dd>
             </div>
             <div>
-              <dt className="text-[#7f8d9c]">PARAMETERIZED UPGRADE STATUS</dt>
-              <dd className="text-cyan-300">
+              <dt className="text-[#7f8d9c]">UPGRADE STATUS</dt>
+              <dd className="text-[#00ff66]">
                 {COMPUTE_COURT_STATUS.branchUpgradeStatusLabel}
               </dd>
             </div>
             <div>
-              <dt className="text-[#7f8d9c]">SUPPORTED BISECTION SCALES (ON BRANCH)</dt>
+              <dt className="text-[#7f8d9c]">SUPPORTED BISECTION SCALES (LIVE ON MAINNET)</dt>
               <dd className="text-[#7f8d9c]">
                 <ul className="mt-1 list-disc pl-4 space-y-0.5">
                   {COMPUTE_COURT_STATUS.supportedScales.map((s) => (
